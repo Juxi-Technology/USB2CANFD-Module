@@ -7,6 +7,7 @@ extern "C"
 #endif
 
 #include "config.h"
+#include "slcan_bin.h"
     // Classic CAN / CANFD nominal bitrates
     enum can_bitrate
     {
@@ -60,6 +61,7 @@ extern "C"
     {
         uint8_t data[TXQUEUE_DATALEN]; // Data buffer
         FDCAN_RxHeaderTypeDef header;  // Header buffer
+        uint32_t timestamp;            // 扩展后的 32 位硬件时间戳（见 can.c）
     } can_rx_msg_t;
 
     extern osMemoryPoolId_t can_tx_msg_MemPool;
@@ -84,7 +86,20 @@ extern "C"
     void can_tx_process_once(void);
 		void can_rx_process(void);
     FDCAN_HandleTypeDef *can_gethandle(void);
-		
+
+    /*
+     * 批量模式：RX 上报改发 0x02 二进制记录，TX 完成不再逐帧回 '\r'，
+     * 改由 canrxTask 每 ≤50 ms 汇总发 0x82。默认关闭。
+     */
+    void can_set_bulk_mode(uint8_t on);
+    uint8_t can_is_bulk_mode(void);
+
+    /* 统计快照：字段语义见 slcan_bin.h / docs/06 §3.4。 */
+    void can_get_stats(slcan_bin_stats_t *stats);
+
+    /* 记录一次 TX 丢帧（池耗尽等无法进入 can_tx() 的路径）。 */
+    void can_note_tx_drop(void);
+
 		void can_task_monitor(void);
 
 #ifdef __cplusplus

@@ -29,7 +29,8 @@ typedef enum {
     PARSE_SLCAN,
     PARSE_RAW_LENGTH,
     PARSE_RAW,
-    PARSE_DISCARD
+    PARSE_DISCARD,
+    PARSE_BULK_MAGIC   /* [Phase 2] 0x55 seen, waiting for 0x00 */
 } ParseState;
 
 typedef struct {
@@ -42,6 +43,10 @@ typedef struct {
     unsigned eh_parse_calls;    /* slcan_eh_parse_str() calls */
     unsigned last_parse_len;
     unsigned acks;              /* cdc_transmit() calls */
+    /* [Phase 2] binary bulk-mode mirror */
+    int bulk_active;
+    unsigned bulk_enter_calls;
+    unsigned bulk_feed_calls;
 } Parser;
 
 static Parser *g_cur;          /* parser under test, for the stubs below */
@@ -80,6 +85,19 @@ static void cdc_transmit_stub(uint8_t *buf, uint16_t len)
     g_cur->acks++;
 }
 
+/* [Phase 2] bulk-mode stubs: this test only mirrors the ASCII dispatcher. */
+static void bulk_enter_stub(void)
+{
+    g_cur->bulk_enter_calls++;
+    g_cur->bulk_active = 1;
+}
+
+static void bulk_feed_stub(uint8_t b)
+{
+    (void)b;
+    g_cur->bulk_feed_calls++;
+}
+
 /* --- mirror of the fixed usbrxTask() parser ---------------------------- */
 
 static void feed(Parser *p, const uint8_t *buf, uint32_t len)
@@ -87,23 +105,57 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
     g_cur = p;
     for (uint32_t i = 0; i < len; i++)
     {
+        uint8_t byte = buf[i];
+
+        /* [Phase 2] bulk mode consumes every byte */
+        if (p->bulk_active)
+        {
+            bulk_feed_stub(byte);
+            continue;
+        }
+
+    reprocess:
         if (p->state == PARSE_IDLE)
         {
             p->data_index = 0;
-            if (buf[i] > SLCAN_EH_START)
+            /* [Phase 2] 0x55 0x00 enters bulk mode in enhance mode */
+            if (p->enhance && (byte == 0x55U))
             {
-                if (p->enhance)
-                    p->state = PARSE_RAW_LENGTH;
+                p->state = PARSE_BULK_MAGIC;
             }
             else
             {
-                p->state = PARSE_SLCAN;
+                if (byte > SLCAN_EH_START)
+                {
+                    if (p->enhance)
+                        p->state = PARSE_RAW_LENGTH;
+                }
+                else
+                {
+                    p->state = PARSE_SLCAN;
+                }
+                p->data[p->data_index++] = byte;
             }
-            p->data[p->data_index++] = buf[i];
+        }
+        else if (p->state == PARSE_BULK_MAGIC)
+        {
+            if (byte == 0x00U)
+            {
+                p->state = PARSE_IDLE;
+                bulk_enter_stub();
+            }
+            else
+            {
+                /* not an enter record: 0x55 starts an ASCII line */
+                p->state = PARSE_SLCAN;
+                p->data_index = 0;
+                p->data[p->data_index++] = 0x55U;
+                goto reprocess;
+            }
         }
         else if (p->state == PARSE_SLCAN)
         {
-            if (buf[i] == '\r')
+            if (byte == '\r')
             {
                 int32_t result = slcan_parse_str_stub(p->data, (uint8_t)p->data_index);
                 if (result == SLCAN_OK)
@@ -122,19 +174,19 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
             }
             else
             {
-                p->data[p->data_index++] = buf[i];
+                p->data[p->data_index++] = byte;
             }
         }
         else if (p->state == PARSE_RAW_LENGTH)
         {
-            p->raw_length = (uint16_t)buf[i] + 2U;
+            p->raw_length = (uint16_t)byte + 2U;
             if (p->raw_length > (SLCAN_MTU - 1))
             {
                 p->state = PARSE_IDLE;
             }
             else
             {
-                p->data[p->data_index++] = buf[i];
+                p->data[p->data_index++] = byte;
                 p->state = PARSE_RAW;
             }
         }
@@ -146,7 +198,7 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
             }
             else
             {
-                p->data[p->data_index++] = buf[i];
+                p->data[p->data_index++] = byte;
                 if (p->data_index == p->raw_length)
                 {
                     int32_t result = slcan_eh_parse_str_stub(p->data);
@@ -160,7 +212,7 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
         }
         else if (p->state == PARSE_DISCARD)
         {
-            if (buf[i] == '\r')
+            if (byte == '\r')
             {
                 p->state = PARSE_IDLE;
             }
@@ -317,6 +369,40 @@ static void test_enhanced_invalid_length(void)
     }
 }
 
+static void test_bulk_enter_detection(void)
+{
+    const uint8_t enter[] = {0x55U, 0x00U};
+    const uint8_t not_enter[] = {0x55U, 0x03U, '\r'};
+    const uint8_t ascii_u[] = {0x55U, 0x00U, '\r'};
+    Parser p;
+
+    printf("case: binary bulk enter detection (0x55 0x00)\n");
+
+    parser_init(&p, 1);
+    feed(&p, enter, sizeof(enter));
+    check(p.bulk_enter_calls == 1, "0x55 0x00 enters bulk mode");
+    check(p.bulk_active == 1, "bulk_active set");
+    check(p.parse_calls == 0, "no ASCII parse on enter");
+    feed(&p, (const uint8_t *)"t1\r", 3);
+    check(p.bulk_feed_calls == 3, "bulk mode consumes all bytes");
+    check(p.parse_calls == 0, "bulk mode does not parse ASCII");
+    parser_free(&p);
+
+    parser_init(&p, 1);
+    feed(&p, not_enter, sizeof(not_enter));
+    check(p.bulk_enter_calls == 0, "0x55 0x03 is not enter");
+    check(p.parse_calls == 1, "0x55 0x03 falls back to ASCII line");
+    check(p.last_parse_len == 2, "fallback line length == 2");
+    parser_free(&p);
+
+    parser_init(&p, 0);
+    feed(&p, ascii_u, sizeof(ascii_u));
+    check(p.bulk_enter_calls == 0, "H0 does not enable bulk enter");
+    check(p.parse_calls == 1, "H0 parses 0x55 0x00 as ASCII");
+    check(p.last_parse_len == 2, "H0 ASCII line length == 2");
+    parser_free(&p);
+}
+
 static uint32_t rng_state = 0x12345678U;
 
 static uint32_t rng_next(void)
@@ -373,6 +459,7 @@ int main(void)
     test_ascii_boundary();
     test_ascii_overlong_stream();
     test_enhanced_invalid_length();
+    test_bulk_enter_detection();
     test_fuzz();
 
     if (failures == 0)

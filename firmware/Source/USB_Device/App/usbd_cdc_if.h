@@ -109,7 +109,8 @@ extern USBD_CDC_ItfTypeDef USBD_Interface_fops_FS;
 uint8_t CDC_Transmit_FS(uint8_t* Buf, uint16_t Len);
 
 /* USER CODE BEGIN EXPORTED_FUNCTIONS */
-void cdc_transmit(uint8_t* buf, uint16_t len);
+/* 返回 1 表示已成功入队，0 表示池/队列满或参数失败。 */
+int cdc_transmit(uint8_t* buf, uint16_t len);
 void cdc_task_monitor(void);
 void cdc_task_init(void);
 /* USER CODE END EXPORTED_FUNCTIONS */

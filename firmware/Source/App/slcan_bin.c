@@ -384,3 +384,114 @@ int32_t slcan_bin_decode_stats_request(const uint8_t *in, size_t in_len)
 
     return SLCAN_BIN_OK;
 }
+
+int32_t slcan_bin_encode_tx_done(uint8_t *out, size_t out_cap,
+                                 const slcan_bin_tx_done_t *done)
+{
+    if ((out == NULL) || (done == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (out_cap < 10U)
+        return SLCAN_BIN_ERR_CAPACITY;
+
+    out[0] = SLCAN_BIN_MAGIC;
+    out[1] = SLCAN_BIN_TYPE_TX_DONE;
+    slcan_bin_put_u32_le(&out[2], done->completed);
+    slcan_bin_put_u32_le(&out[6], done->dropped);
+
+    return 10;
+}
+
+int32_t slcan_bin_decode_tx_done(const uint8_t *in, size_t in_len,
+                                 slcan_bin_tx_done_t *done)
+{
+    if ((in == NULL) || (done == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (in_len < 10U)
+        return SLCAN_BIN_ERR_TRUNCATED;
+
+    if (in[0] != SLCAN_BIN_MAGIC)
+        return SLCAN_BIN_ERR_MAGIC;
+
+    if (in[1] != SLCAN_BIN_TYPE_TX_DONE)
+        return SLCAN_BIN_ERR_TYPE;
+
+    if (in_len != 10U)
+        return SLCAN_BIN_ERR_TRAILING;
+
+    done->completed = slcan_bin_get_u32_le(&in[2]);
+    done->dropped = slcan_bin_get_u32_le(&in[6]);
+
+    return SLCAN_BIN_OK;
+}
+
+int32_t slcan_bin_encode_error(uint8_t *out, size_t out_cap, uint8_t code)
+{
+    if (out == NULL)
+        return SLCAN_BIN_ERR_ARG;
+
+    if (out_cap < 3U)
+        return SLCAN_BIN_ERR_CAPACITY;
+
+    out[0] = SLCAN_BIN_MAGIC;
+    out[1] = SLCAN_BIN_TYPE_ERROR;
+    out[2] = code;
+
+    return 3;
+}
+
+int32_t slcan_bin_decode_error(const uint8_t *in, size_t in_len,
+                               uint8_t *code)
+{
+    if ((in == NULL) || (code == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (in_len < 3U)
+        return SLCAN_BIN_ERR_TRUNCATED;
+
+    if (in[0] != SLCAN_BIN_MAGIC)
+        return SLCAN_BIN_ERR_MAGIC;
+
+    if (in[1] != SLCAN_BIN_TYPE_ERROR)
+        return SLCAN_BIN_ERR_TYPE;
+
+    if (in_len != 3U)
+        return SLCAN_BIN_ERR_TRAILING;
+
+    *code = in[2];
+
+    return SLCAN_BIN_OK;
+}
+
+uint8_t slcan_bin_error_code(int32_t rc)
+{
+    if ((rc < 0) && (rc >= SLCAN_BIN_ERR_TRAILING))
+        return (uint8_t)(-rc);
+
+    return SLCAN_BIN_ERRC_NONE;
+}
+
+uint32_t slcan_bin_extend_timestamp(uint16_t ts, uint16_t now,
+                                    uint32_t epoch, int wrap_pending)
+{
+    uint32_t frame_epoch = epoch;
+
+    if (wrap_pending)
+    {
+        // TSW 尚未处理：本次回绕还没计入 epoch。
+        // ts <= now 说明帧在回绕之后采样，属于下一个 epoch；
+        // ts > now 说明帧在回绕之前采样，仍属于当前 epoch。
+        if (ts <= now)
+            frame_epoch++;
+    }
+    else
+    {
+        // 回绕已计入 epoch：帧时间戳大于当前计数，说明帧来自上一个
+        // 16 位周期（从采样到 ISR 服务之间发生了一次已处理回绕）。
+        if ((ts > now) && (frame_epoch > 0U))
+            frame_epoch--;
+    }
+
+    return (frame_epoch << 16) | (uint32_t)ts;
+}

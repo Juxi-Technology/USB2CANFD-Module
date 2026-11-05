@@ -10,3 +10,7 @@ firmware/Source/Debug/**/*.d
 firmware/Source/.metadata/
 *.log
 .DS_Store
+
+# Python 缓存（tools/）
+__pycache__/
+*.pyc

@@ -23,6 +23,9 @@
 
 /* USER CODE BEGIN INCLUDE */
 #include "slcan.h"
+#include "slcan_bin.h"
+#include "slcan_bulk.h"
+#include "can.h"
 #include "error.h"
 #include "system.h"
 #include "config.h"
@@ -69,6 +72,20 @@ const osThreadAttr_t usbrxTask_attributes = {
     .priority = (osPriority_t)osPriorityAboveNormal,
     .stack_size = 128 * 4};
 void usbrxTask(void *argument);
+
+/* USER CODE BEGIN PV */
+/* [Phase 2] 二进制批量模式状态。批量模式必须显式进入；默认仍是 ASCII。 */
+static volatile uint8_t bulk_mode_active = 0;
+static uint32_t bulk_last_activity_ms = 0;
+
+/*
+ * TX 批次解码数组放静态存储：4 * sizeof(slcan_bin_frame_t) ≈ 304 B，
+ * 而 usbrxTask 栈只有 512 B。该数组只由 usbrxTask 使用。
+ */
+static slcan_bin_frame_t bulk_tx_frames[SLCAN_BIN_MAX_BATCH];
+
+/* 半帧停滞多久后丢弃并回 0x84（仅在半帧未完成时生效） */
+#define SLCAN_BULK_TIMEOUT_MS 100U
 /* USER CODE END PV */
 
 /** @addtogroup STM32_USB_OTG_DEVICE_LIBRARY
@@ -179,6 +196,7 @@ void cdc_task_init(void)
   usbtxTaskHandle = osThreadNew(usbtxTask, NULL, &usbtxTask_attributes);
   usbrxTaskHandle = osThreadNew(usbrxTask, NULL, &usbrxTask_attributes);
 
+  slcan_bulk_init(); // [Phase 2] 批量状态机从 ASCII/空闲状态开始
   slcan_init();
 }
 /* USER CODE END PRIVATE_FUNCTIONS_DECLARATION */
@@ -224,6 +242,13 @@ static int8_t CDC_DeInit_FS(void)
   /* USER CODE BEGIN 4 */
   USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef *)hUsbDeviceFS.pClassData;
 //  USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef *)hUsbDeviceFS.pClassDataCmsit[hUsbDeviceFS.id];
+
+  // [Phase 2] 串口关闭/断链：退出批量模式并复位状态机，避免下次打开
+  // 串口时仍停留在二进制解析路径或带着半帧。
+  bulk_mode_active = 0U;
+  can_set_bulk_mode(0U);
+  slcan_bulk_init();
+
   osMemoryPoolFree(usb_rx_msg_MemPool, hcdc->RxBuffer);
   return (USBD_OK);
   /* USER CODE END 4 */
@@ -497,16 +522,173 @@ typedef enum {
     PARSE_SLCAN,
     PARSE_RAW_LENGTH,
     PARSE_RAW,
-    PARSE_DISCARD
+    PARSE_DISCARD,
+    PARSE_BULK_MAGIC   // [Phase 2] 已收到 0x55，等待 0x00 进入批量模式
 
 } ParseState;
+
+/* USER CODE BEGIN BULK_HELPERS */
+// [Phase 2] 二进制批量模式辅助函数。仅在 usbrxTask 上下文调用。
+
+static void bulk_send_error(uint8_t code)
+{
+    uint8_t buf[3];
+    int32_t len = slcan_bin_encode_error(buf, sizeof(buf), code);
+
+    if (len > 0)
+        cdc_transmit(buf, (uint16_t)len);
+}
+
+static void bulk_handle_stats(void)
+{
+    slcan_bin_stats_t stats;
+    uint8_t buf[26];
+    int32_t len;
+
+    can_get_stats(&stats);
+    len = slcan_bin_encode_stats(buf, sizeof(buf), &stats);
+    if (len > 0)
+        cdc_transmit(buf, (uint16_t)len);
+}
+
+static void bulk_handle_tx_batch(void)
+{
+    const uint8_t *record = slcan_bulk_record_ptr();
+    size_t record_len = slcan_bulk_record_length();
+    int32_t count;
+    int32_t i;
+
+    count = slcan_bin_decode_tx_batch(record, record_len, bulk_tx_frames,
+                                      SLCAN_BIN_MAX_BATCH);
+    if (count < 0)
+    {
+        bulk_send_error(slcan_bin_error_code(count));
+        return;
+    }
+
+    // 批量模式下无法再发 ASCII 'O'；通道未打开时逐帧计为丢弃，避免把
+    // 消息永久积压在 TX 队列里。
+    if (can_is_enable() != ON_BUS)
+    {
+        for (i = 0; i < count; i++)
+            can_note_tx_drop();
+        return;
+    }
+
+    for (i = 0; i < count; i++)
+    {
+        const slcan_bin_frame_t *frame = &bulk_tx_frames[i];
+        can_tx_msg_t *tx_msg;
+        int32_t payload;
+
+        tx_msg = (can_tx_msg_t *)osMemoryPoolAlloc(can_tx_msg_MemPool, 0U);
+        if (tx_msg == NULL)
+        {
+            can_note_tx_drop();
+            continue;
+        }
+
+        tx_msg->header.TxFrameType =
+            ((frame->flags & SLCAN_BIN_FLAG_RTR) != 0U) ? FDCAN_REMOTE_FRAME
+                                                        : FDCAN_DATA_FRAME;
+        tx_msg->header.FDFormat =
+            ((frame->flags & SLCAN_BIN_FLAG_FD) != 0U) ? FDCAN_FD_CAN
+                                                       : FDCAN_CLASSIC_CAN;
+        tx_msg->header.IdType =
+            ((frame->flags & SLCAN_BIN_FLAG_EXT) != 0U) ? FDCAN_EXTENDED_ID
+                                                        : FDCAN_STANDARD_ID;
+        tx_msg->header.BitRateSwitch =
+            ((frame->flags & SLCAN_BIN_FLAG_BRS) != 0U) ? FDCAN_BRS_ON
+                                                        : FDCAN_BRS_OFF;
+        tx_msg->header.ErrorStateIndicator =
+            ((frame->flags & SLCAN_BIN_FLAG_ESI) != 0U) ? FDCAN_ESI_PASSIVE
+                                                        : FDCAN_ESI_ACTIVE;
+        tx_msg->header.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
+        tx_msg->header.MessageMarker = 0U;
+        tx_msg->header.Identifier = frame->id;
+        // 协议 dlc 就是 FDCAN DLC 码（0..15）
+        tx_msg->header.DataLength = frame->dlc;
+
+        memset(tx_msg->data, 0, sizeof(tx_msg->data));
+        payload = slcan_bin_payload_len(frame->flags, frame->dlc);
+        if (payload > 0)
+            memcpy(tx_msg->data, frame->data, (size_t)payload);
+
+        if (can_tx(tx_msg) != SLCAN_OK_NOT_RESPONSE)
+        {
+            // can_tx() 的失败路径已计数 can_note_tx_drop()
+            osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
+        }
+    }
+}
+
+static void bulk_enter(void)
+{
+    uint8_t ack[2] = {SLCAN_BIN_MAGIC, SLCAN_BIN_TYPE_ENTER};
+
+    // 允许在 ON_BUS 时进入：进入后本任务只解析二进制，主机无法再用
+    // ASCII 'O' 开通道，所以实际使用顺序是“配置 -> O -> H1 -> 进入”。
+    // 切换窗口内可能已排队少量 ASCII RX 帧，主机应按“忽略非 0x55 字节”
+    // 的方式越过它们（Python 工具的流解码器就是这么做的）。
+    slcan_bulk_init();
+    bulk_last_activity_ms = HAL_GetTick();
+    can_set_bulk_mode(1U);
+    bulk_mode_active = 1U;
+    cdc_transmit(ack, (uint16_t)sizeof(ack));
+}
+
+static void bulk_exit(void)
+{
+    uint8_t ack[2] = {SLCAN_BIN_MAGIC, SLCAN_BIN_TYPE_EXIT};
+
+    // 先入队 ACK 再切换编码路径；主机以 0x55 0x7F 作为批量流结束标志。
+    cdc_transmit(ack, (uint16_t)sizeof(ack));
+    bulk_mode_active = 0U;
+    can_set_bulk_mode(0U);
+    slcan_bulk_init();
+}
+
+static void bulk_handle_event(slcan_bulk_event_t evt)
+{
+    switch (evt)
+    {
+    case SLCAN_BULK_EVT_RECORD_READY:
+        if (slcan_bulk_record_type() == SLCAN_BIN_TYPE_TX_BATCH)
+            bulk_handle_tx_batch();
+        else if (slcan_bulk_record_type() == SLCAN_BIN_TYPE_STATS_QUERY)
+            bulk_handle_stats();
+        else
+            bulk_send_error(SLCAN_BIN_ERRC_TYPE);
+        break;
+
+    case SLCAN_BULK_EVT_ERROR:
+        bulk_send_error(slcan_bulk_last_error());
+        break;
+
+    case SLCAN_BULK_EVT_ENTER:
+    {
+        // 已在批量模式中重复进入：幂等回显
+        uint8_t ack[2] = {SLCAN_BIN_MAGIC, SLCAN_BIN_TYPE_ENTER};
+        cdc_transmit(ack, (uint16_t)sizeof(ack));
+        break;
+    }
+
+    case SLCAN_BULK_EVT_EXIT:
+        bulk_exit();
+        break;
+
+    default:
+        break;
+    }
+}
+/* USER CODE END BULK_HELPERS */
 
 void usbrxTask(void *argument)
 {
   usb_rx_msg_buf_t usb_rx_msg;
   int32_t result = 0;
   osStatus_t status;
-  
+
   ParseState state = PARSE_IDLE;
   // [FIX-P0-OVF] 缓冲区 139 字节，uint8_t 计数在越界前就会回绕，改用 uint16_t
   uint16_t data_index = 0;
@@ -518,24 +700,62 @@ void usbrxTask(void *argument)
     {
       for (uint32_t i = 0; i < usb_rx_msg.len; i++)
       {
+        uint8_t byte = usb_rx_msg.buf[i];
+
+        // [Phase 2] 批量模式：所有字节交给纯逻辑状态机（支持跨 USB 包累积）。
+        if (bulk_mode_active)
+        {
+          bulk_last_activity_ms = HAL_GetTick();
+          bulk_handle_event(slcan_bulk_feed(byte));
+          continue;
+        }
+
+      reprocess:
         if(state == PARSE_IDLE)
         {
           data_index = 0;
-          if (usb_rx_msg.buf[i] > SLCAN_EH_START)
+          // [Phase 2] 增强模式 (H1) 下探测二进制进入记录 0x55 0x00。
+          // 0x55 ('U') 不是本固件实现的 ASCII 命令；只有后随 0x00 时
+          // 才切换到批量模式，其它情况仍按原 ASCII 路径处理。
+          if (slcan_is_enhance_mode() && (byte == SLCAN_BIN_MAGIC))
           {
-            if(slcan_is_enhance_mode())
-              state = PARSE_RAW_LENGTH;
+            state = PARSE_BULK_MAGIC;
           }
           else
           {
-            state = PARSE_SLCAN;
+            if (byte > SLCAN_EH_START)
+            {
+              if(slcan_is_enhance_mode())
+                state = PARSE_RAW_LENGTH;
+            }
+            else
+            {
+              state = PARSE_SLCAN;
+            }
+            data[data_index++] = byte;
           }
-          data[data_index++] = usb_rx_msg.buf[i];
+        }
+        else if(state == PARSE_BULK_MAGIC)
+        {
+          if (byte == SLCAN_BIN_TYPE_ENTER)
+          {
+            state = PARSE_IDLE;
+            bulk_enter();
+          }
+          else
+          {
+            // 不是进入记录：0x55 作为普通 ASCII 行的行首，
+            // 当前字节按 ASCII 流重新处理。
+            state = PARSE_SLCAN;
+            data_index = 0;
+            data[data_index++] = SLCAN_BIN_MAGIC;
+            goto reprocess;
+          }
         }
         else if(state == PARSE_SLCAN)
         {
           //  Process one whole buffer
-          if (usb_rx_msg.buf[i] == '\r')
+          if (byte == '\r')
           {
             result = slcan_parse_str(data, data_index);
             if (result == SLCAN_OK)
@@ -557,7 +777,7 @@ void usbrxTask(void *argument)
           }
           else
           {
-            data[data_index++] = usb_rx_msg.buf[i];
+            data[data_index++] = byte;
           }
         }
         else if(state == PARSE_RAW_LENGTH)
@@ -565,14 +785,14 @@ void usbrxTask(void *argument)
           // [FIX-P0-OVF] raw_length 用 uint16_t 计算：uint8_t 下 0xFE/0xFF + 2
           // 会回绕成 0/1，使 PARSE_RAW 无边界地持续写入 data[]。
           // 合法总长 = 1 字节头 + 1 字节长度 + payload：下界为 2，上界为 SLCAN_MTU-1。
-          raw_length = (uint16_t)usb_rx_msg.buf[i] + 2U;
+          raw_length = (uint16_t)byte + 2U;
           if (raw_length > (SLCAN_MTU - 1))
           {
             state = PARSE_IDLE;
           }
           else
           {
-            data[data_index++] = usb_rx_msg.buf[i];
+            data[data_index++] = byte;
             state = PARSE_RAW;
           }
         }
@@ -585,7 +805,7 @@ void usbrxTask(void *argument)
           }
           else
           {
-            data[data_index++] = usb_rx_msg.buf[i];
+            data[data_index++] = byte;
             if(data_index == raw_length)
             {
               result = slcan_eh_parse_str(data);
@@ -600,7 +820,7 @@ void usbrxTask(void *argument)
         else if(state == PARSE_DISCARD)
         {
           // [FIX-P0-OVF] 丢弃整行直到 '\r'
-          if (usb_rx_msg.buf[i] == '\r')
+          if (byte == '\r')
           {
             state = PARSE_IDLE;
           }
@@ -619,7 +839,21 @@ void usbrxTask(void *argument)
     }
     else
     {
-      state = PARSE_IDLE;
+      // [Phase 2] 批量模式：只有“半帧停滞”才复位并回 0x84；
+      // 空闲但无半帧时保持批量模式，等待下一条记录。
+      if (bulk_mode_active)
+      {
+        if (slcan_bulk_has_partial() &&
+            ((HAL_GetTick() - bulk_last_activity_ms) >= SLCAN_BULK_TIMEOUT_MS))
+        {
+          slcan_bulk_reset();
+          bulk_send_error(SLCAN_BIN_ERRC_SYNC);
+        }
+      }
+      else
+      {
+        state = PARSE_IDLE;
+      }
     }
   }
 }
@@ -642,11 +876,13 @@ void cdc_task_monitor(void)
 }
 
 // Enqueue data for transmission over USB CDC to host
-void cdc_transmit(uint8_t *buf, uint16_t len)
+// 返回 1 表示成功入队；0 表示池/队列满或参数失败。
+int cdc_transmit(uint8_t *buf, uint16_t len)
 {
   if (osMemoryPoolGetSpace(usb_tx_msg_MemPool) != 0)
   {
     usb_tx_msg_buf_t *usb_tx_msg_buf;
+    BaseType_t queued;
     usb_tx_msg_buf = (usb_tx_msg_buf_t *)osMemoryPoolAlloc(usb_tx_msg_MemPool, 0U);
 
     if (usb_tx_msg_buf != NULL)
@@ -655,20 +891,31 @@ void cdc_transmit(uint8_t *buf, uint16_t len)
       usb_tx_msg_buf->len = len;
 
       if (__get_IPSR() != 0U)
-        xQueueSendToBackFromISR(usb_tx_Queue, &usb_tx_msg_buf, NULL);
+        queued = xQueueSendToBackFromISR(usb_tx_Queue, &usb_tx_msg_buf, NULL);
       else
-        xQueueSendToBack(usb_tx_Queue, &usb_tx_msg_buf, 0);
+        queued = xQueueSendToBack(usb_tx_Queue, &usb_tx_msg_buf, 0);
+
+      // [Phase 2] 队列满时释放消息块，避免泄漏；返回失败让 0x82 统计
+      // 可以保留增量并在下一个 50 ms 周期重试。
+      if (queued != pdPASS)
+      {
+        osMemoryPoolFree(usb_tx_msg_MemPool, usb_tx_msg_buf);
+        error_assert(ERR_FULLBUF_USBTX);
+        return 0;
+      }
+
+      return 1;
     }
     else
     {
       error_assert(ERR_FULLBUF_USBTX);
-      return;
+      return 0;
     }
   }
   else
   {
     error_assert(ERR_FULLBUF_USBTX);
-    return;
+    return 0;
   }
 }
 

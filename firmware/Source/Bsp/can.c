@@ -31,6 +31,34 @@ volatile uint32_t can_rx_pool_drop_count = 0;
 volatile uint32_t can_rx_enqueue_drop_count = 0;
 volatile uint32_t can_rx_fifo_lost_count = 0;
 
+// [Phase 2] 累计统计：每次 can_enable() 清零，供 0x83 统计响应使用
+static volatile uint32_t can_tx_frames_total = 0;
+static volatile uint32_t can_rx_frames_total = 0;
+volatile uint32_t can_bus_off_count = 0;
+
+// [Phase 2] 批量模式标志与 TX 完成/丢帧增量计数。
+// done/drop 由 ISR 或 usbrxTask 写入，reported 只由 canrxTask 写入；
+// Cortex-M4 上对齐 32 位读写是原子的，用“累计值 - 已上报值”取增量，
+// 读写之间新增的计数会留到下一次上报，不会丢。
+static volatile uint8_t can_bulk_mode = 0;
+static volatile uint32_t can_bulk_tx_done_total = 0;
+static volatile uint32_t can_bulk_tx_drop_total = 0;
+static uint32_t can_bulk_tx_done_reported = 0;
+static uint32_t can_bulk_tx_drop_reported = 0;
+static uint32_t can_bulk_tx_done_last_ms = 0;
+
+// 0x82 汇总周期：空闲分支与“持续 RX 时每帧检查”共用
+#define CAN_BULK_TX_DONE_PERIOD_MS 50U
+
+// [Phase 2] FDCAN 16 位硬件时间戳计数器的回绕次数（TSW 中断维护）
+static volatile uint32_t can_rx_ts_epoch = 0;
+
+// [Phase 2] 批量 RX 编码缓冲放静态存储，避免占用 512 B 的 canrxTask 栈。
+#define CAN_RX_BIN_BUF_SIZE (3U + 10U + SLCAN_BIN_MAX_DATA)
+static slcan_bin_frame_t can_rx_bin_frame;
+static uint8_t can_rx_bin_buf[CAN_RX_BIN_BUF_SIZE];
+static uint8_t can_tx_done_buf[10];
+
 // Structure for CAN/FD bitrate configuration
 typedef struct can_bitrate_cfg_
 {
@@ -122,6 +150,16 @@ void can_enable(void)
 
         HAL_FDCAN_Init(&can_handle);
 
+        // [Phase 2] 16 位硬件时间戳计数器：TCP=1，计数单位随标称位时间变化。
+        // 回绕由 HAL_FDCAN_TimestampWraparoundCallback 计数扩展为 u32。
+        // 这些配置必须在 HAL_FDCAN_Start() 之前、State == READY 时完成。
+        HAL_FDCAN_ConfigTimestampCounter(&can_handle, FDCAN_TIMESTAMP_PRESC_1);
+        HAL_FDCAN_EnableTimestampCounter(&can_handle, FDCAN_TIMESTAMP_INTERNAL);
+        HAL_FDCAN_ResetTimestampCounter(&can_handle);
+        // 清掉上一次会话可能残留的 TSW 标志，避免第一帧被误判为跨回绕
+        __HAL_FDCAN_CLEAR_FLAG(&can_handle, FDCAN_FLAG_TIMESTAMP_WRAPAROUND);
+        can_rx_ts_epoch = 0;
+
         // This is a must for high data bit rates, especially for isolated transceivers
         HAL_FDCAN_ConfigTxDelayCompensation(
             &can_handle,
@@ -167,13 +205,28 @@ void can_enable(void)
 
         HAL_FDCAN_ActivateNotification(&can_handle, FDCAN_IT_TX_FIFO_EMPTY, 0);
 
+        // [Phase 2] 16 位时间戳回绕通知，用于扩展 u32 时间戳
+        HAL_FDCAN_ActivateNotification(&can_handle, FDCAN_IT_TIMESTAMP_WRAPAROUND, 0);
+
         HAL_FDCAN_Start(&can_handle);
 
         bus_state = ON_BUS;
 
         osThreadFlagsSet(ledrdyTaskHandle, LED_STATE_BLINK_200MS);
 
+        // [Phase 2] 每次开通道重置累计统计与批量计数
         can_tx_frame_count = 0;
+        can_tx_frames_total = 0;
+        can_rx_frames_total = 0;
+        can_rx_pool_drop_count = 0;
+        can_rx_enqueue_drop_count = 0;
+        can_rx_fifo_lost_count = 0;
+        can_bus_off_count = 0;
+        can_bulk_tx_done_total = 0;
+        can_bulk_tx_drop_total = 0;
+        can_bulk_tx_done_reported = 0;
+        can_bulk_tx_drop_reported = 0;
+        can_bulk_tx_done_last_ms = HAL_GetTick();
     }
 }
 
@@ -186,8 +239,19 @@ void can_disable(void)
         HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_RX_FIFO0_NEW_MESSAGE | FDCAN_IT_RX_FIFO0_MESSAGE_LOST);
         HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_DATA_PROTOCOL_ERROR | FDCAN_IT_ARB_PROTOCOL_ERROR | FDCAN_IT_ERROR_WARNING | FDCAN_IT_BUS_OFF);
         HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_TX_COMPLETE);
+        HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_TIMESTAMP_WRAPAROUND);
         HAL_FDCAN_DeInit(&can_handle);
         bus_state = OFF_BUS;
+
+        // [Phase 2] 关闭通道：退出批量模式并复位累积状态，避免下一次
+        // 开通道时把旧的完成/丢帧计数或半截时间戳 epoch 带进来。
+        can_set_bulk_mode(0);
+        can_rx_ts_epoch = 0;
+        can_bulk_tx_done_total = 0;
+        can_bulk_tx_drop_total = 0;
+        can_bulk_tx_done_reported = 0;
+        can_bulk_tx_drop_reported = 0;
+        can_bulk_tx_done_last_ms = HAL_GetTick();
 
         xQueueReset(can_tx_Queue);
         osMemoryPoolDelete(can_tx_msg_MemPool);
@@ -204,6 +268,50 @@ void can_disable(void)
 enum can_bus_state can_is_enable(void)
 {
     return bus_state;
+}
+
+// [Phase 2] 批量模式开关。进入时清零增量计数；退出时把已累计但未上报的
+// 增量标记为已上报，避免切换后泄漏到下一次批量会话。
+void can_set_bulk_mode(uint8_t on)
+{
+    if (on != 0U)
+    {
+        can_bulk_mode = 1U;
+        can_bulk_tx_done_total = 0;
+        can_bulk_tx_drop_total = 0;
+        can_bulk_tx_done_reported = 0;
+        can_bulk_tx_drop_reported = 0;
+        can_bulk_tx_done_last_ms = HAL_GetTick();
+    }
+    else
+    {
+        can_bulk_mode = 0U;
+        can_bulk_tx_done_reported = can_bulk_tx_done_total;
+        can_bulk_tx_drop_reported = can_bulk_tx_drop_total;
+    }
+}
+
+uint8_t can_is_bulk_mode(void)
+{
+    return can_bulk_mode;
+}
+
+void can_note_tx_drop(void)
+{
+    can_bulk_tx_drop_total++;
+}
+
+void can_get_stats(slcan_bin_stats_t *stats)
+{
+    if (stats == NULL)
+        return;
+
+    stats->tx_frames = can_tx_frames_total;
+    stats->rx_frames = can_rx_frames_total;
+    stats->rx_pool_drop = can_rx_pool_drop_count;
+    stats->rx_enqueue_drop = can_rx_enqueue_drop_count;
+    stats->rx_fifo_lost = can_rx_fifo_lost_count;
+    stats->bus_off_count = can_bus_off_count;
 }
 
 void can_set_data_bitrate(enum can_data_bitrate bitrate)
@@ -518,6 +626,7 @@ int32_t can_tx(can_tx_msg_t *tx_msg)
     if (uxQueueSpacesAvailable(can_tx_Queue) == 0)
     {
         error_assert(ERR_FULLBUF_CANTX);
+        can_note_tx_drop(); // [Phase 2] 批量 0x82 统计
         //osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
         return SLCAN_ERROR;
     }
@@ -542,6 +651,7 @@ int32_t can_tx(can_tx_msg_t *tx_msg)
 
         // 检查空间后仍可能被其他生产者抢占，入队失败按原逻辑报错
         error_assert(ERR_FULLBUF_CANTX);
+        can_note_tx_drop(); // [Phase 2] 批量 0x82 统计
         return SLCAN_ERROR;
     }
 }
@@ -586,20 +696,26 @@ void can_tx_process_once(void)
             if (status != HAL_OK)
             {
                 osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
-                cdc_transmit(SLCAN_RET_ERR, SLCAN_RET_LEN);
+                can_note_tx_drop(); // [Phase 2] 批量 0x82 统计
+                // 批量模式下错误由 0x82 dropped 字段上报，不发 ASCII BEL
+                if (!can_bulk_mode)
+                    cdc_transmit(SLCAN_RET_ERR, SLCAN_RET_LEN);
             }
             else
             {
                 osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
                 BOARD_LEDTX_ON();
                 can_tx_frame_count++;
+                can_tx_frames_total++; // [Phase 2] 统计响应 tx_frames
             }
         }
         else
         {
             if (ProtocolStatus.BusOff == 1 || uxQueueSpacesAvailable(can_tx_Queue) == 0)
             {
-                cdc_transmit(SLCAN_RET_ERR, SLCAN_RET_LEN);
+                can_note_tx_drop(); // [Phase 2] 批量 0x82 统计
+                if (!can_bulk_mode)
+                    cdc_transmit(SLCAN_RET_ERR, SLCAN_RET_LEN);
                 osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
             }
             else
@@ -624,6 +740,82 @@ void canrxTask(void *argument)
     }
 }
 
+// [Phase 2] FDCAN RX 头 -> slcan_bin flags
+static uint8_t can_rx_bin_flags(const FDCAN_RxHeaderTypeDef *header)
+{
+    uint8_t flags = 0U;
+
+    if (header->IdType == FDCAN_EXTENDED_ID)
+        flags |= SLCAN_BIN_FLAG_EXT;
+    if (header->FDFormat == FDCAN_FD_CAN)
+        flags |= SLCAN_BIN_FLAG_FD;
+    if (header->BitRateSwitch == FDCAN_BRS_ON)
+        flags |= SLCAN_BIN_FLAG_BRS;
+    if (header->RxFrameType == FDCAN_REMOTE_FRAME)
+        flags |= SLCAN_BIN_FLAG_RTR;
+    // ESI 只在 FD 帧中有效；经典帧即使硬件头带该位也不能上报，
+    // 否则 slcan_bin 的 flags 校验会拒绝整条记录。
+    if (((flags & SLCAN_BIN_FLAG_FD) != 0U) &&
+        (header->ErrorStateIndicator == FDCAN_ESI_PASSIVE))
+        flags |= SLCAN_BIN_FLAG_ESI;
+
+    return flags;
+}
+
+// [Phase 2] 批量模式下把一帧 RX 编码为 0x02 记录。
+// 使用文件静态缓冲（约 153 B），不占用 512 B 的 canrxTask 栈。
+static void can_rx_encode_bin(can_rx_msg_t *rx_msg)
+{
+    int32_t payload;
+    int32_t len;
+
+    can_rx_bin_frame.flags = can_rx_bin_flags(&rx_msg->header);
+    can_rx_bin_frame.dlc = (uint8_t)rx_msg->header.DataLength;
+    can_rx_bin_frame.id = rx_msg->header.Identifier;
+    can_rx_bin_frame.timestamp = rx_msg->timestamp;
+
+    payload = slcan_bin_payload_len(can_rx_bin_frame.flags,
+                                    can_rx_bin_frame.dlc);
+    if (payload > 0)
+        memcpy(can_rx_bin_frame.data, rx_msg->data, (size_t)payload);
+
+    len = slcan_bin_encode_rx_record(can_rx_bin_buf, sizeof(can_rx_bin_buf),
+                                     &can_rx_bin_frame);
+    if (len > 0)
+        cdc_transmit(can_rx_bin_buf, (uint16_t)len);
+}
+
+// [Phase 2] 把自上次上报以来的 TX 完成/丢帧增量发一次。
+// 调用点：50 ms 空转分支 + 持续 RX 时每帧的时间检查，保证周期 ≤50 ms。
+// 无增量时不发送，避免空闲时每 50 ms 产生一条无意义记录。
+static void can_bulk_send_tx_done(void)
+{
+    uint32_t done = can_bulk_tx_done_total;
+    uint32_t drop = can_bulk_tx_drop_total;
+    uint32_t d_done = done - can_bulk_tx_done_reported;
+    uint32_t d_drop = drop - can_bulk_tx_drop_reported;
+    slcan_bin_tx_done_t report;
+    int32_t len;
+
+    if ((d_done == 0U) && (d_drop == 0U))
+        return;
+
+    report.completed = d_done;
+    report.dropped = d_drop;
+    len = slcan_bin_encode_tx_done(can_tx_done_buf, sizeof(can_tx_done_buf),
+                                   &report);
+    if (len > 0)
+    {
+        // 只有真正入队成功才推进“已上报”快照；USB 队列满时保留增量，
+        // 下一个 50 ms 周期重试。
+        if (cdc_transmit(can_tx_done_buf, (uint16_t)len) != 0)
+        {
+            can_bulk_tx_done_reported = done;
+            can_bulk_tx_drop_reported = drop;
+        }
+    }
+}
+
 void can_rx_process(void)
 {
     can_rx_msg_t *rx_msg;
@@ -633,18 +825,41 @@ void can_rx_process(void)
     {
         if (xQueueReceive(can_rx_Queue, &rx_msg, 50) == pdPASS)
         {
-            msg_len = slcan_parse_frame((uint8_t *)&msg_buf, &rx_msg->header, rx_msg->data);
-            // Transmit message via USB-CDC
-            if (msg_len > 0)
+            if (can_bulk_mode)
             {
-                cdc_transmit(msg_buf, msg_len);
+                can_rx_encode_bin(rx_msg);
+            }
+            else
+            {
+                msg_len = slcan_parse_frame((uint8_t *)&msg_buf, &rx_msg->header, rx_msg->data);
+                // Transmit message via USB-CDC
+                if (msg_len > 0)
+                {
+                    cdc_transmit(msg_buf, msg_len);
+                }
             }
             osMemoryPoolFree(can_rx_msg_MemPool, rx_msg);
 			BOARD_LEDRX_ON();
+
+            // [Phase 2] 持续 RX 时队列不会空 50 ms，超时分支可能永远不执行；
+            // 每帧顺带检查一次，保证 0x82 的汇总周期不超过 50 ms。
+            if (can_bulk_mode &&
+                ((HAL_GetTick() - can_bulk_tx_done_last_ms) >=
+                 CAN_BULK_TX_DONE_PERIOD_MS))
+            {
+                can_bulk_send_tx_done();
+                can_bulk_tx_done_last_ms = HAL_GetTick();
+            }
         }
         else
         {
 			BOARD_LEDRX_OFF();
+            // [Phase 2] 批量模式：利用 50 ms 空转汇总发送 0x82
+            if (can_bulk_mode)
+            {
+                can_bulk_send_tx_done();
+                can_bulk_tx_done_last_ms = HAL_GetTick();
+            }
         }
     }
 }
@@ -653,6 +868,27 @@ void can_rx_process(void)
 FDCAN_HandleTypeDef *can_gethandle(void)
 {
     return &can_handle;
+}
+
+// [Phase 2] 把 FDCAN 16 位硬件时间戳扩展为 u32。
+//
+// 口径：TSCC.TCP = 1，计数单位等于当前标称位时间（例如 1 Mbit/s -> 1 us，
+// 125 kbit/s -> 8 us），因此同一连接内切换标称波特率后时间单位会变化。
+// 扩展值在 2^32 tick 后回绕（1 Mbit/s 下约 71.6 分钟）。
+//
+// 回绕处理：HAL 的 IRQ handler 先调用 RxFifo0Callback、后处理 TSW 中断，
+// 所以必须读取 IR.TSW 判断本次回绕是否已经计入 can_rx_ts_epoch；具体
+// 三种情况见 slcan_bin_extend_timestamp() 的注释。假设帧采样到 ISR 服务
+// 之间最多跨过一次 16 位回绕（1 Mbit/s 下 65.5 ms，125 kbit/s 下 524 ms）。
+static uint32_t can_rx_timestamp_extend(FDCAN_HandleTypeDef *hfdcan,
+                                        uint32_t raw)
+{
+    uint16_t ts = (uint16_t)(raw & 0xFFFFU);
+    uint16_t now = HAL_FDCAN_GetTimestampCounter(hfdcan);
+    int wrap_pending =
+        (__HAL_FDCAN_GET_FLAG(hfdcan, FDCAN_FLAG_TIMESTAMP_WRAPAROUND) != 0U);
+
+    return slcan_bin_extend_timestamp(ts, now, can_rx_ts_epoch, wrap_pending);
 }
 
 void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
@@ -679,6 +915,9 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
         else
         {
             HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &(rx_msg->header), rx_msg->data);
+            // [Phase 2] 采集并扩展硬件时间戳
+            rx_msg->timestamp = can_rx_timestamp_extend(hfdcan,
+                                                        rx_msg->header.RxTimestamp);
             // [FIX-P1-RXDROP] 删除"池只剩 0 块就主动丢弃当前帧"的启发式；
             // 真正尝试入队，失败（软件队列满）才释放并计数
             if (xQueueSendToBackFromISR(can_rx_Queue, &rx_msg, NULL) != pdPASS)
@@ -686,16 +925,28 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
                 osMemoryPoolFree(can_rx_msg_MemPool, rx_msg);
                 can_rx_enqueue_drop_count++;
             }
+            else
+            {
+                can_rx_frames_total++; // [Phase 2] 统计响应 rx_frames
+            }
         }
     }
 }
 
 void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t ErrorStatusITs)
 {
-    if (ErrorStatusITs == FDCAN_IT_BUS_OFF)
+    if ((ErrorStatusITs & FDCAN_IT_BUS_OFF) != 0U)
     {
+        can_bus_off_count++; // [Phase 2] 统计响应 bus_off_count
         CLEAR_BIT(hfdcan->Instance->CCCR, FDCAN_CCCR_INIT);
     }
+}
+
+// [Phase 2] 16 位时间戳计数器回绕：维护扩展 u32 的高 16 位。
+void HAL_FDCAN_TimestampWraparoundCallback(FDCAN_HandleTypeDef *hfdcan)
+{
+    (void)hfdcan;
+    can_rx_ts_epoch++;
 }
 
 void HAL_FDCAN_ErrorCallback(FDCAN_HandleTypeDef *hfdcan)
@@ -705,7 +956,10 @@ void HAL_FDCAN_ErrorCallback(FDCAN_HandleTypeDef *hfdcan)
         if(can_tx_frame_count)
         {
             can_tx_frame_count--;
-            cdc_transmit(SLCAN_RET_ERR, SLCAN_RET_LEN);
+            if (can_bulk_mode)
+                can_note_tx_drop(); // [Phase 2] 协议错误按丢帧计入 0x82
+            else
+                cdc_transmit(SLCAN_RET_ERR, SLCAN_RET_LEN);
         }
     }
     hfdcan->ErrorCode = 0;
@@ -723,7 +977,16 @@ void HAL_FDCAN_TxBufferCompleteCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t Bu
             {
                 can_tx_frame_count--;
             }
-            cdc_transmit(SLCAN_RET_OK, SLCAN_RET_LEN);
+            if (can_bulk_mode)
+            {
+                // [Phase 2] 批量模式不逐帧发 ASCII '\r'，累计后由
+                // canrxTask 以 0x82 记录汇总上报（≤50 ms 延迟）。
+                can_bulk_tx_done_total++;
+            }
+            else
+            {
+                cdc_transmit(SLCAN_RET_OK, SLCAN_RET_LEN);
+            }
         }
         BufferIndexes >>= 1U;
     }
