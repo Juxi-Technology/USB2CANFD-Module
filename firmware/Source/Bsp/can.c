@@ -45,6 +45,10 @@ can_bitrate_cfg_t bitrate_nominal, bitrate_data = {0};
 QueueHandle_t can_tx_Queue;
 QueueHandle_t can_rx_Queue;
 
+// [FIX-P1-TXEVENT] TX 事件二值信号量：can_tx() 入队成功、TX 完成、TX FIFO 空
+// 三个事件源都会释放它，cantxTask 被唤醒后只做一轮“取队列 -> 填 FIFO”。
+osSemaphoreId_t can_tx_event_Semaphore;
+
 osMemoryPoolId_t can_rx_msg_MemPool;
 osMemoryPoolId_t can_tx_msg_MemPool;
 
@@ -76,6 +80,10 @@ void can_init(void)
 
     can_tx_Queue = xQueueCreate(32, sizeof(uint32_t));
     can_rx_Queue = xQueueCreate(32, sizeof(uint32_t));
+
+    // [FIX-P1-TXEVENT] 必须在创建 cantxTask 之前创建，否则任务首次
+    // osSemaphoreAcquire(NULL) 会立即返回错误并空转。
+    can_tx_event_Semaphore = osSemaphoreNew(1U, 0U, NULL);
 
     can_tx_msg_MemPool = osMemoryPoolNew(32, sizeof(can_tx_msg_t), NULL);
     can_rx_msg_MemPool = osMemoryPoolNew(32, sizeof(can_rx_msg_t), NULL);
@@ -515,25 +523,46 @@ int32_t can_tx(can_tx_msg_t *tx_msg)
     }
     else
     {
-        if (__get_IPSR() != 0U)
-            xQueueSendToBackFromISR(can_tx_Queue, &tx_msg, NULL);
-        else
-            xQueueSendToBack(can_tx_Queue, &tx_msg, 0);
-    }
+        BaseType_t queued;
 
-    return SLCAN_OK_NOT_RESPONSE;
+        if (__get_IPSR() != 0U)
+            queued = xQueueSendToBackFromISR(can_tx_Queue, &tx_msg, NULL);
+        else
+            queued = xQueueSendToBack(can_tx_Queue, &tx_msg, 0);
+
+        if (queued == pdPASS)
+        {
+            // [FIX-P1-TXEVENT] 仅在入队成功后唤醒 cantxTask。
+            // osSemaphoreRelease 在本项目的 CMSIS-RTOS2 实现中会检测 IS_IRQ()
+            // 并自动走 xSemaphoreGiveFromISR，因此线程/ISR 两种上下文都安全。
+            if (can_tx_event_Semaphore != NULL)
+                osSemaphoreRelease(can_tx_event_Semaphore);
+            return SLCAN_OK_NOT_RESPONSE;
+        }
+
+        // 检查空间后仍可能被其他生产者抢占，入队失败按原逻辑报错
+        error_assert(ERR_FULLBUF_CANTX);
+        return SLCAN_ERROR;
+    }
 }
 
 void cantxTask(void *argument)
 {
     for (;;)
     {
-        can_tx_process();
+        // [FIX-P1-TXEVENT] 事件驱动：无事件时永久阻塞，不再周期性轮询队列。
+        if (osSemaphoreAcquire(can_tx_event_Semaphore, osWaitForever) == osOK)
+        {
+            can_tx_process_once();
+        }
     }
 }
 
-// Process data from CAN tx/rx circular buffers
-void can_tx_process(void)
+// Process data from the CAN tx queue: one event-driven pass.
+// [FIX-P1-TXEVENT] 原 for(;;) 忙等循环改为单次处理：持续取队列并填充 TX FIFO，
+// 直到队列空或 FIFO 满；FIFO 满时把消息塞回队首并结束本轮，由 TX 完成 /
+// TX FIFO 空 ISR 释放信号量后再次唤醒，避免 osDelay(1) 轮询。
+void can_tx_process_once(void)
 {
     uint32_t status;
     can_tx_msg_t *tx_msg;
@@ -541,52 +570,48 @@ void can_tx_process(void)
     FDCAN_ProtocolStatusTypeDef ProtocolStatus;
     for (;;)
     {
-        if (xQueueReceive(can_tx_Queue, &tx_msg, 50) == pdPASS)
+        if (xQueueReceive(can_tx_Queue, &tx_msg, 0) != pdPASS)
         {
-            HAL_FDCAN_GetProtocolStatus(&can_handle, &ProtocolStatus);
-            if (HAL_FDCAN_GetTxFifoFreeLevel(&can_handle) > 0 && (ProtocolStatus.BusOff == 0))
+            BOARD_LEDTX_OFF();
+            return;
+        }
+
+        HAL_FDCAN_GetProtocolStatus(&can_handle, &ProtocolStatus);
+        if (HAL_FDCAN_GetTxFifoFreeLevel(&can_handle) > 0 && (ProtocolStatus.BusOff == 0))
+        {
+            // Transmit can frame
+            status = HAL_FDCAN_AddMessageToTxFifoQ(&can_handle, &tx_msg->header, tx_msg->data);
+            // This drops the packet if it fails (no retry). Failure is unlikely
+            // since we check if there is a TX mailbox free.
+            if (status != HAL_OK)
             {
-                // Transmit can frame
-                status = HAL_FDCAN_AddMessageToTxFifoQ(&can_handle, &tx_msg->header, tx_msg->data);
-                // This drops the packet if it fails (no retry). Failure is unlikely
-                // since we check if there is a TX mailbox free.
-                if (status != HAL_OK)
-                {
-                    osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
-                    cdc_transmit(SLCAN_RET_ERR, SLCAN_RET_LEN);
-                    // xQueueSendToFront(can_tx_Queue, &tx_msg, 0);
-                }
-                else
-                {
-                    osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
-					BOARD_LEDTX_ON();
-                    can_tx_frame_count++;
-                }
+                osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
+                cdc_transmit(SLCAN_RET_ERR, SLCAN_RET_LEN);
             }
             else
             {
-                // xQueueSendToFront(can_tx_Queue, &tx_msg, 0);
-                // osThreadFlagsSet(ledtxTaskHandle, LED_STATE_ON);
-                // osDelay(2);
-                if (ProtocolStatus.BusOff == 1 || uxQueueSpacesAvailable(can_tx_Queue) == 0)
-                {
-                    cdc_transmit(SLCAN_RET_ERR, SLCAN_RET_LEN);
-                    osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
-                }
-                else
-                {
-                    xQueueSendToFront(can_tx_Queue, &tx_msg, 0);
-                    // [FIX-P1-TXBUSY] FIFO 满时立即重新取出会忙等并饿死低优先级
-                    // 的 USB 任务（cantxTask 优先级更高），requeue 后让出 1 tick
-                    osDelay(1);
-                }
-                
+                osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
                 BOARD_LEDTX_ON();
+                can_tx_frame_count++;
             }
         }
         else
         {
-            BOARD_LEDTX_OFF();
+            if (ProtocolStatus.BusOff == 1 || uxQueueSpacesAvailable(can_tx_Queue) == 0)
+            {
+                cdc_transmit(SLCAN_RET_ERR, SLCAN_RET_LEN);
+                osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
+            }
+            else
+            {
+                // [FIX-P1-TXEVENT] FIFO 满：消息放回队首，结束本轮处理，
+                // 等 TX 完成事件；不在这里 osDelay 轮询。
+                xQueueSendToFront(can_tx_Queue, &tx_msg, 0);
+                BOARD_LEDTX_ON();
+                return;
+            }
+
+            BOARD_LEDTX_ON();
         }
     }
 }
@@ -702,6 +727,21 @@ void HAL_FDCAN_TxBufferCompleteCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t Bu
         }
         BufferIndexes >>= 1U;
     }
+
+    // [FIX-P1-TXEVENT] TX 完成意味着 FIFO 空出了位置，唤醒 cantxTask 继续
+    // 发送上一轮因 FIFO 满而 requeue 的消息。二值信号量会自动合并多次释放。
+    if (can_tx_event_Semaphore != NULL)
+        osSemaphoreRelease(can_tx_event_Semaphore);
+}
+
+// [FIX-P1-TXEVENT] TX FIFO 变为空时同样唤醒 cantxTask。该中断已在
+// can_enable() 中通过 FDCAN_IT_TX_FIFO_EMPTY 使能。
+void HAL_FDCAN_TxFifoEmptyCallback(FDCAN_HandleTypeDef *hfdcan)
+{
+    (void)hfdcan;
+
+    if (can_tx_event_Semaphore != NULL)
+        osSemaphoreRelease(can_tx_event_Semaphore);
 }
 
 uint32_t can_tx_Queue_space;

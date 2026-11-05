@@ -80,7 +80,8 @@ extern "C"
     void can_set_std_filter(uint16_t id, uint16_t mask);
     void can_set_ext_filter(uint32_t id, uint32_t mask);
     int32_t can_tx(can_tx_msg_t *tx_msg);
-    void can_tx_process(void);
+    // [FIX-P1-TXEVENT] 单次事件驱动处理：队列空或 FIFO 满即返回
+    void can_tx_process_once(void);
 		void can_rx_process(void);
     FDCAN_HandleTypeDef *can_gethandle(void);
 		
