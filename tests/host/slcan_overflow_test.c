@@ -1,0 +1,386 @@
+/*
+ * Host-side regression test for the SLCAN USB RX parser.
+ *
+ * The feed() state machine below must stay line-by-line equivalent to
+ * usbrxTask() in firmware/Source/USB_Device/App/usbd_cdc_if.c.
+ * If the firmware parser changes, update this file to match.
+ *
+ * Build and run:
+ *   clang -fsanitize=address,undefined -g -O0 \
+ *     -o /tmp/slcan_overflow_test tests/host/slcan_overflow_test.c
+ *   /tmp/slcan_overflow_test
+ *
+ * The data buffer is allocated with exactly SLCAN_MTU bytes so that
+ * AddressSanitizer turns any out-of-bounds write into a hard failure.
+ */
+
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define SLCAN_MTU (1 + 8 + 1 + 128 + 1)
+#define SLCAN_EH_START (0x80)
+#define SLCAN_ERROR (-1)
+#define SLCAN_OK (0)
+
+typedef enum {
+    PARSE_IDLE,
+    PARSE_SLCAN,
+    PARSE_RAW_LENGTH,
+    PARSE_RAW,
+    PARSE_DISCARD
+} ParseState;
+
+typedef struct {
+    ParseState state;
+    uint16_t data_index;
+    uint16_t raw_length;
+    uint8_t *data;              /* exactly SLCAN_MTU bytes */
+    int enhance;
+    unsigned parse_calls;       /* slcan_parse_str() calls */
+    unsigned eh_parse_calls;    /* slcan_eh_parse_str() calls */
+    unsigned last_parse_len;
+    unsigned acks;              /* cdc_transmit() calls */
+} Parser;
+
+static Parser *g_cur;          /* parser under test, for the stubs below */
+static int failures;
+
+static void check(int cond, const char *what)
+{
+    if (!cond)
+    {
+        failures++;
+        printf("FAIL: %s\n", what);
+    }
+}
+
+/* --- stubs replacing the firmware dependencies ------------------------- */
+
+static int32_t slcan_parse_str_stub(uint8_t *buf, uint8_t len)
+{
+    (void)buf;
+    g_cur->parse_calls++;
+    g_cur->last_parse_len = len;
+    return SLCAN_OK;
+}
+
+static int32_t slcan_eh_parse_str_stub(uint8_t *buf)
+{
+    (void)buf;
+    g_cur->eh_parse_calls++;
+    return SLCAN_OK;
+}
+
+static void cdc_transmit_stub(uint8_t *buf, uint16_t len)
+{
+    (void)buf;
+    (void)len;
+    g_cur->acks++;
+}
+
+/* --- mirror of the fixed usbrxTask() parser ---------------------------- */
+
+static void feed(Parser *p, const uint8_t *buf, uint32_t len)
+{
+    g_cur = p;
+    for (uint32_t i = 0; i < len; i++)
+    {
+        if (p->state == PARSE_IDLE)
+        {
+            p->data_index = 0;
+            if (buf[i] > SLCAN_EH_START)
+            {
+                if (p->enhance)
+                    p->state = PARSE_RAW_LENGTH;
+            }
+            else
+            {
+                p->state = PARSE_SLCAN;
+            }
+            p->data[p->data_index++] = buf[i];
+        }
+        else if (p->state == PARSE_SLCAN)
+        {
+            if (buf[i] == '\r')
+            {
+                int32_t result = slcan_parse_str_stub(p->data, (uint8_t)p->data_index);
+                if (result == SLCAN_OK)
+                {
+                    cdc_transmit_stub(NULL, 0);
+                }
+                else if (result == SLCAN_ERROR)
+                {
+                    cdc_transmit_stub(NULL, 0);
+                }
+                p->state = PARSE_IDLE;
+            }
+            else if (p->data_index >= SLCAN_MTU)
+            {
+                p->state = PARSE_DISCARD;
+            }
+            else
+            {
+                p->data[p->data_index++] = buf[i];
+            }
+        }
+        else if (p->state == PARSE_RAW_LENGTH)
+        {
+            p->raw_length = (uint16_t)buf[i] + 2U;
+            if (p->raw_length > (SLCAN_MTU - 1))
+            {
+                p->state = PARSE_IDLE;
+            }
+            else
+            {
+                p->data[p->data_index++] = buf[i];
+                p->state = PARSE_RAW;
+            }
+        }
+        else if (p->state == PARSE_RAW)
+        {
+            if (p->data_index >= SLCAN_MTU)
+            {
+                p->state = PARSE_IDLE;
+            }
+            else
+            {
+                p->data[p->data_index++] = buf[i];
+                if (p->data_index == p->raw_length)
+                {
+                    int32_t result = slcan_eh_parse_str_stub(p->data);
+                    if (result == SLCAN_ERROR)
+                    {
+                        cdc_transmit_stub(NULL, 0);
+                    }
+                    p->state = PARSE_IDLE;
+                }
+            }
+        }
+        else if (p->state == PARSE_DISCARD)
+        {
+            if (buf[i] == '\r')
+            {
+                p->state = PARSE_IDLE;
+            }
+        }
+    }
+}
+
+/* --- test helpers ------------------------------------------------------ */
+
+static void parser_init(Parser *p, int enhance)
+{
+    memset(p, 0, sizeof(*p));
+    p->state = PARSE_IDLE;
+    p->enhance = enhance;
+    p->data = (uint8_t *)malloc(SLCAN_MTU);
+    if (p->data == NULL)
+    {
+        perror("malloc");
+        exit(2);
+    }
+    memset(p->data, 0xCC, SLCAN_MTU);
+}
+
+static void parser_free(Parser *p)
+{
+    free(p->data);
+    p->data = NULL;
+}
+
+static void parser_sanity(const Parser *p, const char *where)
+{
+    if (p->data_index > SLCAN_MTU)
+    {
+        failures++;
+        printf("FAIL: %s: data_index=%u > SLCAN_MTU\n", where, p->data_index);
+    }
+    if (p->state == PARSE_RAW && p->raw_length > (SLCAN_MTU - 1))
+    {
+        failures++;
+        printf("FAIL: %s: raw_length=%u out of range in PARSE_RAW\n", where, p->raw_length);
+    }
+}
+
+/* --- test cases -------------------------------------------------------- */
+
+static void test_short_line(void)
+{
+    Parser p;
+    const char *s = "t1231\r";
+
+    printf("case: short valid ASCII line\n");
+    parser_init(&p, 1);
+    feed(&p, (const uint8_t *)s, (uint32_t)strlen(s));
+    check(p.parse_calls == 1, "short line parsed exactly once");
+    check(p.last_parse_len == 5, "short line length == 5");
+    check(p.state == PARSE_IDLE, "short line ends in PARSE_IDLE");
+    check(p.acks == 1, "short line produces one ACK");
+    parser_sanity(&p, "short line");
+    parser_free(&p);
+}
+
+static void test_short_enhanced_frame(void)
+{
+    /* 0x81 = 0x80 + 't'，长度字节 2（ID 2 + DLC 0），无数据 */
+    const uint8_t frame[] = {0x81, 0x02, 0xAA, 0xBB};
+    Parser p;
+
+    printf("case: short enhanced frame\n");
+    parser_init(&p, 1);
+    feed(&p, frame, sizeof(frame));
+    check(p.eh_parse_calls == 1, "enhanced frame parsed exactly once");
+    check(p.state == PARSE_IDLE, "enhanced frame ends in PARSE_IDLE");
+    parser_sanity(&p, "enhanced frame");
+    parser_free(&p);
+}
+
+static void test_ascii_boundary(void)
+{
+    uint8_t line[SLCAN_MTU + 1];
+    Parser p;
+
+    printf("case: ASCII line boundary (%d bytes)\n", SLCAN_MTU);
+    memset(line, '1', SLCAN_MTU);       /* 139 chars, fills the buffer exactly */
+    line[SLCAN_MTU] = '\r';
+
+    parser_init(&p, 1);
+    feed(&p, line, sizeof(line));
+    check(p.parse_calls == 1, "139-byte line is accepted");
+    check(p.last_parse_len == SLCAN_MTU, "139-byte line length == SLCAN_MTU");
+    check(p.state == PARSE_IDLE, "139-byte line ends in PARSE_IDLE");
+    parser_sanity(&p, "139-byte line");
+    parser_free(&p);
+
+    /* 140 chars before '\r' -> first overflow, whole line discarded */
+    uint8_t over[141];
+    printf("case: ASCII overlong line (140 bytes)\n");
+    memset(over, '1', 140);
+    over[140] = '\r';
+    parser_init(&p, 1);
+    feed(&p, over, sizeof(over));
+    check(p.parse_calls == 0, "140-byte line is discarded entirely");
+    check(p.state == PARSE_IDLE, "140-byte line resyncs on '\\r'");
+    parser_sanity(&p, "140-byte line");
+    parser_free(&p);
+}
+
+static void test_ascii_overlong_stream(void)
+{
+    uint8_t line[400];
+    Parser p;
+
+    printf("case: ASCII overlong line (399 bytes) + recovery\n");
+    memset(line, '1', sizeof(line) - 1);
+    line[sizeof(line) - 1] = '\r';
+
+    parser_init(&p, 1);
+    feed(&p, line, sizeof(line));
+    check(p.parse_calls == 0, "399-byte line is discarded entirely");
+    check(p.state == PARSE_IDLE, "399-byte line resyncs on '\\r'");
+    parser_sanity(&p, "399-byte line");
+
+    feed(&p, (const uint8_t *)"t1231\r", 6);
+    check(p.parse_calls == 1, "parser recovers after overlong line");
+    check(p.last_parse_len == 5, "recovered line parsed correctly");
+    parser_sanity(&p, "recovery line");
+    parser_free(&p);
+}
+
+static void test_enhanced_invalid_length(void)
+{
+    const uint8_t invalid[] = {0xFE, 0xFF};
+
+    for (unsigned k = 0; k < sizeof(invalid); k++)
+    {
+        uint8_t head[2] = {0x81, invalid[k]};
+        uint8_t tail[300];
+        Parser p;
+
+        printf("case: enhanced length byte 0x%02X\n", invalid[k]);
+        parser_init(&p, 1);
+        feed(&p, head, sizeof(head));
+        check(p.state == PARSE_IDLE, "invalid length byte rejected");
+        check(p.eh_parse_calls == 0, "invalid length byte produces no frame");
+
+        /* 后续字节任意，均不得越界；0x33 会开一条新的 ASCII 行并最终被丢弃 */
+        memset(tail, 0x33, sizeof(tail) - 1);
+        tail[sizeof(tail) - 1] = '\r';
+        feed(&p, tail, sizeof(tail));
+        check(p.eh_parse_calls == 0, "no enhanced frame from invalid length");
+        check(p.parse_calls == 0, "resynced ASCII tail discarded");
+        check(p.state == PARSE_IDLE, "parser resyncs after invalid length stream");
+        parser_sanity(&p, "invalid length stream");
+        parser_free(&p);
+    }
+}
+
+static uint32_t rng_state = 0x12345678U;
+
+static uint32_t rng_next(void)
+{
+    uint32_t x = rng_state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    rng_state = x;
+    return x;
+}
+
+static void test_fuzz(void)
+{
+    uint8_t chunk[400];
+    const int iterations = 100000;
+
+    printf("case: fuzz %d iterations\n", iterations);
+    rng_state = 0x12345678U;
+
+    for (int iter = 0; iter < iterations; iter++)
+    {
+        Parser p;
+        unsigned chunks = rng_next() % 3U;   /* 1..3 USB packets */
+
+        parser_init(&p, (int)(rng_next() & 1U));
+        for (unsigned c = 0; c <= chunks; c++)
+        {
+            uint32_t len = rng_next() % (uint32_t)sizeof(chunk);
+            for (uint32_t i = 0; i < len; i++)
+            {
+                chunk[i] = (uint8_t)rng_next();
+            }
+            feed(&p, chunk, len);
+            parser_sanity(&p, "fuzz");
+            if (failures != 0)
+            {
+                printf("FAIL: fuzz stopped at iteration %d\n", iter);
+                parser_free(&p);
+                return;
+            }
+        }
+        parser_free(&p);
+    }
+    check(1, "fuzz completed");
+}
+
+int main(void)
+{
+    printf("SLCAN USB RX parser regression test (SLCAN_MTU=%d)\n", SLCAN_MTU);
+
+    test_short_line();
+    test_short_enhanced_frame();
+    test_ascii_boundary();
+    test_ascii_overlong_stream();
+    test_enhanced_invalid_length();
+    test_fuzz();
+
+    if (failures == 0)
+    {
+        printf("PASS\n");
+        return 0;
+    }
+
+    printf("FAIL: %d check(s) failed\n", failures);
+    return 1;
+}
