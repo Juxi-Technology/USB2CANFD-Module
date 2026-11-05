@@ -1,0 +1,12 @@
+# 第三方参考快照：GPL-3.0/无许可证，仅本地阅读，不入库
+/reference/
+
+# 构建产物与临时输出
+/out/
+firmware/Source/Debug/*.map
+firmware/Source/Debug/*.list
+firmware/Source/Debug/**/*.o
+firmware/Source/Debug/**/*.d
+firmware/Source/.metadata/
+*.log
+.DS_Store
