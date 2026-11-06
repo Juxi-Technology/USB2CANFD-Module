@@ -253,6 +253,15 @@ static void can_tx_ack_clear(void)
     }
 }
 
+// [Phase 16] P1-04: 断链/重枚举时丢弃尚未发送的 ASCII ACK/BEL。
+// usbrxTask 处理 DeInit pending 时先调用本函数再 can_set_bulk_mode(0)，
+// 使后者内部的 can_tx_ack_flush() 变成空操作，不会把上一会话的
+// CR/BEL 送进已断开的 USB TX 队列、在重连后补发。
+void can_discard_ascii_notifications(void)
+{
+    can_tx_ack_clear();
+}
+
 static void can_err_reset_counts(void)
 {
     can_err_drop_count = 0;
@@ -270,9 +279,9 @@ static void can_err_reset_counts(void)
 }
 
 // 任务上下文或总线已关闭时清空队列。调用者负责保证没有 ISR 生产者。
-// [Phase 6] CDC_DeInit_FS() 会在 USB 中断上下文调用 can_set_bulk_mode(0)，
-// 而 xQueueReceive() 不是 ISR 安全 API。中断上下文直接跳过；事件留在队列里，
-// 下次任务上下文（can_enable / 再次进入批量模式）会清空，不会累积。
+// [Phase 16] P1-04 起 CDC_DeInit_FS() 不再在 USB 中断上下文调用
+// can_set_bulk_mode()，而是置 pending 由 usbrxTask 在任务上下文退出批量；
+// 这里保留 IPSR 检查作为防御，避免未来新增 ISR 调用者误用 xQueueReceive()。
 static void can_err_drain_queue(void)
 {
     slcan_bin_error_event_t event;

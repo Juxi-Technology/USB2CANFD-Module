@@ -20,6 +20,11 @@
 > `pvPortMalloc` 已判空。**仍未上板**，在完成 §6.4 HIL 前，
 > “不能上板/不能出货”的结论仍然成立。修复细节与静态复核见 §9。
 >
+> **Phase 16 更新（2026-11-06）**：P1-03/P1-04 已在源码修复
+> （USB TX 消费端不再超时清队列、检查提交返回值并退避重试；
+> DeInit ISR 只置 pending，解析/批量状态移至 usbrxTask 任务上下文）。
+> 目标构建与 host 回归通过，**仍未上板**；HIL 步骤见 §10。
+>
 > 标签与置信度：`[KNOWN]` 训练/规范/源码事实；`[COMPUTED]` 本次计算或
 > 实测；`[INFERRED]` 推断；`[未上板]/[未实测]` 明确未验证。置信度：
 > 高 ≥80%、中 50–80%、低 20–50%。本报告不使用 `[GUESS]`。
@@ -494,7 +499,11 @@ arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
 >   不会 `memcpy(NULL)`；heap 预算更新为 17768/19448 B（余 1680 B，
 >   8.6%），但 `heap_min` **仍未实测**。`configUSE_MALLOC_FAILED_HOOK`
 >   未启用。
-> - P1-03/P1-04 不在本次范围，仍未修复。`[COMPUTED，高；未上板]`
+> - P1-03/P1-04 **Phase 16 已修复（待上板）**：USB TX 消费端不再在
+>   100 ms 超时清空队列，检查 `SetTxBuffer`/`TransmitPacket` 返回值，
+>   BUSY 时 1 ms 退避重试（上限 5 s）；DeInit ISR 只置 pending，解析/
+>   批量状态由 usbrxTask 在任务上下文复位。细节见 §10。
+>   `[COMPUTED，高；未上板]`
 
 ### 5.3 P2
 
@@ -748,6 +757,8 @@ python3 -I tools/usb_identity.py --check --strict       # exit 2（按设计）
 | P1-02 | 两处 pvPortMalloc 未判空；heap 未实测 | **部分修复**：已判空 + 错误位 + 1 s 重试；heap 仍未实测 | `usbd_cdc_if.c`、`error.h`；heap 估算 17768/19448 B |
 | P1-03/P1-04 | USB 消费端丢包、DeInit 竞态 | 不在本次范围，未修复 | 见 §5.2 |
 
+> Phase 16 已修复 P1-03/P1-04，记录见 §10。`[COMPUTED，高；未上板]`
+
 ### 9.2 代码改动
 
 - `Core/Src/main.c`：`ledrdyTask_attributes.stack_size` `128*1 → 128*4`
@@ -816,14 +827,158 @@ newlib 帧由同一 Docker `arm-none-eabi-gcc 10.3.1` 的 `libc_nano.a`
   接近 0，按 `docs/12 §8.6` 处理。未启用
   `configUSE_MALLOC_FAILED_HOOK`，任务/队列/池创建失败仍依赖现有
   返回值检查与 `ERR_PERIPHINIT`。
-- P1-03/P1-04 未修复；USB 消费端丢包与 DeInit 竞态仍需 HIL。
+- P1-03/P1-04 在 Phase 16 已修复（见 §10）；USB 消费端丢包与
+  DeInit 竞态仍需 HIL 验证。
 
 ---
 
-## 10. 规则遵守声明
+## 10. Phase 16 修复记录（2026-11-06）
+
+> 全部内联完成；未使用 workflow/子 agent/后台任务；未修改
+> `reference/`；**未上板**。本节只记录源码修复、静态复核、目标构建与
+> host 回归，不代表已通过 HIL。
+
+### 10.1 P1 状态
+
+| ID | Phase 14/15 结论 | Phase 16 状态 | 证据 |
+|---|---|---|---|
+| P1-03 | 100 ms 超时清空 USB TX 队列；`TransmitPacket()` 返回值未检查；BUSY/FAIL 整批丢失 | **已修复（待上板）**：超时不清队列；检查提交返回值；BUSY 1 ms 退避重试同一缓冲（≤5 s）；5 s 后计数丢弃本缓冲；USB 未配置时不消费队列 | `usbd_cdc_if.c` `usbtxTask()`；`ERR_USBTX_BUSY`/`ERR_USBTX_DROP` |
+| P1-04 | DeInit ISR 直接改写解析/bulk 状态；`bulk_enter()` 两步写可被 ISR 插入 | **已修复（待上板）**：ISR 只置 `usb_rx_reset_pending`/`usb_tx_reset_pending`；usbrxTask 在任务上下文先退出批量、再复位解析状态；bulk_enter/exit 改为“先初始化、最后发布单字节 volatile 标志” | `usbd_cdc_if.c` `CDC_DeInit_FS()`、`usb_rx_reset_session()`、`bulk_enter()`、`bulk_exit()` |
+
+### 10.2 代码改动
+
+- `USB_Device/App/usbd_cdc_if.c`
+  - `CDC_DeInit_FS()`：删除对 `bulk_mode_active`、`bulk_proto`、
+    `bulk_enter_v2_len`、`bulk_enter_pending_ms`、`usbrx_parse_state`、
+    `slcan_bulk_*` 和 `can_set_bulk_mode()` 的直接调用；只置两个
+    pending 标志。`osMemoryPoolFree()` 对 `NULL` RxBuffer 不再调用。
+  - `usb_rx_reset_session()`：usbrxTask 的复位顺序为
+    `bulk_mode_active=0` → `can_set_bulk_mode(0)` → 协议版本/进入协商/
+    `slcan_bulk` → `usbrx_parse_state=IDLE` + 局部索引清零。
+  - `usbtxTask()`：100 ms 超时只累加 `usb_tx_lock_timeout_count` 并
+    限频置 `ERR_USBTX_BUSY`，不清队列、不释放未持有的锁；用
+    `xQueuePeek()` 在不持锁时等待消息（避免 34 优先级空转）；提交前
+    检查 `usb_tx_in_flight()`；`usb_tx_submit()` 检查
+    `USBD_CDC_SetTxBuffer()`/`USBD_CDC_TransmitPacket()` 返回值；
+    `USBD_BUSY` 时 `osDelay(1)` 重试同一 `tx_buf`，5 s 后累加
+    `usb_tx_drop_count`/`usb_tx_drop_bytes` 并置 `ERR_USBTX_DROP`；
+    USB 未配置或 DeInit pending 时不消费队列。
+  - `usb_tx_in_flight()`/`usb_tx_submit()`：在 `taskENTER_CRITICAL()`
+    内访问 `hcdc`，避免 DeInit ISR 在检查 `pClassData` 与访问
+    `TxState`/`SetTxBuffer()` 之间释放 hcdc（use-after-free）。
+  - RX 重挂：`USBD_CDC_SetRxBuffer()` 返回 `USBD_FAIL` 时归还刚分配
+    的池块，避免断链/重枚举泄漏；任务侧重挂放进临界区。
+  - `cdc_task_monitor()`：新增 4 个调试快照
+    `usb_tx_busy_retry_count_mon`、`usb_tx_lock_timeout_count_mon`、
+    `usb_tx_drop_count_mon`、`usb_tx_drop_bytes_mon`。
+- `App/error.h`：新增 `ERR_USBTX_DROP`（追加在 `ERR_MAX` 前，已有位
+  不变）；`ERR_USBTX_BUSY` 原已存在，本次开始使用。
+- `Bsp/can.c`/`can.h`：新增 `can_discard_ascii_notifications()`，在
+  usbrxTask 处理 DeInit pending 时先丢弃上一会话未发送的 ACK/BEL，
+  使 `can_set_bulk_mode(0)` 内部的 flush 变成空操作，避免重连后补发
+  旧 CR/BEL。另更新 `can_err_drain_queue()` 的注释。
+
+### 10.3 关键设计
+
+- **锁在传输完成时释放，而不是提交成功时**：`USBD_CDC_TransmitPacket()`
+  返回 `USBD_OK` 只表示数据已交给 PCD；`tx_buf` 仍被 USB 外设引用。
+  若提交后立即释放 `usb_tx_lock_Semaphore`，下一轮会覆盖在途缓冲。
+  因此锁仍由 `CDC_TransmitCplt_FS()` 释放；失败/丢弃路径显式归还。
+- **断链恢复**：DeInit 后 `TransmitCplt` 不会再来，`usbtxTask` 在任务
+  上下文释放一次锁。二值信号量最大计数为 1，重复 release 不累积。
+- **锁计数与 `TxState` 失配防御**：`usb_tx_in_flight()` 在取得锁后
+  再检查一次 `TxState`；若非 0，归还锁并等待，避免覆盖在途缓冲。
+  该路径只在断链/超时恢复后可能出现。
+- **backpressure**：超时不再清队列；队列/池满由 `cdc_transmit()` 的
+  既有逻辑丢弃并置 `ERR_FULLBUF_USBTX`。主机恢复读取后已入队消息
+  继续发送。
+- **ISR 与任务握手**：USB IRQ 优先级为 5，等于
+  `configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY`；任务侧
+  `taskENTER_CRITICAL()` 可屏蔽它，因此 pending 的“读-清”不会丢事件。
+  若未来把 USB IRQ 提高到 <5，需要重新评估该假设。
+- **ISR 安全调用复核**：本工程 CMSIS-RTOS2 包装层的
+  `osMemoryPoolFree()` 内部检查 `IS_IRQ()` 并使用 FromISR 临界区/
+  信号量接口，因此 `CDC_DeInit_FS()` 中释放 `hcdc->RxBuffer` 可以保留
+  在 USB ISR；`can_set_bulk_mode()`、`slcan_bulk_*`、解析状态写入等
+  全部移到 usbrxTask。`CDC_Receive_FS()` 仍只用 `FromISR` 队列 API。
+- **协议不变**：未修改 ASCII/二进制线格式、USB 描述符或 0x8A 结构；
+  仅新增错误寄存器位（'V'/'E' 的 32 位值）和调试器可见的静态计数。
+
+### 10.4 RAM / Flash
+
+2026-11-06，Docker Ubuntu 22.04 + arm-none-eabi-gcc 10.3.1，`-O2 -g3`：
+
+| 身份 | text | data | bss | RAM（data+bss） | RAM 余量 | Flash（bin） |
+|---|---:|---:|---:|---:|---:|---:|
+| product | 55128 | 528 | 27584 | 28112 / 32768（85.79%） | 4656 | 55696 / 131072（42.49%） |
+| compat | 55164 | 532 | 27580 | 28112 / 32768（85.79%） | 4656 | 55736 / 131072（42.52%） |
+
+- 相对 Phase 15：product/compat text +880、Flash（bin）+880、data 不变；
+  bss/RAM product +32、compat +24。
+- bss 增量来源：4 个静态 TX 计数（16 B）+ 4 个 monitor 快照（16 B）+
+  2 个 pending 标志（2 B）+ 错误时间戳数组 +4 B（`ERR_MAX` 9→10）；
+  链接对齐后 product +32、compat +24。**新增静态计数 <100 B**。
+- `strings` 隔离不变：product `Juxi` 7 / `WeAct` 0；compat `Juxi` 0 /
+  `WeAct` 5。
+- 栈：`usbtxTask` 直接帧 48→**56 B**（Phase 15 `.su` 48 B），最坏可见
+  链（+`xQueuePeek` 40 B + 64 B 上下文）约 160 B，512 B 栈余量约 352 B；
+  `usbrxTask` 直接帧仍 88 B，复位路径复用 `bulk_enter()` 已存在的
+  `can_set_bulk_mode()` 调用链，未增加新的最坏深度。`[COMPUTED，高；
+  未上板]`
+
+### 10.5 验证与回归
+
+- ARM product/compat 构建、链接、`arm-none-eabi-size` 均通过；
+  `.su` 由同一 Docker 工具链重新生成（host `build/*.su` 是 Phase 15
+  旧文件，未用于本次结论）。
+- host：`slcan_bin_test`、`slcan_bulk_test`、`slcan_overflow_test`、
+  双身份 `slcan_ascii_test` 全部 PASS（ASan/UBSan）；`juxi_canfd.py`、
+  `usb_identity.py`、两个 Python 例程、C 例程自测全部 PASS；
+  `git diff --check` 通过。
+- **host 未覆盖**：`usbtxTask`/`usbrxTask` 依赖 FreeRTOS/HAL/USB 栈，
+  host 测试不能执行 DeInit pending、TX 锁、`USBD_CDC_TransmitPacket()`
+  返回值或真实 USB 暂停读取路径。host 通过只证明纯逻辑与构建正确，
+  不证明运行时行为。`[KNOWN，高]`
+- **未上板**：以下必须按 §10.6 在实物验证。
+
+### 10.6 上板验证步骤（HIL）
+
+1. **USB 热插拔/重枚举**：连续插拔/复位 ≥20 次；每次重连后 `V\r`
+   正常响应，`O/C` 正常；设备不卡死、不重启。期间观察
+   `usb_tx_lock_timeout_count_mon`；正常空闲时应为 0。
+2. **主机暂停读取后恢复**：打开串口但停止 `read()` >5 s，同时让设备
+   产生 CAN RX/ACK；恢复读取后，暂停期间已入队的消息继续到达、无
+   错位。允许 `ERR_USBTX_BUSY` 置位（限频），但
+   `usb_tx_drop_count_mon` 不应因“暂停”增长；若队列已满，
+   `ERR_FULLBUF_USBTX` 置位且丢的是入队端消息，不是已提交缓冲。
+3. **ACK 数 = 帧数**：ASCII 模式连续发送 N 帧（含 FD/扩展/RTR），
+   统计收到的 `\r` 必须恰好 N 个；在 USB 拥塞（主机短时暂停）下重复，
+   恢复后总数仍为 N（允许延迟，不允许少）。
+4. **反复 DeInit/重枚举 + 批量模式**：在批量模式（v1 与 v2 各一次）下
+   拔插 USB、Windows 禁用/启用设备；重连后先 `V\r` 确认 ASCII 路径，
+   再 `H1` + `55 00`（或 v2 记录）进入批量、`55 7F` 退出；不应出现
+   “USB 侧 bulk、CAN 侧 ASCII”或反之。
+5. **bulk 进入/退出边界**：分别把 `55 00`、v2 的 `55 00 02 flags crc`、
+   退出记录 `55 7F [crc]` 放在单个 USB 包末尾、跨两个包、以及与后续
+   ASCII 命令同包；确认进入/退出各只回显一次，后续 ASCII 命令被正确
+   解析。调试器确认 `can_is_bulk_mode()` 与 `bulk_mode_active` 一致。
+6. **错误寄存器**：正常收发 10 分钟，`V\r` 的 `ERR=` 应为 0 或仅含
+   既有预期位；不得出现 `ERR_USBTX_DROP`。人为制造主机暂停 >5 s 后
+   检查 `ERR_USBTX_BUSY` 时间戳。
+7. **满负载**：CAN RX + USB TX 双向满载 ≥10 分钟；复查 0x8A 的
+   `heap_free/heap_min`、`stack_usbrx` 与本次新增 monitor 计数，确认
+   无泄漏、无持续增长的 drop。
+8. **断开时在途 TX**：在设备正在发送大包时拔掉 USB，重插后 `V\r`
+   正常；确认 `usbtxTask` 没有因锁未归还而永久停摆。
+
+> 以上全部通过前，P1-03/P1-04 只能标记“源码修复、待上板”。
+
+---
+
+## 11. 规则遵守声明
 
 - 本报告主体（Phase 14 评估）未修改任何固件代码或 `reference/`；
-  Phase 15 的源码修复见 §9。
+  Phase 15 的源码修复见 §9，Phase 16 的源码修复见 §10。
 - 所有“必须上板”的结论均标注未实测；所有数值均给出构建/测试口径。
 - `[RULES I BROKE]`：无。未使用 `[GUESS]`；未把 `[FRAME]` 结论翻译成
   现实结论；未编造法规/引用。

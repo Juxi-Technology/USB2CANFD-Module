@@ -98,6 +98,13 @@ extern "C"
     void can_set_bulk_proto(uint8_t proto);
 
     /*
+     * [Phase 16] 断链/重枚举时丢弃尚未发送的 ASCII ACK/BEL，不把上一
+     * 会话的 CR/BEL 带到重连后的新会话。任务上下文调用；随后调用
+     * can_set_bulk_mode(0) 完成批量模式退出。
+     */
+    void can_discard_ascii_notifications(void);
+
+    /*
      * 自动波特率扫描（Phase 3）。必须在 OFF_BUS 下调用。
      * 依次尝试 10k..1M，每个候选监听 timeout_ms（内部钳制 20..500 ms），
      * 选中第一个收到有效帧的速率；扫描期间 RX 不向主机上报。

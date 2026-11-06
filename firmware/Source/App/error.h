@@ -17,6 +17,9 @@ typedef enum _error_t
 	// [Phase 15] usbrxTask 的 pvPortMalloc() 失败（堆耗尽/碎片）。
 	// 追加在末尾，保持已有错误位不变。
 	ERR_NULLBUF_USBRX,
+	// [Phase 16] USB TX 消费端在 5 s 内始终无法提交（BUSY/FAIL）而丢弃
+	// 一个已合并缓冲。追加在末尾，已有错误位不变。
+	ERR_USBTX_DROP,
 	ERR_MAX
 } error_t;
 

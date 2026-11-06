@@ -84,6 +84,33 @@ const osThreadAttr_t usbrxTask_attributes = {
 void usbrxTask(void *argument);
 
 /* USER CODE BEGIN PV */
+/*
+ * [Phase 16] P1-03: USB TX 消费端统计。只由 usbtxTask 更新（单写者），
+ * 通过 cdc_task_monitor() 暴露给调试器；错误寄存器用 ERR_USBTX_BUSY /
+ * ERR_USBTX_DROP 反映最近一次发生时间。
+ */
+static volatile uint32_t usb_tx_busy_retry_count = 0U;
+static volatile uint32_t usb_tx_lock_timeout_count = 0U;
+static volatile uint32_t usb_tx_drop_count = 0U;
+static volatile uint32_t usb_tx_drop_bytes = 0U;
+
+/* [Phase 16] P1-04: CDC_DeInit_FS() 在 USB 中断上下文运行（复位/断连/
+ * SET_CONFIGURATION(0)）。ISR 只置下面两个 pending 标志，真正的状态复位
+ * 由 usbtxTask/usbrxTask 在任务上下文完成。
+ * 清除操作在 taskENTER_CRITICAL() 内完成：USB IRQ 优先级为 5，等于
+ * configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY，任务临界区可以屏蔽它，
+ * 因此“读-清”不会丢掉新到达的 DeInit 事件。 */
+static volatile uint8_t usb_rx_reset_pending = 0U;
+static volatile uint8_t usb_tx_reset_pending = 0U;
+
+/* [Phase 16] P1-03: 提交 BUSY 时同一 tx_buf 的最长重试时间；超过后丢弃
+ * 本缓冲（队列中的其它消息保持不动）。 */
+#define USB_TX_BUSY_RETRY_MAX_MS 5000U
+/* 等待发送所有权的最长时间。超时只记录限频错误，不清队列、不释放锁。 */
+#define USB_TX_LOCK_TIMEOUT_MS 100U
+/* 同一错误位的最短记录间隔，避免主机暂停读取时每 100 ms 刷一次时间戳。 */
+#define USB_TX_ERROR_LOG_PERIOD_MS 1000U
+
 /* [Phase 2] 二进制批量模式状态。批量模式必须显式进入；默认仍是 ASCII。 */
 static volatile uint8_t bulk_mode_active = 0;
 static uint32_t bulk_last_activity_ms = 0;
@@ -317,19 +344,21 @@ static int8_t CDC_DeInit_FS(void)
   USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef *)hUsbDeviceFS.pClassData;
 //  USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef *)hUsbDeviceFS.pClassDataCmsit[hUsbDeviceFS.id];
 
-  // [Phase 2] 串口关闭/断链：退出批量模式并复位状态机，避免下次打开
-  // 串口时仍停留在二进制解析路径或带着半帧。
-  bulk_mode_active = 0U;
-  can_set_bulk_mode(0U);
-  can_set_bulk_proto(SLCAN_BIN_PROTO_V1);
-  bulk_proto = SLCAN_BIN_PROTO_V1;
-  bulk_enter_v2_len = 0U;
-  bulk_enter_pending_ms = 0U;
-  usbrx_parse_state = PARSE_IDLE;
-  slcan_bulk_set_proto(SLCAN_BIN_PROTO_V1);
-  slcan_bulk_init();
+  // [Phase 16] P1-04: 本函数在 USB 中断上下文运行，不能改写解析器/
+  // 批量状态（那些变量只由 usbrxTask 使用），也不在这里调用
+  // can_set_bulk_mode()。只置 pending：
+  //   - usbrxTask 在任务上下文先退出批量模式，再复位解析状态；
+  //   - usbtxTask 在任务上下文归还可能被在途传输占用的 tx 锁。
+  // 断链/重枚举时在途传输的 TransmitCplt 不会再来，必须由任务侧恢复。
+  usb_rx_reset_pending = 1U;
+  usb_tx_reset_pending = 1U;
 
-  osMemoryPoolFree(usb_rx_msg_MemPool, hcdc->RxBuffer);
+  // osMemoryPoolFree() 在本工程的 CMSIS-RTOS2 包装层里检测 IPSR 并使用
+  // FromISR 临界区/信号量接口，可在 USB ISR 中调用。RxBuffer 可能为
+  // NULL（池满时 CDC_Receive_FS() 会显式置 NULL），不能传给释放接口。
+  if ((hcdc != NULL) && (hcdc->RxBuffer != NULL))
+    osMemoryPoolFree(usb_rx_msg_MemPool, hcdc->RxBuffer);
+
   return (USBD_OK);
   /* USER CODE END 4 */
 }
@@ -441,8 +470,13 @@ static int8_t CDC_Receive_FS(uint8_t* Buf, uint32_t *Len)
     usb_rx_buf = (uint8_t *)osMemoryPoolAlloc(usb_rx_msg_MemPool, 0U);
     if (usb_rx_buf != NULL)
     {
-      USBD_CDC_SetRxBuffer(&hUsbDeviceFS, usb_rx_buf);
-      USBD_CDC_ReceivePacket(&hUsbDeviceFS);
+      // [Phase 16] P1-04: SetRxBuffer() 在 DeInit 已把 pClassData 置 NULL
+      // 时返回 USBD_FAIL。此时刚分配的块既没有挂到端点，也不会被
+      // CDC_DeInit_FS() 释放，必须在这里归还池，避免热插拔泄漏。
+      if (USBD_CDC_SetRxBuffer(&hUsbDeviceFS, usb_rx_buf) == USBD_OK)
+        USBD_CDC_ReceivePacket(&hUsbDeviceFS);
+      else
+        osMemoryPoolFree(usb_rx_msg_MemPool, usb_rx_buf);
     }
     else
     {
@@ -519,6 +553,59 @@ static int8_t CDC_TransmitCplt_FS(uint8_t *Buf, uint32_t *Len, uint8_t epnum)
 }
 
 /* USER CODE BEGIN PRIVATE_FUNCTIONS_IMPLEMENTATION */
+/* [Phase 16] P1-03: 任务上下文的限频错误记录。主机短暂暂停读取时，
+ * usb_tx_lock_Semaphore 可能每 100 ms 超时一次；错误寄存器只需记录
+ * 最近一次发生时间，不必每个超时都刷新。 */
+static void usb_tx_note_error(error_t err)
+{
+  uint32_t now = HAL_GetTick();
+  uint32_t last = error_timestamp(err);
+
+  if ((last == 0U) || ((now - last) >= USB_TX_ERROR_LOG_PERIOD_MS))
+    error_assert(err);
+}
+
+/*
+ * [Phase 16] P1-03: 在任务临界区内读 hcdc->TxState。CDC_DeInit_FS() 会
+ * 释放 pClassData（hcdc），若任务在检查 pClassData 之后、读 TxState 之前
+ * 被 USB ISR 抢占，就会 use-after-free。USB IRQ 优先级 5 可被任务临界区
+ * 屏蔽（见文件头 pending 注释）。
+ */
+static uint8_t usb_tx_in_flight(void)
+{
+  uint8_t in_flight;
+
+  taskENTER_CRITICAL();
+  {
+    USBD_CDC_HandleTypeDef *hcdc =
+        (USBD_CDC_HandleTypeDef *)hUsbDeviceFS.pClassData;
+
+    in_flight = ((hcdc != NULL) && (hcdc->TxState != 0U)) ? 1U : 0U;
+  }
+  taskEXIT_CRITICAL();
+
+  return in_flight;
+}
+
+/*
+ * [Phase 16] P1-03: 检查 SetTxBuffer/TransmitPacket 的返回值，并用任务
+ * 临界区避免 DeInit ISR 在两次调用之间释放 hcdc。返回值：
+ *   USBD_OK    已提交（传输完成前 tx_buf 仍被 USB 外设引用）
+ *   USBD_BUSY  上一包未完成，调用者应退避重试同一缓冲
+ *   USBD_FAIL  pClassData 为 NULL（DeInit）或参数非法
+ */
+static uint8_t usb_tx_submit(uint8_t *buf, uint32_t len)
+{
+  uint8_t result = USBD_FAIL;
+
+  taskENTER_CRITICAL();
+  if (USBD_CDC_SetTxBuffer(&hUsbDeviceFS, buf, len) == USBD_OK)
+    result = USBD_CDC_TransmitPacket(&hUsbDeviceFS);
+  taskEXIT_CRITICAL();
+
+  return result;
+}
+
 #if 0
 void usbtxTask(void *argument)
 {
@@ -555,9 +642,9 @@ void usbtxTask(void *argument)
 void usbtxTask(void *argument)
 {
   usb_tx_msg_buf_t *usb_tx_msg_buf;
-	usb_tx_msg_buf_t *usb_tx_msg_buf1;
+  usb_tx_msg_buf_t *usb_tx_msg_buf1;
   osStatus_t status;
-	
+
 //	uint8_t tx_buf[SLCAN_MTU*10];
 	uint8_t *tx_buf = pvPortMalloc(SLCAN_MTU*10);
 	if (tx_buf == NULL)
@@ -577,54 +664,128 @@ void usbtxTask(void *argument)
 
   for (;;)
   {
-    status = osSemaphoreAcquire(usb_tx_lock_Semaphore, 100);
-    if (status == osOK)
+    // [Phase 16] P1-04: DeInit 只置位。断链/复位时在途传输的
+    // TransmitCplt 不会再来，锁计数需要由任务上下文归还。二值信号量
+    // 最大计数为 1，重复 release 不会累积，因此这里无条件归还一次。
+    if (usb_tx_reset_pending)
     {
-      if (xQueueReceive(usb_tx_Queue, &usb_tx_msg_buf, osWaitForever) == pdPASS)
-      {
-        memcpy(tx_buf,usb_tx_msg_buf->data,usb_tx_msg_buf->len);
-        tx_len = usb_tx_msg_buf->len;
-        osMemoryPoolFree(usb_tx_msg_MemPool, usb_tx_msg_buf);
+      taskENTER_CRITICAL();
+      usb_tx_reset_pending = 0U;
+      taskEXIT_CRITICAL();
+      (void)osSemaphoreRelease(usb_tx_lock_Semaphore);
+    }
 
-        while (xQueueReceive(usb_tx_Queue, &usb_tx_msg_buf1, 0) == pdPASS)
-        {
-          memcpy(&tx_buf[tx_len],usb_tx_msg_buf1->data,usb_tx_msg_buf1->len);
-          tx_len += usb_tx_msg_buf1->len;
-          osMemoryPoolFree(usb_tx_msg_MemPool, usb_tx_msg_buf1);
+    // [Phase 16] P1-03: USB 未配置/断开时直接等待，不消费队列。
+    // 队列满时 cdc_transmit() 按池/队列满丢弃并置 ERR_FULLBUF_USBTX，
+    // 形成自然背压；这里不再清空已入队消息。
+    if (hUsbDeviceFS.dev_state != USBD_STATE_CONFIGURED)
+    {
+      osDelay(10);
+      continue;
+    }
 
-          if (tx_len > SLCAN_MTU * 9)
-          {
-            break;
-          }
-        }
-        
-        USBD_CDC_SetTxBuffer(&hUsbDeviceFS, tx_buf, tx_len);
-        USBD_CDC_TransmitPacket(&hUsbDeviceFS);
-      }
-      else
+    // [Phase 16] P1-03: 先在“不持有发送锁”的情况下等待消息。队列空闲时
+    // 任务睡眠在 xQueuePeek()，不会在 acquire/release 之间空转（本任务
+    // 优先级 34，空转会饿死 canrx/cantx）；也不会因持有锁而阻塞 DeInit
+    // pending 的处理。超时只是空闲，不是错误。
+    if (xQueuePeek(usb_tx_Queue, &usb_tx_msg_buf, USB_TX_LOCK_TIMEOUT_MS) != pdPASS)
+      continue;
+
+    status = osSemaphoreAcquire(usb_tx_lock_Semaphore, USB_TX_LOCK_TIMEOUT_MS);
+    if (status != osOK)
+    {
+      // 上一包尚未完成（主机暂停读取/IN 端点 NAK）或锁正在等待 DeInit
+      // 恢复。只记录限频错误并继续等待：不释放锁（本任务未持有），
+      // 不清空队列；消息仍留在队列里。
+      usb_tx_lock_timeout_count++;
+      usb_tx_note_error(ERR_USBTX_BUSY);
+      continue;
+    }
+
+    // [Phase 16] P1-03: 锁已取得但 TxState 仍非 0，说明锁计数与在途状态
+    // 失配（只可能由断链/超时恢复造成）。归还锁并等待传输结束，期间
+    // 不消费队列，避免覆盖仍被 USB 外设读取的 tx_buf。
+    if (usb_tx_in_flight())
+    {
+      usb_tx_lock_timeout_count++;
+      usb_tx_note_error(ERR_USBTX_BUSY);
+      (void)osSemaphoreRelease(usb_tx_lock_Semaphore);
+      osDelay(10);
+      continue;
+    }
+
+    // 真正取走消息：只有本任务消费，xQueuePeek() 成功后这里应当成功；
+    // 用 0 超时避免在持锁状态下阻塞。
+    if (xQueueReceive(usb_tx_Queue, &usb_tx_msg_buf, 0) != pdPASS)
+    {
+      (void)osSemaphoreRelease(usb_tx_lock_Semaphore);
+      continue;
+    }
+
+    memcpy(tx_buf, usb_tx_msg_buf->data, usb_tx_msg_buf->len);
+    tx_len = usb_tx_msg_buf->len;
+    // 合并后立即归还池块；tx_buf 本身不属于消息池，后续丢弃只统计
+    // 字节数，不能再次 osMemoryPoolFree()（否则 double free）。
+    osMemoryPoolFree(usb_tx_msg_MemPool, usb_tx_msg_buf);
+
+    while (xQueueReceive(usb_tx_Queue, &usb_tx_msg_buf1, 0) == pdPASS)
+    {
+      memcpy(&tx_buf[tx_len], usb_tx_msg_buf1->data, usb_tx_msg_buf1->len);
+      tx_len += usb_tx_msg_buf1->len;
+      osMemoryPoolFree(usb_tx_msg_MemPool, usb_tx_msg_buf1);
+
+      if (tx_len > SLCAN_MTU * 9)
       {
-        osSemaphoreRelease(usb_tx_lock_Semaphore);
+        break;
       }
     }
-    else if (status == osErrorTimeout)
-    {
-//      slcan_init();
-//      USBD_Stop(&hUsbDeviceFS);
 
-      // [Phase 6] 运行期不能 osMemoryPoolDelete()/osMemoryPoolNew()：
-      // cdc_transmit() 会从 canrxTask/usbrxTask 等任务并发分配、释放同一池
-      // （Phase 14 起不再从 ISR 调用），删除池会造成 use-after-free；
-      // 新建失败还会让池永久为 NULL。
-      // 这里只清空队列并归还消息块（每条消息只会被一个消费者取到）。
-      usb_tx_msg_buf_t *pending;
-      while (xQueueReceive(usb_tx_Queue, &pending, 0) == pdPASS)
+    // [Phase 16] P1-03: 检查提交结果。USBD_BUSY 表示上一包未完成，
+    // 用 1 ms 退避重试同一 tx_buf；重试期间不取新消息，避免覆盖仍被
+    // USB 外设读取的缓冲。超过 USB_TX_BUSY_RETRY_MAX_MS 后丢弃本缓冲，
+    // 继续处理队列中的其它消息。
+    {
+      uint32_t retry_start_ms = HAL_GetTick();
+      uint8_t submitted = 0U;
+
+      for (;;)
       {
-        osMemoryPoolFree(usb_tx_msg_MemPool, pending);
+        uint8_t tx_result = usb_tx_submit(tx_buf, tx_len);
+
+        if (tx_result == USBD_OK)
+        {
+          // 提交成功。锁由 CDC_TransmitCplt_FS() 在传输真正完成后释放；
+          // 不能在这里提前释放，否则下一轮会覆盖仍在传输的 tx_buf。
+          submitted = 1U;
+          break;
+        }
+
+        // 提交过程中 USB 被复位/断开：本缓冲已无法发送，丢弃并归还锁。
+        // 队列中的其它消息保持不动，等重新配置后继续。
+        if ((hUsbDeviceFS.dev_state != USBD_STATE_CONFIGURED) ||
+            usb_tx_reset_pending)
+          break;
+
+        if (tx_result == USBD_BUSY)
+        {
+          usb_tx_busy_retry_count++;
+          if ((HAL_GetTick() - retry_start_ms) >= USB_TX_BUSY_RETRY_MAX_MS)
+            break;
+          osDelay(1);
+          continue;
+        }
+
+        // USBD_FAIL：pClassData 为 NULL（DeInit）或参数非法，丢弃本缓冲。
+        break;
       }
 
-//      USBD_Start(&hUsbDeviceFS);
-
-      osSemaphoreRelease(usb_tx_lock_Semaphore);
+      if (submitted == 0U)
+      {
+        usb_tx_drop_count++;
+        usb_tx_drop_bytes += tx_len;
+        usb_tx_note_error(ERR_USBTX_DROP);
+        (void)osSemaphoreRelease(usb_tx_lock_Semaphore);
+      }
     }
   }
 }
@@ -889,6 +1050,10 @@ static void bulk_enter(uint8_t proto)
     // ASCII 'O' 开通道，所以实际使用顺序是“配置 -> O -> H1 -> 进入”。
     // 切换窗口内可能已排队少量 ASCII RX 帧，主机应按“忽略非 0x55 字节”
     // 的方式越过它们（Python 工具的流解码器就是这么做的）。
+    //
+    // [Phase 16] P1-04: 先完成全部状态初始化与 CAN 侧切换，最后才用
+    // 单字节 volatile 写发布 bulk_mode_active。DeInit ISR 不再写这个
+    // 标志，因此不会出现“USB 侧 bulk、CAN 侧 ASCII”的两步写竞态。
     bulk_proto = proto;
     slcan_bulk_set_proto(proto);
     slcan_bulk_init();
@@ -916,12 +1081,16 @@ static void bulk_exit(void)
     if (len > 0)
         cdc_transmit(ack, (uint16_t)len);
 
+    // [Phase 16] P1-04: 先退出 USB 侧批量标记（之后同一 USB 包内剩余的
+    // 字节立即按 ASCII 解析），再退出 CAN 侧批量模式，顺序不可颠倒。
     bulk_mode_active = 0U;
     can_set_bulk_mode(0U);
     can_set_bulk_proto(SLCAN_BIN_PROTO_V1);
     slcan_bulk_set_proto(SLCAN_BIN_PROTO_V1);
     slcan_bulk_init();
     bulk_proto = SLCAN_BIN_PROTO_V1;
+    bulk_enter_v2_len = 0U;
+    bulk_enter_pending_ms = 0U;
 }
 
 static void bulk_handle_event(slcan_bulk_event_t evt)
@@ -984,6 +1153,36 @@ static void bulk_handle_event(slcan_bulk_event_t evt)
         break;
     }
 }
+
+/*
+ * [Phase 16] P1-04: 在 usbrxTask 上下文复位一次 USB 会话状态。
+ * CDC_DeInit_FS() 只置 usb_rx_reset_pending；这里按顺序：
+ *   1. 退出 USB 侧批量标记（之后的字节立即按 ASCII 解析）；
+ *   2. 丢弃上一会话未发送的 ASCII ACK/BEL，再退出 CAN 侧批量模式
+ *      （can_set_bulk_mode 必须在任务上下文调用）；
+ *   3. 复位协议版本、进入协商半帧与 slcan_bulk 状态机；
+ *   4. 最后清 ASCII 解析状态与本次 USB 包内的局部索引。
+ * 先退出批量、再清解析状态，避免 CAN 侧仍按二进制解释而 USB 侧已按
+ * ASCII 解释（或反之）造成模式不一致。
+ */
+static void usb_rx_reset_session(uint16_t *data_index, uint16_t *raw_length)
+{
+    bulk_mode_active = 0U;
+    // 旧实现从 USB ISR 调用 can_set_bulk_mode(0) 时，flush 因 IPSR 直接
+    // 返回；现在在任务上下文，必须先丢弃上一会话未发送的 ASCII ACK/BEL，
+    // 否则会 enqueue 到已断开的 USB TX 队列并在重连后补发。
+    can_discard_ascii_notifications();
+    can_set_bulk_mode(0U);
+    can_set_bulk_proto(SLCAN_BIN_PROTO_V1);
+    bulk_proto = SLCAN_BIN_PROTO_V1;
+    bulk_enter_v2_len = 0U;
+    bulk_enter_pending_ms = 0U;
+    slcan_bulk_set_proto(SLCAN_BIN_PROTO_V1);
+    slcan_bulk_init();
+    usbrx_parse_state = PARSE_IDLE;
+    *data_index = 0U;
+    *raw_length = 0U;
+}
 /* USER CODE END BULK_HELPERS */
 
 void usbrxTask(void *argument)
@@ -992,8 +1191,9 @@ void usbrxTask(void *argument)
   int32_t result = 0;
   osStatus_t status;
 
-  // [Phase 3] 解析状态改为文件作用域（usbrx_parse_state），CDC_DeInit_FS()
-  // 可以在断链时复位它；这里不再有局部 state 变量。
+  // [Phase 3] 解析状态改为文件作用域（usbrx_parse_state）。
+  // [Phase 16] P1-04: CDC_DeInit_FS() 不再直接改写它；ISR 只置
+  // usb_rx_reset_pending，由本任务在循环开头调用 usb_rx_reset_session()。
   // [FIX-P0-OVF] 缓冲区 139 字节，uint8_t 计数在越界前就会回绕，改用 uint16_t
   uint16_t data_index = 0;
   uint16_t raw_length = 0;
@@ -1012,6 +1212,18 @@ void usbrxTask(void *argument)
   }
   for (;;)
   {
+    // [Phase 16] P1-04: DeInit ISR 只置位，复位动作全部在本任务上下文。
+    // 临界区保证“读-清”不会吞掉刚到达的新 DeInit 事件（USB IRQ 优先级 5
+    // 会被 taskENTER_CRITICAL() 屏蔽）。即使清完后 ISR 又置位，下一轮
+    // 循环会再复位一次，状态机幂等。
+    if (usb_rx_reset_pending)
+    {
+      taskENTER_CRITICAL();
+      usb_rx_reset_pending = 0U;
+      taskEXIT_CRITICAL();
+      usb_rx_reset_session(&data_index, &raw_length);
+    }
+
     if (xQueueReceive(usb_rx_Queue, &usb_rx_msg, 10) == pdPASS)
     {
       for (uint32_t i = 0; i < usb_rx_msg.len; i++)
@@ -1212,11 +1424,25 @@ void usbrxTask(void *argument)
       if (status == osOK)
       {
         uint8_t *usb_rx_buf;
+        uint8_t rearmed = 0U;
+
         usb_rx_buf = (uint8_t *)osMemoryPoolAlloc(usb_rx_msg_MemPool, 0U);
         if (usb_rx_buf != NULL)
         {
-          USBD_CDC_SetRxBuffer(&hUsbDeviceFS, usb_rx_buf);
-          USBD_CDC_ReceivePacket(&hUsbDeviceFS);
+          // [Phase 16] P1-04: DeInit 已把 pClassData 置 NULL 时，SetRxBuffer()
+          // 返回 USBD_FAIL；刚分配的块没有挂到端点，必须归还池。否则每次
+          // 断链/重枚举都会泄漏一块 RX 缓冲。临界区避免 DeInit 在
+          // SetRxBuffer()/ReceivePacket() 之间释放 hcdc。
+          taskENTER_CRITICAL();
+          rearmed = (USBD_CDC_SetRxBuffer(&hUsbDeviceFS, usb_rx_buf) == USBD_OK)
+                        ? 1U
+                        : 0U;
+          if (rearmed != 0U)
+            USBD_CDC_ReceivePacket(&hUsbDeviceFS);
+          taskEXIT_CRITICAL();
+
+          if (rearmed == 0U)
+            osMemoryPoolFree(usb_rx_msg_MemPool, usb_rx_buf);
         }
         else
         {
@@ -1274,6 +1500,11 @@ uint32_t usb_tx_msg_MemPool_space;
 uint32_t usb_rx_msg_MemPool_space;
 uint32_t usbrxTask_space;
 uint32_t usbtxTask_space;
+// [Phase 16] P1-03 USB TX 消费端计数快照（调试器读取；未改变二进制协议）
+uint32_t usb_tx_busy_retry_count_mon;
+uint32_t usb_tx_lock_timeout_count_mon;
+uint32_t usb_tx_drop_count_mon;
+uint32_t usb_tx_drop_bytes_mon;
 // Process incoming and outgoing USB-CDC data
 void cdc_task_monitor(void)
 {
@@ -1283,6 +1514,10 @@ void cdc_task_monitor(void)
   usb_rx_msg_MemPool_space = osMemoryPoolGetSpace(usb_rx_msg_MemPool);
   usbrxTask_space = osThreadGetStackSpace(usbrxTaskHandle);
   usbtxTask_space = osThreadGetStackSpace(usbtxTaskHandle);
+  usb_tx_busy_retry_count_mon = usb_tx_busy_retry_count;
+  usb_tx_lock_timeout_count_mon = usb_tx_lock_timeout_count;
+  usb_tx_drop_count_mon = usb_tx_drop_count;
+  usb_tx_drop_bytes_mon = usb_tx_drop_bytes;
 }
 
 uint32_t cdc_get_usbrx_stack_free(void)
