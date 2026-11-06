@@ -10,11 +10,12 @@
 > 许可证：GPL-2.0（`LICENSE`）。本次只读取协议行为，未复制其代码。
 > 本地解包路径：`/tmp/cangaroo/src/cangaroo-master`（不进入仓库）。
 >
-> **Phase 9 前提**：本文的设备识别结论只适用于 **compat 构建**
-> （`make -C firmware`，`0x0483:0x5740` + `B2` 前缀）。product 构建
-> （`make -C firmware product`，Juxi 字符串 + 占位 `0x1209:0x0001` +
-> 无 `B2` 前缀）不会被原版 cangaroo 识别；需要修改 cangaroo 探测，或
-> 继续向 cangaroo 用户发布 compat 包。详见 `docs/10 §4.3`。
+> **Phase 10 前提**：Phase 10 起默认构建是 **product**
+> （`make -C firmware`，Juxi 字符串 + 占位 `0x1209:0x0001` + 无 `B2`
+> 前缀），原版 cangaroo **不会**识别它。本文的设备识别结论只适用于
+> **compat 构建**（`make -C firmware compat`，`0x0483:0x5740` + `B2`
+> 前缀）。需要 cangaroo 时请显式构建 compat，或修改 cangaroo 探测并
+> 回归。详见 `docs/10 §4.3`。
 
 ## 0. 结论先行
 
@@ -92,7 +93,7 @@ cangaroo 把该设备标记为 `SLCANInterface::WeActStudio` + `USB2CANFDV2`，
 | 顺序 | cangaroo 发送 | 本固件行为 | 兼容性 |
 |---:|---|---|---|
 | 1 | `C\r` | `C` 要求 `len == 1`；OFF_BUS 时幂等，回 `\r` | 兼容 |
-| 2 | `V\r`，50 ms 内 `readLine()` | 回 `"WeAct Studio V1.0.0.0\r"` | 兼容（见 §5.5、§7） |
+| 2 | `V\r`，50 ms 内 `readLine()` | compat 构建回 `"WeAct Studio V1.0.0.0\r"`；默认 product 构建回 `"Juxi USB2CANFD V1.0.0\r"` | compat 兼容；product 只在 VID/PID 识别被修改后才适用（见 §5.5、§7） |
 | 3 | `S...\r`（短索引或 6 位十六进制自定义） | `S` 索引 0..13；7 字符形式走 `can_set_bitrate3()` | 兼容 |
 | 4 | `Y...\r`（短索引或 6 位十六进制自定义） | `Y` 索引 1..5；7 字符形式走 `can_set_data_bitrate3()` | 兼容 |
 | 5 | `M1\r` / `M0\r` | 仅 OFF_BUS 接受；映射 `FDCAN_MODE_BUS_MONITORING` / `NORMAL` | 兼容 |
@@ -317,8 +318,8 @@ tx_errors/...`），不查询设备。`[KNOWN，HIGH]`
 
 | 项目 | cangaroo 期望 | 本固件现状 | 结论 |
 |---|---|---|---|
-| VID/PID | 0x0483/0x5740 | 相同 | 兼容 |
-| 序列号 | `B2...` | `B2...`（`usbd_desc.c`） | 兼容 |
+| VID/PID | 0x0483/0x5740 | compat 构建相同；默认 product 为 0x1209/0x0001 | 仅 compat 兼容 |
+| 序列号 | `B2...` | compat 构建 `B2...`；默认 product 为纯 UID96（`usbd_desc.c`） | 仅 compat 兼容 |
 | `V` 响应 | `readLine()` 读到一行 | 以 `\r` 结尾、无 `\n` 的字符串 | 兼容（分析；待实机） |
 | `C`/`O` | 无特定响应 | 回 `\r` | 兼容（多余 CR 在 PARSE_IDLE 被忽略） |
 | `S`/`Y` 短命令 | 0..8 / 1..5 | 索引一致 | 兼容 |
@@ -371,7 +372,8 @@ tx_errors/...`），不查询设备。`[KNOWN，HIGH]`
 
 ## 7. 需要实机验证的项目
 
-1. cangaroo 能枚举并显示 “WeAct Studio USB2CANFD V2”，打开串口不报错。
+1. 用显式 compat 构建（`make -C firmware compat`）时，cangaroo 能枚举并
+   显示 “WeAct Studio USB2CANFD V2”，打开串口不报错。
 2. `V\r` 的 `readLine()` 在 50 ms 内返回版本字符串（无 `\n`）；版本框
    显示非空。
 3. 默认 500k/2M、875 采样点下能正常收发经典帧与 FD+BRS 64 B 帧。

@@ -9,18 +9,19 @@
 #   macOS:         brew install --cask gcc-arm-embedded
 #
 # Usage:
-#   make                        # compat identity -> build/firmware.elf/.hex/.map
-#   make compat                 # same as make
-#   make product                # product identity -> build-product/firmware-product.*
-#   make size                   # size of the current identity
-#   make USB_IDENTITY=product size
+#   make                        # product (default) -> build/firmware.elf/.hex/.map
+#   make product                # same as make
+#   make compat                 # compat -> build-compat/firmware-compat.*
+#   make size                   # size of the default product build
+#   make size-compat            # size of the compat build
+#   make USB_IDENTITY=compat size
 #   make clean
 #   make IWDG=0                 # compile out the independent watchdog
-#   make BUILD_DIR=out USB_IDENTITY=product
+#   make BUILD_DIR=out USB_IDENTITY=compat
 #
 # USB_IDENTITY selects the brand/USB identity at compile time:
-#   compat  (default) WeAct strings, ST 0x0483:0x5740, serial prefix "B2"
-#   product           Juxi strings, placeholder 0x1209:0x0001, bare UID96
+#   product (default) Juxi strings, placeholder 0x1209:0x0001, bare UID96
+#   compat            WeAct strings, ST 0x0483:0x5740, serial prefix "B2"
 # See Source/App/juxi_brand.h and docs/10 for the compliance implications.
 #
 # HAL timebase: Source/Core/Src contains stm32g4xx_hal_timebase_tim.c and no
@@ -29,19 +30,19 @@
 # HAL_InitTick()/HAL_SuspendTick() and would conflict at link time.
 
 SRC_DIR      := Source
-USB_IDENTITY ?= compat
+USB_IDENTITY ?= product
 PREFIX       ?= arm-none-eabi-
 
 ifeq ($(USB_IDENTITY),product)
-BUILD_DIR ?= build-product
-TARGET    := firmware-product
-C_DEFS_IDENTITY := -DUSB_IDENTITY_PRODUCT=1
-else ifeq ($(USB_IDENTITY),compat)
 BUILD_DIR ?= build
 TARGET    := firmware
+C_DEFS_IDENTITY := -DUSB_IDENTITY_PRODUCT=1
+else ifeq ($(USB_IDENTITY),compat)
+BUILD_DIR ?= build-compat
+TARGET    := firmware-compat
 C_DEFS_IDENTITY := -DUSB_IDENTITY_PRODUCT=0
 else
-$(error USB_IDENTITY must be 'compat' or 'product', got '$(USB_IDENTITY)')
+$(error USB_IDENTITY must be 'product' or 'compat', got '$(USB_IDENTITY)')
 endif
 
 CC      := $(PREFIX)gcc
@@ -121,7 +122,7 @@ ASM_SOURCES := $(SRC_DIR)/Core/Startup/startup_stm32g431cbtx.s
 OBJECTS := $(addprefix $(BUILD_DIR)/,$(C_SOURCES:.c=.o) $(ASM_SOURCES:.s=.o))
 DEPS    := $(OBJECTS:.o=.d)
 
-.PHONY: all clean size product compat
+.PHONY: all clean size size-compat product compat
 
 all: $(BUILD_DIR)/$(TARGET).elf $(BUILD_DIR)/$(TARGET).hex
 
@@ -132,6 +133,9 @@ product:
 
 compat:
 	$(MAKE) USB_IDENTITY=compat
+
+size-compat:
+	$(MAKE) USB_IDENTITY=compat size
 
 $(BUILD_DIR)/%.o: %.c Makefile
 	@mkdir -p $(dir $@)

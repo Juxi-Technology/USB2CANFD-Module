@@ -3,16 +3,18 @@
  *
  * USB_IDENTITY_PRODUCT selects the build identity at compile time:
  *
- *   0 (compat, default)
+ *   0 (compat, explicit variant)
  *       Manufacturer "WeAct Studio", product "USB2CANV2 ComPort",
  *       V response "WeAct Studio V1.0.0.0\r", serial "B2" + UID96,
  *       VID:PID 0x0483:0x5740 (ST).
  *       This is the identity stock cangaroo recognizes as WeAct USB2CANFD V2.
+ *       Build explicitly with -DUSB_IDENTITY_PRODUCT=0 (make compat).
  *
- *   1 (product)
+ *   1 (product, default since Phase 10)
  *       Manufacturer "Juxi", product "Juxi USB2CANFD",
  *       V response "Juxi USB2CANFD V1.0.0\r", serial UID96 only,
  *       VID:PID 0x1209:0x0001 (pid.codes PLACEHOLDER).
+ *       This is the default for -DUSB_IDENTITY_PRODUCT=1 (make / make product).
  *
  * The product VID/PID, the ST VID/PID used by compat and the WeAct strings in
  * compat are NOT production identities:
@@ -36,7 +38,7 @@
 #define JUXI_BRAND_H
 
 #ifndef USB_IDENTITY_PRODUCT
-#define USB_IDENTITY_PRODUCT 0
+#define USB_IDENTITY_PRODUCT 1
 #endif
 
 /*

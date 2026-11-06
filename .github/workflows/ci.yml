@@ -62,26 +62,26 @@ jobs:
             examples/c/slcan_ascii_parser.c -o /tmp/slcan_ascii_parser
           /tmp/slcan_ascii_parser
 
+      - name: ARM build (product identity, default, IWDG on)
+        run: make -C firmware
+
       - name: ARM build (compat identity, IWDG on)
         run: make -C firmware compat
 
-      - name: ARM build (product identity, IWDG on)
-        run: make -C firmware product
-
-      - name: ARM size (compat + product)
+      - name: ARM size (product default + compat)
         run: |
           make -C firmware size
-          make -C firmware USB_IDENTITY=product size
+          make -C firmware size-compat
 
       - name: Verify brand strings per identity
         run: |
-          strings firmware/build/firmware.elf | grep -q 'WeAct Studio'
-          if strings firmware/build/firmware.elf | grep -q 'Juxi'; then
-            echo 'error: compat image contains Juxi branding'; exit 1
-          fi
-          strings firmware/build-product/firmware-product.elf | grep -q 'Juxi'
-          if strings firmware/build-product/firmware-product.elf | grep -q 'WeAct'; then
+          strings firmware/build/firmware.elf | grep -q 'Juxi'
+          if strings firmware/build/firmware.elf | grep -q 'WeAct'; then
             echo 'error: product image contains WeAct branding'; exit 1
+          fi
+          strings firmware/build-compat/firmware-compat.elf | grep -q 'WeAct Studio'
+          if strings firmware/build-compat/firmware-compat.elf | grep -q 'Juxi'; then
+            echo 'error: compat image contains Juxi branding'; exit 1
           fi
 
       - name: Upload firmware artifacts
@@ -92,6 +92,6 @@ jobs:
             firmware/build/firmware.elf
             firmware/build/firmware.hex
             firmware/build/firmware.map
-            firmware/build-product/firmware-product.elf
-            firmware/build-product/firmware-product.hex
-            firmware/build-product/firmware-product.map
+            firmware/build-compat/firmware-compat.elf
+            firmware/build-compat/firmware-compat.hex
+            firmware/build-compat/firmware-compat.map

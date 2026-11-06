@@ -6,10 +6,11 @@
 ; * Device identity: placeholder VID/PID 1209:0001 (pid.codes). This is for
 ;   development only. Production hardware MUST use a VID/PID owned by the
 ;   vendor; pid.codes PIDs are not a substitute for USB-IF/vendor allocation.
-; * Build the firmware with -DUSB_IDENTITY_PRODUCT=1 (Makefile:
-;   USB_IDENTITY=product) so the device actually enumerates as 1209:0001.
-; * The default compat build (0483:5740) already binds to Windows' in-box
-;   usbser.sys on Windows 10/11 without this INF.
+; * This INF matches the default product build (Makefile: make), which
+;   enumerates as 1209:0001 (-DUSB_IDENTITY_PRODUCT=1).
+; * For an explicit compat build (-DUSB_IDENTITY_PRODUCT=0, Makefile:
+;   make compat, 0483:5740), Windows 10/11's in-box usbser.sys usually
+;   binds without this INF.
 ;
 ; Signing:
 ;   Windows 10/11 x64 requires a driver package signed for kernel-mode

@@ -14,7 +14,7 @@
 仓库根 LICENSE 为 GPL-3.0 全文副本。
 
 本文件是修改声明（GPL-3.0 §5(a)）。所有修改日期均为 2026-11-06。
-代码注释使用 [FIX-*]（Phase 0 修复）与 [Phase N]（Phase 1–9 功能/审计）标注。
+代码注释使用 [FIX-*]（Phase 0 修复）与 [Phase N]（Phase 1–10 功能/审计）标注。
 
 修改列表（按阶段）
 --------------------------------
@@ -145,6 +145,8 @@ Phase 9（品牌配置集中化与产品化构建，2026-11-06）
 40. 顶层 Makefile：新增 product/compat 目标；product 默认输出
     build-product/firmware-product.elf/.hex/.map，compat 输出
     build/firmware.elf/.hex/.map；USB_IDENTITY 非法值报错。
+    （Phase 10 起默认布局改为 product→build/、compat→build-compat/，
+    见第 45 条。）
 41. Dockerfile、scripts/build_arm.sh、.github/workflows/ci.yml：按身份
     构建/复制产物；CI 对 slcan_ascii_test 编译 compat/product 两版，并
     检查两 ELF 的 WeAct/Juxi 字符串隔离。
@@ -154,6 +156,27 @@ Phase 9（品牌配置集中化与产品化构建，2026-11-06）
     NOTICE 与"修改自 WeAct"归属完整保留。product 的 0x1209:0x0001 仅为
     pid.codes 占位，量产前必须申请自有 VID/PID；ST USB Device Library
     SLA0044 与 GPL-3.0 的兼容性仍需法务确认。
+
+Phase 10（默认身份切换与发布合规清单，2026-11-06）
+44. Source/App/juxi_brand.h：USB_IDENTITY_PRODUCT 默认值由 0 改为 1，
+    product（Juxi）成为默认构建身份；compat（WeAct）需显式
+    -DUSB_IDENTITY_PRODUCT=0（make compat）。默认版本/设备信息随之为
+    Juxi：V 响应 "Juxi USB2CANFD V1.0.0\r"、0x8A fw_version "1.0.0"、
+    USB 描述符 "Juxi"/"Juxi USB2CANFD"。
+45. 顶层 Makefile：默认 USB_IDENTITY=product，产物为
+    build/firmware.elf/.hex/.map；compat 目标输出
+    build-compat/firmware-compat.*；新增 size-compat；BUILD_DIR/
+    USB_IDENTITY 变量语义保留。
+46. Dockerfile、scripts/build_arm.sh、.github/workflows/ci.yml：默认
+    构建 product；CI 同时构建默认 product 与显式 compat 并上传两组
+    产物；slcan_ascii_test 仍按 identity=0/1 各跑一次。
+47. docs/10 增补发布前合规清单 a–e（自有 VID/PID、ST USB 库 SLA0044
+    与 GPL-3.0 法务确认、Windows INF 签名、GPL-3.0 源码交付、商标），
+    并说明"默认品牌改为 Juxi + 保留 WeAct 归属"本身不新增 GPL 风险，
+    但不构成"零法律风险"结论；同步更新 docs/07/08、根 README、
+    firmware/README、tests/README 与构建说明。
+48. 品牌声明不变：上游版权、GPL-3.0 许可证、NOTICE 与"修改自 WeAct"
+    归属完整保留；"WeAct" 仅用于归属说明与显式 compat 构建。
 
 第三方组件
 ----------

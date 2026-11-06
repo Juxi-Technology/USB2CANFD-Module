@@ -4,26 +4,33 @@
 # is available.
 #
 # Usage:
-#   firmware/scripts/build_arm.sh
+#   firmware/scripts/build_arm.sh                  # product (default)
+#   USB_IDENTITY=compat firmware/scripts/build_arm.sh
 #   firmware/scripts/build_arm.sh size
-#   USB_IDENTITY=product firmware/scripts/build_arm.sh
 #
-# Artifacts: build/firmware.* (compat) or build-product/firmware-product.*
-# (product). The local toolchain path and the Docker path behave the same.
+# Artifacts: build/firmware.* (product) or build-compat/firmware-compat.*
+# (compat). The local toolchain path and the Docker path behave the same.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 IMAGE=${IMAGE:-juxi-usb2canfd-firmware:local}
-USB_IDENTITY=${USB_IDENTITY:-compat}
+USB_IDENTITY=${USB_IDENTITY:-product}
 IWDG=${IWDG:-1}
 
-if [ "$USB_IDENTITY" = "product" ]; then
-    BUILD_DIR=build-product
-    ARTIFACT=firmware-product
-else
-    BUILD_DIR=build
-    ARTIFACT=firmware
-fi
+case "$USB_IDENTITY" in
+    product)
+        BUILD_DIR=build
+        ARTIFACT=firmware
+        ;;
+    compat)
+        BUILD_DIR=build-compat
+        ARTIFACT=firmware-compat
+        ;;
+    *)
+        echo "ERROR: USB_IDENTITY must be 'product' or 'compat', got '$USB_IDENTITY'" >&2
+        exit 1
+        ;;
+esac
 
 if command -v arm-none-eabi-gcc >/dev/null 2>&1; then
     echo "==> local arm-none-eabi-gcc"

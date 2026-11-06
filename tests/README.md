@@ -140,41 +140,43 @@ cc -std=c99 -Wall -Wextra -Werror -DSLCAN_EXAMPLE_MAIN \
 
 ## 6. ARM 目标构建与 CI
 
-Phase 7 起，host 测试之外还会做真实 ARM 编译/链接；Phase 9 起分
-compat/product 两身份：
+Phase 7 起，host 测试之外还会做真实 ARM 编译/链接；Phase 10 起默认
+product，compat 为显式变体：
 
 ```sh
 # Ubuntu/Debian 依赖（libnewlib 必须显式安装）
 sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi make
 
-make -C firmware                 # compat（默认）
-make -C firmware compat          # 同上
-make -C firmware product         # product
-make -C firmware size
-make -C firmware USB_IDENTITY=product size
+make -C firmware                 # product（默认）
+make -C firmware product         # 同上
+make -C firmware compat          # compat（显式变体）
+make -C firmware size            # product
+make -C firmware size-compat     # compat
 make -C firmware IWDG=0
 ```
 
-产物：compat 为 `firmware/build/firmware.elf/.hex/.map`；product 为
-`firmware/build-product/firmware-product.elf/.hex/.map`。
+产物：product（默认）为 `firmware/build/firmware.elf/.hex/.map`；
+compat（显式）为 `firmware/build-compat/firmware-compat.elf/.hex/.map`。
 
-无本机工具链时用 `firmware/scripts/build_arm.sh`（Docker；
-`USB_IDENTITY=product` 环境变量选择身份）。CI 见
+无本机工具链时用 `firmware/scripts/build_arm.sh`（Docker；默认 product，
+`USB_IDENTITY=compat` 环境变量选择 compat）。CI 见
 `.github/workflows/ci.yml`，会跑本文件的 1–5 节、第 7 节（两身份）、
-两个 ARM 变体、两身份 `size` 和 `strings` 品牌隔离检查，并上传两组
-`elf/hex/map`。第 8 节的微基准不进 CI（数字依赖宿主 CPU）。
+默认 product 与显式 compat 两个 ARM 变体、对应 `size` 和 `strings`
+品牌隔离检查，并上传两组 `elf/hex/map`。第 8 节的微基准不进 CI
+（数字依赖宿主 CPU）。
 
-2026-11-06 Phase 9 实测（Docker Ubuntu 22.04 + arm-none-eabi-gcc 10.3）：
+2026-11-06 Phase 10 实测（Docker Ubuntu 22.04 + arm-none-eabi-gcc 10.3）：
 
 | 身份 | text | data | bss | RAM | Flash |
 |---|---:|---:|---:|---:|---:|
-| compat | 55708 | 532 | 31528 | 32064/32768 B（97.85%） | 56280/131072 B（42.94%） |
-| product | 55672 | 528 | 31528 | 32056/32768 B（97.83%） | 56240/131072 B（42.91%） |
+| product（默认，`build/`） | 55672 | 528 | 31528 | 32056/32768 B（97.83%） | 56240/131072 B（42.91%） |
+| compat（显式，`build-compat/`） | 55708 | 532 | 31528 | 32064/32768 B（97.85%） | 56280/131072 B（42.94%） |
 
-`strings` 检查两 ELF 无交叉 WeAct/Juxi 品牌。目标构建成功不代表运行时
+`strings` 与 `objcopy -O binary` 运行镜像检查两 ELF 无交叉 WeAct/Juxi
+品牌（product ELF 中 `WeAct` 出现 0 次）。目标构建成功不代表运行时
 正确，实机验证清单见 `docs/10 §6`。
 
-## 7. ASCII 命令解析回归（Phase 8/9）
+## 7. ASCII 命令解析回归（Phase 8/10）
 
 用最小桩编译**真实的** `App/slcan.c`，验证命令层而不是镜像逻辑：
 
@@ -196,8 +198,9 @@ CAN/USB 记录桩；不模拟硬件。覆盖：
 - 两条命令之间只发 `\r`、`\r\r`、`\r\n`、分片：不重发上一帧，下一条命令
   仍被接受（旧的 “Pressing enter repeats the previous TX” FIXME 不成立；
   同时回归 F-05 空行污染问题）；
-- `V\r` 响应与编译身份一致：compat 为 `WeAct Studio V1.0.0.0\r`，
-  product 为 `Juxi USB2CANFD V1.0.0\r`，且不含对方品牌字符串；
+- `V\r` 响应与编译身份一致：product（Phase 10 起默认）为
+  `Juxi USB2CANFD V1.0.0\r`，compat（显式变体）为
+  `WeAct Studio V1.0.0.0\r`，且不含对方品牌字符串；
 - 非法 hex、截断/多余数据（旧的 “walking off the end” TODO 边界）；
 - 139 字节扩展 FD 64 B 行（`SLCAN_MTU` 边界）；
 - DLC 表 0..15、越界 16/0xFFFFFFFF；标准/FD/扩展/RTR 输出逐字节比对；
