@@ -32,6 +32,14 @@
 > 保留；configured→unconfigured 断链/重枚举 → 旧会话丢弃”。目标构建
 > 与 host 回归通过，**仍未上板**；HIL 步骤见 §11。
 >
+> **Phase 18 更新（2026-11-06）**：P-17-1（RX 池满 rearm token 可能被
+> 会话 reset 吞掉，低–中）已在源码修复：token 只作为提示，
+> `usb_rx_rearm_from_token()` 在临界区内按 `pClassData`/`dev_state`/
+> `RxBuffer` 真实状态决定丢弃、立即重挂或保留重试。另更正栈帧文档
+> （`usbtxTask` 72 B；`cdc_transmit` 0 B / `.part.0` 32 B）与 HIL 判据
+> （会话 drain 不置 `ERR_USBTX_DROP`，但热插拔 merge→submit 窗口例外）。
+> 目标构建与 host 回归通过，**仍未上板**；HIL 见 §11.6 与 §12。
+>
 > 标签与置信度：`[KNOWN]` 训练/规范/源码事实；`[COMPUTED]` 本次计算或
 > 实测；`[INFERRED]` 推断；`[未上板]/[未实测]` 明确未验证。置信度：
 > 高 ≥80%、中 50–80%、低 20–50%。本报告不使用 `[GUESS]`。
@@ -928,8 +936,9 @@ newlib 帧由同一 Docker `arm-none-eabi-gcc 10.3.1` 的 `libc_nano.a`
   链接对齐后 product +32、compat +24。**新增静态计数 <100 B**。
 - `strings` 隔离不变：product `Juxi` 7 / `WeAct` 0；compat `Juxi` 0 /
   `WeAct` 5。
-- 栈：`usbtxTask` 直接帧 48→**56 B**（Phase 15 `.su` 48 B），最坏可见
-  链（+`xQueuePeek` 40 B + 64 B 上下文）约 160 B，512 B 栈余量约 352 B；
+- 栈：`usbtxTask` 直接帧 Phase 18 复核为 **72 B**（Phase 16 当时记录
+  的 56 B 不准确），最坏可见链（+`xQueuePeek` 40 B + 64 B 上下文）
+  约 176 B，512 B 栈余量约 **336 B**（512 − 72 − 40 − 64）；
   `usbrxTask` 直接帧仍 88 B，复位路径复用 `bulk_enter()` 已存在的
   `can_set_bulk_mode()` 调用链，未增加新的最坏深度。`[COMPUTED，高；
   未上板]`
@@ -971,8 +980,9 @@ newlib 帧由同一 Docker `arm-none-eabi-gcc 10.3.1` 的 `libc_nano.a`
    ASCII 命令同包；确认进入/退出各只回显一次，后续 ASCII 命令被正确
    解析。调试器确认 `can_is_bulk_mode()` 与 `bulk_mode_active` 一致。
 6. **错误寄存器**：正常收发 10 分钟，`V\r` 的 `ERR=` 应为 0 或仅含
-   既有预期位；不得出现 `ERR_USBTX_DROP`。人为制造主机暂停 >5 s 后
-   检查 `ERR_USBTX_BUSY` 时间戳。
+   既有预期位；不得**因会话 drain** 出现 `ERR_USBTX_DROP`。热插拔
+   恰好落在 merge→submit 窗口时 `ERR_USBTX_DROP` 可能出现，属 Phase 16
+   既有路径。人为制造主机暂停 >5 s 后检查 `ERR_USBTX_BUSY` 时间戳。
 7. **满负载**：CAN RX + USB TX 双向满载 ≥10 分钟；复查 0x8A 的
    `heap_free/heap_min`、`stack_usbrx` 与本次新增 monitor 计数，确认
    无泄漏、无持续增长的 drop。
@@ -1074,8 +1084,10 @@ newlib 帧由同一 Docker `arm-none-eabi-gcc 10.3.1` 的 `libc_nano.a`
   → 4480→4608 B（+128 B）。静态 heap 需求 17768→**17896 B**；
   可用 19448 B；余量 **1552 B（7.98%）**。RX 队列项仍为 8 B。
   `configTOTAL_HEAP_SIZE`、任务栈、队列长度不变。
-- 栈：`usbtxTask` 直接帧 56 B、`usbrxTask` 88 B，与 Phase 16 相同；
-  drain/snapshot 辅助函数被内联（`.su` 无独立条目）。
+- 栈：`usbtxTask` 直接帧 Phase 18 复核为 **72 B**（Phase 17 的 56 B
+  作废），512 B 栈余量 336 B；`usbrxTask` 88 B；drain/snapshot 辅助
+  函数被内联（`.su` 无独立条目）。`cdc_transmit`/`cdc_transmit.part.0`
+  的 `.su` 为 **0 B/32 B**（Phase 18 复核；此前记录的 16 B 不准确）。
 
 ### 11.5 验证与回归
 
@@ -1091,7 +1103,7 @@ newlib 帧由同一 Docker `arm-none-eabi-gcc 10.3.1` 的 `libc_nano.a`
   纯逻辑未回归，不证明运行时行为。`[KNOWN，高]`
 - **未上板**：必须完成 §11.6 后再把 P2-15/P3-12 标记为“已验证”。
 
-### 11.6 上板验证步骤（HIL，Phase 17）
+### 11.6 上板验证步骤（HIL，Phase 17/18）
 
 1. **断链残留（核心）**：CAN 通道 `O` 打开并持续产生 RX；主机暂停
    `read()` 使 USB TX 队列非空；拔掉 USB ≥1 s 后重插。重连后：
@@ -1113,21 +1125,91 @@ newlib 帧由同一 Docker `arm-none-eabi-gcc 10.3.1` 的 `libc_nano.a`
 5. **批量模式**：v1 与 v2 各一次在批量会话中断链/重枚举；重连后先
    `V\r` 确认 ASCII，再 `H1` + 进入/退出批量；不得补发旧记录，也不得
    出现模式不一致。
-6. **错误寄存器**：上述测试后 `V\r` 的 `ERR=` 不得出现
-   `ERR_USBTX_DROP`（会话丢弃是预期事件，不置错误位）；确认
+6. **错误寄存器**：上述测试后 `V\r` 的 `ERR=` 不得**因会话 drain**
+   置位 `ERR_USBTX_DROP`（会话丢弃是预期事件，不置错误位）。热插拔
+   恰好落在 merge→submit 窗口时 `ERR_USBTX_DROP` 可能出现，属 Phase 16
+   既有路径（`usbtxTask()` 在提交失败/未配置时计数并置位）；确认
    `ERR_USBTX_BUSY` 时间戳符合 Phase 16 语义。
 7. **主机休眠/挂起（边界）**：如启用 USB suspend，确认设备休眠期间
    outbound 数据按“非 configured”丢弃、恢复后新数据正常；若产品要求
    休眠期间保留数据，需要重新定义该边界（当前实现有意丢弃）。
+8. **RX rearm token 会话竞态（Phase 18 / P-17-1，核心）**：进入批量
+   模式后触发一次 500 ms autobaud（`0x05` 记录，或
+   `tools/juxi_canfd.py --autobaud 500`），在 `usbrxTask` 阻塞扫描期间
+   由另一个主机线程/进程连续写 ≥33 个 64 B OUT 包（>32 块 RX 池），
+   并在扫描窗口内快速拔插 USB 重枚举；重连后等待 1 s 再发 `V\r`。
+   要求：`V\r` **必须正常响应**，不得持续 NAK/超时，不得补发旧数据。
+   调试器确认 `usb_rx_msg_MemPool_space == 32`、`pClassData` 非 NULL
+   且 `RxBuffer != NULL`、`usb_rx_session_drop_count` 增长。
+   重复 ≥10 次；修复前该场景应能复现“重连后命令无响应”。
 
-> 以上全部通过前，Phase 17 只能标记“源码修复、待上板”。
+> 以上全部通过前，Phase 17/18 只能标记“源码修复、待上板”。
 
 ---
 
-## 12. 规则遵守声明
+## 12. Phase 18 修复记录：RX rearm token 会话竞态（2026-11-06）
+
+### 12.1 P-17-1 状态与修复
+
+| 项 | 内容 |
+|---|---|
+| 问题 | 会话 reset 分支无条件 `osSemaphoreAcquire(..., 0)`；新会话在 reset 处理期间因 RX 池满释放的 token 被吞掉，OUT 端点保持 `RxBuffer == NULL`，主机命令永久 NAK |
+| 触发条件 | 长时间阻塞（autobaud/内存重试）+ 主机填满 RX 队列/池 + 快速断链重枚举 |
+| 修复 | 新增 `usb_rx_rearm_from_token()`：token 仅作提示，临界区内按 `pClassData`/`dev_state`/`RxBuffer` 决定丢弃/重挂/保留；reset 分支、每条消息后、10 ms 空闲轮询调用 |
+| 不变量 | 已武装时不 double-arm；`pClassData == NULL` 时不武装；`pClassData` 非 NULL 但非 CONFIGURED（SUSPENDED）时保留 token；池块不足时归还 token；旧会话数据仍按代际 drain |
+| 未改 | TX 锁/代际/会话语义（Phase 16/17）不变；`reference/` 未动 |
+
+### 12.2 竞态复核
+
+- reset 分支：`usb_rx_drain_stale()` 归还旧池块后再 rearm，池块不足的
+  概率降低；若仍不足，token 归还，下一条消息释放池块后重试。
+- 正常路径：消息处理后与 10 ms 空闲超时都会核对 token；即使 ISR 在
+  helper 返回后才 release，下一次循环会处理新消息并再次尝试。
+- 断链/重枚举：`USBD_CDC_DeInit()` 在调用 `CDC_DeInit_FS()` 后
+  `USBD_free` 并置 `pClassData = NULL`；任务侧在临界区内看到 NULL 或
+  非 CONFIGURED 时不武装，避免访问已释放的类数据。
+- `taskENTER_CRITICAL()` 屏蔽 USB IRQ（优先级 5 ==
+  `configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY`），检查与
+  `SetRxBuffer`/`ReceivePacket` 不会与 DeInit/DataOut 交错。
+- 静态 fallback 只用于 `CDC_Init_FS()` 的武装，不用于 rearm，避免与
+  队列中仍被引用的 fallback 消息别名。
+
+### 12.3 文档更正
+
+- `usbtxTask` 直接帧：56 B → **72 B**；512 B 余量
+  512 − 72 − 40 − 64 = **336 B**。
+- `cdc_transmit`：16 B → **0 B**；`cdc_transmit.part.0` **32 B**。
+- HIL 判据：`ERR_USBTX_DROP` 不得因会话 drain 置位；热插拔落在
+  merge→submit 窗口时可能出现，属 Phase 16 既有路径。
+- 新增 HIL 第 8 项（§11.6）验证上述竞态。
+
+### 12.4 RAM / Flash 与验证
+
+2026-11-06，Docker Ubuntu 22.04 + arm-none-eabi-gcc 10.3.1，`-O2 -g3`：
+
+| 身份 | text | data | bss | RAM（data+bss） | RAM 余量 | Flash（bin） |
+|---|---:|---:|---:|---:|---:|---:|
+| product | 55544 | 528 | 27608 | 28136 / 32768（85.86%） | 4632 | 56112 / 131072（42.81%） |
+| compat | 55580 | 532 | 27604 | 28136 / 32768（85.86%） | 4632 | 56152 / 131072（42.84%） |
+
+- 相对 Phase 17：product/compat text 与 Flash（bin）均 +64，data/bss
+  不变；增量全部是 rearm helper 代码，无新增静态变量。
+- `.su` 由当前源码重新生成；host 全部 C 测试（ASan/UBSan）、双身份
+  `slcan_ascii_test`、微基准、`juxi_canfd.py`、`usb_identity.py`、
+  两个 Python 例程与 C 例程 PASS；`git diff --check` 通过。
+- **host 未覆盖**：helper 依赖 FreeRTOS 临界区、USB 类驱动与真实 OUT
+  端点状态；**未上板**。在 §11.6 第 8 项通过前，Phase 18 只能标记
+  “源码修复、待上板”。
+- **上板验收（未完成）**：§11.6 第 8 项通过 = 端点最终重新武装
+  （`V\r` 有响应、`RxBuffer != NULL`、`usb_rx_msg_MemPool_space` 回到
+  32），且旧会话数据不补发；host 只证明构建与既有逻辑未回归。
+
+---
+
+## 13. 规则遵守声明
 
 - 本报告主体（Phase 14 评估）未修改任何固件代码或 `reference/`；
-  Phase 15/16/17 的源码修复见 §9/§10/§11。
+  Phase 15/16/17/18 的源码修复见 §9/§10/§11/§12。
 - 所有“必须上板”的结论均标注未实测；所有数值均给出构建/测试口径。
 - `[RULES I BROKE]`：无。未使用 `[GUESS]`；未把 `[FRAME]` 结论翻译成
   现实结论；未编造法规/引用。

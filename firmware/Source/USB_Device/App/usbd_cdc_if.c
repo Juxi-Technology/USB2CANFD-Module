@@ -713,6 +713,80 @@ static void usb_rx_drain_stale(void)
   }
 }
 
+/*
+ * [Phase 18] P-17-1: 消费“RX 池满待重挂”token，并按 OUT 端点真实状态
+ * 决定是否重新武装。Phase 17 在 usbrxTask 的会话 reset 分支无条件
+ * osSemaphoreAcquire(..., 0) 清除 token；如果该 token 是重枚举后的新会话
+ * 在 reset 处理期间释放的，就会把唯一的重新武装请求吞掉：ISR 已用
+ * SetRxBuffer(NULL) 让端点停止接收，而任务侧此后没有消息可处理，
+ * 主机命令会被永久 NAK，直到再次插拔。
+ *
+ * 因此 token 只作为“端点可能未武装”的提示，不直接代表一次武装动作：
+ *   - 临界区内检查 pClassData/RxBuffer；已武装说明 token 是旧会话残留，
+ *     直接丢弃（不分配、不 double-arm）；
+ *   - 仅在设备已配置且 RxBuffer == NULL 时分配池块并重新武装；
+ *   - pClassData == NULL（断链/重枚举窗口）不武装，CDC_Init_FS() 会为
+ *     新会话重新分配并武装；
+ *   - SUSPENDED 等非 CONFIGURED 状态保留 token，等 resume 后重试；
+ *   - 池暂无空闲块时归还 token，下一条消息或 10 ms 空闲轮询会再试。
+ * USB IRQ 优先级 5 == configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY，
+ * taskENTER_CRITICAL() 可屏蔽 DeInit/DataOut，检查与武装之间不会竞争。
+ */
+static void usb_rx_rearm_from_token(void)
+{
+  USBD_CDC_HandleTypeDef *hcdc;
+  uint8_t *usb_rx_buf = NULL;
+  uint8_t rearmed = 0U;
+
+  if (osSemaphoreAcquire(usb_rx_full_lock_Semaphore, 0U) != osOK)
+    return;
+
+  taskENTER_CRITICAL();
+  hcdc = (USBD_CDC_HandleTypeDef *)hUsbDeviceFS.pClassData;
+  if (hcdc == NULL)
+  {
+    // 断链/重枚举窗口：旧会话 token 无意义，下一次 CDC_Init_FS() 会武装。
+    taskEXIT_CRITICAL();
+    return;
+  }
+
+  if (hUsbDeviceFS.dev_state != USBD_STATE_CONFIGURED)
+  {
+    // SUSPENDED（或配置切换中）不能安全武装；保留 token 供后续重试。
+    taskEXIT_CRITICAL();
+    osSemaphoreRelease(usb_rx_full_lock_Semaphore);
+    return;
+  }
+
+  if (hcdc->RxBuffer != NULL)
+  {
+    // 端点已武装：token 是断链前的旧会话残留，丢弃。
+    taskEXIT_CRITICAL();
+    return;
+  }
+
+  usb_rx_buf = (uint8_t *)osMemoryPoolAlloc(usb_rx_msg_MemPool, 0U);
+  if ((usb_rx_buf != NULL) &&
+      (USBD_CDC_SetRxBuffer(&hUsbDeviceFS, usb_rx_buf) == USBD_OK))
+  {
+    USBD_CDC_ReceivePacket(&hUsbDeviceFS);
+    rearmed = 1U;
+  }
+  taskEXIT_CRITICAL();
+
+  if (usb_rx_buf == NULL)
+  {
+    // 池暂无空闲块：保持未武装并归还 token，等消费者释放池块后重试。
+    osSemaphoreRelease(usb_rx_full_lock_Semaphore);
+  }
+  else if (rearmed == 0U)
+  {
+    // SetRxBuffer() 失败（理论上已被 pClassData 检查排除）：归还刚分配
+    // 的块，避免泄漏。
+    osMemoryPoolFree(usb_rx_msg_MemPool, usb_rx_buf);
+  }
+}
+
 #if 0
 void usbtxTask(void *argument)
 {
@@ -1352,7 +1426,6 @@ void usbrxTask(void *argument)
 {
   usb_rx_msg_buf_t usb_rx_msg;
   int32_t result = 0;
-  osStatus_t status;
 
   // [Phase 3] 解析状态改为文件作用域（usbrx_parse_state）。
   // [Phase 16] P1-04: CDC_DeInit_FS() 不再直接改写它；ISR 只置
@@ -1387,11 +1460,12 @@ void usbrxTask(void *argument)
       usb_rx_reset_session(&data_index, &raw_length);
 
       // [Phase 17] RX 队列只由本任务消费，也由本任务负责 drain：逐条
-      // 归还旧会话缓冲池块（xQueueReset 会泄漏），并清除“池满待重挂”
-      // 的会话标志。重连由 CDC_Init_FS() 重新分配并武装 OUT 端点，
-      // 不依赖这个 token。新代际消息保留，避免误删重连后的主机命令。
+      // 归还旧会话缓冲池块（xQueueReset 会泄漏）。
+      // [Phase 18] P-17-1: 不再无条件 acquire 清除 rearm token。token
+      // 可能是新会话在 reset 处理期间释放的；由 helper 按端点真实状态
+      // 决定“丢弃陈旧 token / 立即重挂 / 保留待重试”。
       usb_rx_drain_stale();
-      (void)osSemaphoreAcquire(usb_rx_full_lock_Semaphore, 0);
+      usb_rx_rearm_from_token();
     }
 
     if (xQueueReceive(usb_rx_Queue, &usb_rx_msg, 10) == pdPASS)
@@ -1608,39 +1682,6 @@ void usbrxTask(void *argument)
         usb_rx_session_drop_bytes += usb_rx_msg.len;
       }
       osMemoryPoolFree(usb_rx_msg_MemPool, usb_rx_msg.buf);
-
-      status = osSemaphoreAcquire(usb_rx_full_lock_Semaphore, 0);
-      if (status == osOK)
-      {
-        uint8_t *usb_rx_buf;
-        uint8_t rearmed = 0U;
-
-        usb_rx_buf = (uint8_t *)osMemoryPoolAlloc(usb_rx_msg_MemPool, 0U);
-        if (usb_rx_buf != NULL)
-        {
-          // [Phase 16] P1-04: DeInit 已把 pClassData 置 NULL 时，SetRxBuffer()
-          // 返回 USBD_FAIL；刚分配的块没有挂到端点，必须归还池。否则每次
-          // 断链/重枚举都会泄漏一块 RX 缓冲。临界区避免 DeInit 在
-          // SetRxBuffer()/ReceivePacket() 之间释放 hcdc。
-          taskENTER_CRITICAL();
-          rearmed = (USBD_CDC_SetRxBuffer(&hUsbDeviceFS, usb_rx_buf) == USBD_OK)
-                        ? 1U
-                        : 0U;
-          if (rearmed != 0U)
-            USBD_CDC_ReceivePacket(&hUsbDeviceFS);
-          taskEXIT_CRITICAL();
-
-          if (rearmed == 0U)
-            osMemoryPoolFree(usb_rx_msg_MemPool, usb_rx_buf);
-        }
-        else
-        {
-          // [Phase 6] 不能用 NULL 准备 OUT 端点；保持未武装并把锁还回去，
-          // 下一轮超时/包处理会再次尝试。
-          USBD_CDC_SetRxBuffer(&hUsbDeviceFS, NULL);
-          osSemaphoreRelease(usb_rx_full_lock_Semaphore);
-        }
-      }
     }
     else
     {
@@ -1680,6 +1721,11 @@ void usbrxTask(void *argument)
         usbrx_parse_state = PARSE_IDLE;
       }
     }
+
+    // [Phase 18] P-17-1: 每条消息处理完或 10 ms 空闲超时后核对一次。
+    // token 只说明“端点可能未武装”；helper 负责丢弃旧会话残留、按需
+    // 重新武装，或在 SUSPENDED/池满时保留 token 等待下一次重试。
+    usb_rx_rearm_from_token();
   }
 }
 
