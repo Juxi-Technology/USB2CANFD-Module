@@ -81,12 +81,19 @@ LDFLAGS  := $(CPU) -T$(LDSCRIPT) \
             -specs=nano.specs -specs=nosys.specs
 
 # CubeIDE source entries are Core, App, Bsp, USB_Device, Drivers and
-# Middlewares. The wildcards below intentionally mirror "compile everything in
-# those folders"; the tree contains no unused/conflicting HAL or USB sources.
+# Middlewares. The wildcards below mirror "compile everything in those
+# folders", with one Phase 8 exception: Bsp/perf_counter.c and Bsp/printf.c are
+# not referenced by any translation unit and are excluded here to keep the
+# dead code out of the image. The files stay in the tree because the upstream
+# CubeIDE project still lists them; see docs/10.
+BSP_SOURCES := $(filter-out \
+  $(SRC_DIR)/Bsp/perf_counter.c $(SRC_DIR)/Bsp/printf.c, \
+  $(wildcard $(SRC_DIR)/Bsp/*.c))
+
 C_SOURCES := \
   $(wildcard $(SRC_DIR)/Core/Src/*.c) \
   $(wildcard $(SRC_DIR)/App/*.c) \
-  $(wildcard $(SRC_DIR)/Bsp/*.c) \
+  $(BSP_SOURCES) \
   $(wildcard $(SRC_DIR)/USB_Device/App/*.c) \
   $(wildcard $(SRC_DIR)/USB_Device/Target/*.c) \
   $(wildcard $(SRC_DIR)/Drivers/STM32G4xx_HAL_Driver/Src/*.c) \

@@ -16,8 +16,34 @@ char *fw_id = "WeAct Studio V1.0.0.0\r";
 static uint32_t __std_dlc_code_to_hal_dlc_code(uint8_t dlc_code);
 static uint8_t __hal_dlc_code_to_std_dlc_code(uint32_t hal_dlc_code);
 
-static uint8_t is_need_to_update = 0;
 static uint8_t is_enhance_mode_on = 0;
+
+// [Phase 8] ASCII 十六进制转换查表。两张表都是 const，链接后位于 Flash
+// (.rodata)，不占 RAM。非法字符在 slcan_hex_nibble_table[] 中为
+// SLCAN_HEX_INVALID (0xFF)，定义见 slcan.h。
+const uint8_t slcan_hex_nibble_table[256] = {
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+};
+
+const uint8_t slcan_hex_digit_table[16] = {
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+};
 
 // [Phase 6] 'E' 响应缓冲改为静态：slcan_parse_str() 只在 usbrxTask 上下文
 // 调用，512 B 栈上不再需要 64 B 局部数组（-fstack-usage 原帧 104 B）。
@@ -26,10 +52,12 @@ static char slcan_errstr[64];
 // 时才追加 " ERR=xxxxxxxx"，让初始化/HAL 失败在 V 响应中可见。
 static char slcan_version[48];
 
-// FIXME: Pressing enter repeats the previous TX
+// [Phase 8] 上游 FIXME “Pressing enter repeats the previous TX” 经 host
+// 字节流回归（tests/host/slcan_ascii_test.c）确认不成立：单独的 CR 只会
+// 被当作下一行的行首字节，不会重发上一帧。Phase 8 同时修复了真正的问题：
+// 空闲状态下的 CR/LF 现在被忽略（见 usbd_cdc_if.c），空行不再污染下一条命令。
 void slcan_init(void)
 {
-	is_need_to_update = 0;
 	can_disable();
 }
 
@@ -98,16 +126,18 @@ int32_t slcan_parse_frame(uint8_t *buf, FDCAN_RxHeaderTypeDef *frame_header, uin
 	msg_idx++;
 
 	// Add identifier to buffer
+	// [Phase 8] 直接查表写 ASCII，不再先写 nibble 再整段转换。输出与旧
+	// 实现逐字节一致；单遍写入同时消除了第二次遍历。
 	for (uint8_t j = id_len; j > 0; j--)
 	{
-		// Add nibble to buffer
-		buf[j] = (tmp & 0xF);
-		tmp = tmp >> 4;
-		msg_idx++;
+		buf[msg_idx++] =
+		    slcan_hex_digit_table[(tmp >> ((j - 1U) * 4U)) & 0x0FU];
 	}
 
 	// Add DLC to buffer
-	buf[msg_idx++] = __hal_dlc_code_to_std_dlc_code(frame_header->DataLength);
+	buf[msg_idx++] =
+	    slcan_hex_digit_table[__hal_dlc_code_to_std_dlc_code(
+	                              frame_header->DataLength) & 0x0FU];
 	int8_t bytes = hal_dlc_code_to_bytes(frame_header->DataLength);
 
 	// Check bytes value
@@ -121,21 +151,8 @@ int32_t slcan_parse_frame(uint8_t *buf, FDCAN_RxHeaderTypeDef *frame_header, uin
 	{
 		for (uint8_t j = 0; j < bytes; j++)
 		{
-			buf[msg_idx++] = (frame_data[j] >> 4);
-			buf[msg_idx++] = (frame_data[j] & 0x0F);
-		}
-	}
-
-	// Convert to ASCII (2nd character to end)
-	for (uint8_t j = 1; j < msg_idx; j++)
-	{
-		if (buf[j] < 0xA)
-		{
-			buf[j] += 0x30;
-		}
-		else
-		{
-			buf[j] += 0x37;
+			buf[msg_idx++] = slcan_hex_digit_table[(frame_data[j] >> 4) & 0x0FU];
+			buf[msg_idx++] = slcan_hex_digit_table[frame_data[j] & 0x0FU];
 		}
 	}
 
@@ -182,44 +199,14 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 	}
 
 	// Convert from ASCII (2nd character to end)
+	// [Phase 8] 256 B 查表代替逐字节分支：0xFF 表示非法字符，行为与旧
+	// 实现一致（任何非 0-9/A-F/a-f 的字节都返回 SLCAN_ERROR）。
 	for (uint8_t i = 1; i < len; i++)
 	{
-		// Lowercase letters
-		if (buf[i] >= 'a')
-		{
-			if (buf[i] <= 'f')
-			{
-				buf[i] = buf[i] - ('a' - 10);
-			}
-			else
-			{
-				return SLCAN_ERROR;
-			}
-		}
-		// Uppercase letters
-		else if (buf[i] >= 'A')
-		{
-			if (buf[i] <= 'F')
-			{
-				buf[i] = buf[i] - ('A' - 10);
-			}
-			else
-			{
-				return SLCAN_ERROR;
-			}
-		}
-		// Numbers
-		else
-		{
-			if (buf[i] <= '9')
-			{
-				buf[i] = buf[i] - '0';
-			}
-			else
-			{
-				return SLCAN_ERROR;
-			}
-		}
+		uint8_t nibble = slcan_hex_nibble_table[buf[i]];
+		if (nibble == SLCAN_HEX_INVALID)
+			return SLCAN_ERROR;
+		buf[i] = nibble;
 	}
 
 	tx_msg = (can_tx_msg_t *)osMemoryPoolAlloc(can_tx_msg_MemPool, 0U);
@@ -283,8 +270,11 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 	{
 		if (len == 2)
 		{
-			// Check for valid bitrate
-			if (buf[1] >= CAN_DATA_BITRATE_INVALID)
+			// [Phase 8] 合法码只有 Y1..Y5。旧实现只检查上界，Y0 会落入
+			// can_set_data_bitrate() 的 default 分支被当成 5M；现在下界也
+			// 拒绝，非法码回 SLCAN_ERROR 且不改变当前配置。
+			if ((buf[1] < CAN_DATA_BITRATE_1M) ||
+			    (buf[1] >= CAN_DATA_BITRATE_INVALID))
 			{
 				return_value = SLCAN_ERROR;
 			}
@@ -316,7 +306,8 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 	}
 	break;
 
-	// FIXME: Nonstandard!
+	// NOTE(weact-ext): M0/M1 选择 normal/silent 模式。命令本身是 LAWICEL
+	// SLCAN 标准命令；本固件只允许 OFF_BUS 下设置，非法参数回 BEL。
 	case 'M':
 	{
 		if (len == 2 && (can_is_enable() == OFF_BUS))
@@ -345,7 +336,8 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 	}
 	break;
 
-	// FIXME: Nonstandard!
+	// NOTE(weact-ext): A0/A1 开关自动重传。命令本身是 LAWICEL SLCAN 标准
+	// 命令；本固件默认 DISABLE（can.c: can_autoretransmit），只允许 OFF_BUS。
 	case 'A':
 	{
 		if (len == 2 && (can_is_enable() == OFF_BUS))
@@ -354,7 +346,9 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 			// Set autoretry command
 			if (buf[1] == 1)
 			{
-				// Mode 1: autoretry enabled (default)
+				// Mode 1: autoretry enabled
+				// [Phase 8] 设备上电默认是 DISABLE（can.c 的
+				// can_autoretransmit 初值），不是注释旧文所说的 default。
 				can_set_autoretransmit(ENABLE);
 			}
 			else if (buf[1] == 0)
@@ -467,7 +461,8 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 	}
 	break;
 
-	// FIXME: Nonstandard!
+	// NOTE(weact-ext): V 是 LAWICEL SLCAN 版本查询；WeAct 扩展为错误寄存器
+	// 非 0 时在版本串后追加 " ERR=xxxxxxxx"。
 	case 'V':
 	{
 		if (len == 1)
@@ -494,7 +489,8 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 	}
 	break;
 
-	// FIXME: Nonstandard!
+	// NOTE(weact-ext): E 是厂商扩展（CANable 风格错误寄存器查询），响应
+	// 文本没有 CR；主机需按超时/已知长度读取。
 	case 'E':
 	{
 		if (len == 1)
@@ -517,17 +513,8 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 	// Firmware update
 	case 'X':
 	{
-	  //#warning "TODO: Implement firmware update via command"
-		// if (len == 1 && (can_is_enable() == OFF_BUS))
-		// {
-		// 	return_value = SLCAN_OK;
-		// 	is_need_to_update = 1;
-		// }
-		// else
-		// {
-		// 	return_value = SLCAN_ERROR;
-		// 	is_need_to_update = 0;
-		// }
+		// NOTE(weact-ext): X（DFU 触发）未实现，恒回 BEL；上游注释代码已
+		// 删除，避免与已移除的 is_need_to_update 变量一起过时。
 		return_value = SLCAN_ERROR;
 	}
 	break;
@@ -694,7 +681,10 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 	}
 
 	// Parse data
-	// TODO: Guard against walking off the end of the string!
+	// [Phase 8] 上一段的 tx_msg_len != len 检查已经保证安全：进入本循环时
+	// parse_loc = 1 + id_len + 1，循环读取 [parse_loc, parse_loc+1] 并后移 2，
+	// 共 bytes_in_msg 次，最后一次访问 buf[(1 + id_len + 1 + 2*bytes_in_msg) - 1]
+	// = buf[len - 1]；而 len 由 usbrxTask 限制在 SLCAN_MTU 以内。
 	if(tx_msg->header.TxFrameType != FDCAN_REMOTE_FRAME)
 	{
 		for (uint8_t i = 0; i < bytes_in_msg; i++)
@@ -941,63 +931,48 @@ int32_t slcan_eh_parse_str(uint8_t *buf)
 	return return_value;
 }
 
+// [Phase 8] DLC 映射查表。三张表都是 const，位于 Flash；索引前先做
+// 0..15 越界保护。
+//   hal_to_std / std_to_hal 在 STM32G4 HAL 中都是恒等映射（FDCAN_DLC_BYTES_n
+//   == n），保留显式表是为了让映射可审查，并在越界时返回确定值。
+//   hal_to_bytes 是真正的非线性映射（9..F -> 12/16/20/24/32/48/64）。
+static const uint8_t dlc_hal_to_std[16] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+};
+static const uint8_t dlc_std_to_hal[16] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+};
+static const int8_t dlc_hal_to_bytes[16] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64,
+};
+
 // Convert a FDCAN_data_length_code to number of bytes in a message
 int8_t hal_dlc_code_to_bytes(uint32_t hal_dlc_code)
 {
-	switch (hal_dlc_code)
-	{
-	case FDCAN_DLC_BYTES_0:
-		return 0;
-	case FDCAN_DLC_BYTES_1:
-		return 1;
-	case FDCAN_DLC_BYTES_2:
-		return 2;
-	case FDCAN_DLC_BYTES_3:
-		return 3;
-	case FDCAN_DLC_BYTES_4:
-		return 4;
-	case FDCAN_DLC_BYTES_5:
-		return 5;
-	case FDCAN_DLC_BYTES_6:
-		return 6;
-	case FDCAN_DLC_BYTES_7:
-		return 7;
-	case FDCAN_DLC_BYTES_8:
-		return 8;
-	case FDCAN_DLC_BYTES_12:
-		return 12;
-	case FDCAN_DLC_BYTES_16:
-		return 16;
-	case FDCAN_DLC_BYTES_20:
-		return 20;
-	case FDCAN_DLC_BYTES_24:
-		return 24;
-	case FDCAN_DLC_BYTES_32:
-		return 32;
-	case FDCAN_DLC_BYTES_48:
-		return 48;
-	case FDCAN_DLC_BYTES_64:
-		return 64;
-	default:
+	if (hal_dlc_code > 0x0FU)
 		return -1;
-	}
+
+	return dlc_hal_to_bytes[hal_dlc_code];
 }
 
 // Convert a standard 0-F CANFD length code to a FDCAN_data_length_code
-// TODO: make this a macro
 static uint32_t __std_dlc_code_to_hal_dlc_code(uint8_t dlc_code)
 {
-	return (uint32_t)dlc_code;
+	// 非法码返回 0xFFFFFFFF，让随后的 hal_dlc_code_to_bytes() 返回 -1，
+	// 保持旧 switch 实现的错误检测语义（不能静默降级成 DLC 0）。
+	if (dlc_code > 0x0FU)
+		return 0xFFFFFFFFU;
+
+	return dlc_std_to_hal[dlc_code];
 }
 
 // Convert a FDCAN_data_length_code to a standard 0-F CANFD length code
-// TODO: make this a macro
 static uint8_t __hal_dlc_code_to_std_dlc_code(uint32_t hal_dlc_code)
 {
-	return (uint8_t)hal_dlc_code;
-}
+	// 硬件保证 0..15；越界时返回 0，调用方的 hal_dlc_code_to_bytes()
+	// 会用原始值返回 -1，不会把非法帧发出去。
+	if (hal_dlc_code > 0x0FU)
+		return 0U;
 
-uint8_t slan_is_need_to_update(void)
-{
-	return is_need_to_update;
+	return dlc_hal_to_std[hal_dlc_code];
 }

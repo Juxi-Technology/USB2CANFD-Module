@@ -99,6 +99,91 @@ static volatile uint32_t can_err_other_count = 0;
 // 错误事件编码缓冲：只由 canrxTask 使用，约 12 B
 static uint8_t can_err_bin_buf[10U + SLCAN_BIN_CRC_LEN];
 
+// [Phase 8] ASCII TX 完成 ACK 批量缓冲。
+// 上游实现每完成一帧就在 TXC ISR 里 cdc_transmit("\r")，一帧一次消息池
+// 分配 + USB TX 队列操作。现在 TXC ISR 只把 '\r' 追加到 32 B ping-pong
+// 缓冲，canrxTask 被唤醒后一次性发送；缓冲满时在 ISR 内立即冲刷，保证
+// “每帧恰好一个 CR”的字节数语义（cangaroo 依赖 ACK 计数）。
+// ping-pong 的目的：任务侧 cdc_transmit 复制缓冲时，ISR 可以继续往另一
+// 块写，不需要把 cdc_transmit 放进临界区。
+#define CAN_TX_ACK_BUF_SIZE 32U
+static uint8_t can_tx_ack_buf[2][CAN_TX_ACK_BUF_SIZE];
+static volatile uint8_t can_tx_ack_active = 0U;
+static volatile uint8_t can_tx_ack_count = 0U;
+
+// [Phase 8] canrxTask 唤醒信号量。RX ISR 入队成功、TXC 回调、错误事件
+// 入队成功后各释放一次；二值信号量自动合并重复释放。canrxTask 仍保留
+// 50 ms 超时，用于批量 0x82 统计刷新和丢事件兜底。
+static osSemaphoreId_t can_rx_event_Semaphore;
+
+// 追加一个 TX 完成 ACK（仅在 TXC ISR 调用）。
+static void can_tx_ack_push_isr(void)
+{
+    UBaseType_t isrm;
+    uint8_t flush_idx = 0U;
+    uint8_t flush_len = 0U;
+
+    isrm = taskENTER_CRITICAL_FROM_ISR();
+    can_tx_ack_buf[can_tx_ack_active][can_tx_ack_count++] = '\r';
+    if (can_tx_ack_count >= CAN_TX_ACK_BUF_SIZE)
+    {
+        flush_idx = can_tx_ack_active;
+        flush_len = can_tx_ack_count;
+        can_tx_ack_count = 0U;
+        can_tx_ack_active ^= 1U;
+    }
+    taskEXIT_CRITICAL_FROM_ISR(isrm);
+
+    // 缓冲满：ISR 内立即发出。此时任务不可能运行。即使之后 active 再次
+    // 回绕到该块，写入的仍然是相同字节 '\r'，并发读取的内容不会变化。
+    if (flush_len != 0U)
+        (void)cdc_transmit(can_tx_ack_buf[flush_idx], flush_len);
+}
+
+// 任务上下文：把当前缓冲一次性交给 USB TX 队列。ISR 上下文直接返回，
+// 由 can_disable()/can_set_bulk_mode() 在任务侧负责收尾。
+static void can_tx_ack_flush(void)
+{
+    uint8_t idx;
+    uint8_t len;
+
+    if (__get_IPSR() != 0U)
+        return;
+
+    taskENTER_CRITICAL();
+    idx = can_tx_ack_active;
+    len = can_tx_ack_count;
+    if (len != 0U)
+    {
+        can_tx_ack_count = 0U;
+        can_tx_ack_active ^= 1U;
+    }
+    taskEXIT_CRITICAL();
+
+    if (len != 0U)
+        (void)cdc_transmit(can_tx_ack_buf[idx], len);
+}
+
+// 丢弃所有待上报 ACK（关通道/断链/切换批量模式）。写操作在临界区内完成，
+// 避免与 TXC ISR 的追加形成半更新状态。
+static void can_tx_ack_clear(void)
+{
+    if (__get_IPSR() != 0U)
+    {
+        UBaseType_t isrm = taskENTER_CRITICAL_FROM_ISR();
+        can_tx_ack_count = 0U;
+        can_tx_ack_active = 0U;
+        taskEXIT_CRITICAL_FROM_ISR(isrm);
+    }
+    else
+    {
+        taskENTER_CRITICAL();
+        can_tx_ack_count = 0U;
+        can_tx_ack_active = 0U;
+        taskEXIT_CRITICAL();
+    }
+}
+
 static void can_err_reset_counts(void)
 {
     can_err_drop_count = 0;
@@ -255,7 +340,14 @@ static void can_err_push_isr(uint8_t event, uint8_t bus_state,
     message.timestamp = HAL_GetTick();
 
     if (xQueueSendToBackFromISR(can_err_Queue, &message, NULL) != pdPASS)
+    {
         can_err_drop_count++;
+        return;
+    }
+
+    // [Phase 8] 唤醒 canrxTask 立即编码上报，不再等 50 ms 轮询超时。
+    if (can_rx_event_Semaphore != NULL)
+        osSemaphoreRelease(can_rx_event_Semaphore);
 }
 
 // Structure for CAN/FD bitrate configuration
@@ -305,6 +397,7 @@ void canrxTask(void *argument);
 #define CAN_INIT_ERR_TX_TASK (1UL << 6)
 #define CAN_INIT_ERR_RX_TASK (1UL << 7)
 #define CAN_INIT_ERR_HAL_ENABLE (1UL << 8)
+#define CAN_INIT_ERR_RX_EVENT (1UL << 9)
 static volatile uint32_t can_init_errors = 0;
 
 // Initialize CAN peripheral settings, but don't actually start the peripheral
@@ -332,6 +425,8 @@ int32_t can_init(void)
     // [FIX-P1-TXEVENT] 必须在创建 cantxTask 之前创建，否则任务首次
     // osSemaphoreAcquire(NULL) 会立即返回错误并空转。
     can_tx_event_Semaphore = osSemaphoreNew(1U, 0U, NULL);
+    // [Phase 8] canrxTask 事件唤醒；canrxTask 创建前必须存在。
+    can_rx_event_Semaphore = osSemaphoreNew(1U, 0U, NULL);
 
     can_tx_msg_MemPool = osMemoryPoolNew(CAN_TX_POOL_BLOCKS,
                                          sizeof(can_tx_msg_t), NULL);
@@ -346,6 +441,8 @@ int32_t can_init(void)
         errors |= CAN_INIT_ERR_ERR_QUEUE;
     if (can_tx_event_Semaphore == NULL)
         errors |= CAN_INIT_ERR_TX_SEM;
+    if (can_rx_event_Semaphore == NULL)
+        errors |= CAN_INIT_ERR_RX_EVENT;
     if (can_tx_msg_MemPool == NULL)
         errors |= CAN_INIT_ERR_TX_POOL;
     if (can_rx_msg_MemPool == NULL)
@@ -528,6 +625,8 @@ int32_t can_enable(void)
         can_bulk_tx_done_reported = 0;
         can_bulk_tx_drop_reported = 0;
         can_bulk_tx_done_last_ms = HAL_GetTick();
+        // [Phase 8] 新会话不继承上一次的 ASCII TX ACK。
+        can_tx_ack_clear();
     }
 
     return 0;
@@ -658,6 +757,9 @@ void can_set_bulk_mode(uint8_t on)
 {
     if (on != 0U)
     {
+        // [Phase 8] 切换前先把 ASCII 模式下已完成的 TX ACK 发完；批量模式
+        // 本身不再产生 ASCII '\r'。
+        can_tx_ack_flush();
         // [Phase 4] 丢弃 ASCII 期间/上一次会话遗留的事件，再开始上报。
         can_err_drain_queue();
         can_bulk_mode = 1U;
@@ -669,6 +771,10 @@ void can_set_bulk_mode(uint8_t on)
     }
     else
     {
+        // [Phase 8] 退出批量/断链/关通道：发完已完成的 ASCII ACK 后清空，
+        // 不把上一次会话的 ACK 带进下一次（ISR 上下文只能清空）。
+        can_tx_ack_flush();
+        can_tx_ack_clear();
         can_bulk_mode = 0U;
         can_err_drain_queue();
         can_bulk_tx_done_reported = can_bulk_tx_done_total;
@@ -953,11 +1059,14 @@ void can_set_data_bitrate(enum can_data_bitrate bitrate)
         bitrate_data.time_seg2 = 4;
         break;
     case CAN_DATA_BITRATE_5M:
-    default:
         bitrate_data.prescaler = 1;
         bitrate_data.sjw = 2;
         bitrate_data.time_seg1 = 8;
         bitrate_data.time_seg2 = 3;
+        break;
+    default:
+        // [Phase 8] 非法码（例如 Y0）不再被当作 5M；保持当前配置不变。
+        // SLCAN 命令层已在调用前拒绝 Y0/Y6，这里是防御性兜底。
         break;
     }
 }
@@ -1486,18 +1595,50 @@ void can_rx_process(void)
 {
     can_rx_msg_t *rx_msg;
     int32_t msg_len;
+    osStatus_t wait_status;
+    uint8_t processed;
+
     for (;;)
     {
         // [Phase 7] canrxTask 心跳：StartDefaultTask 的 IWDG service 只有在
         // 该心跳新鲜时才喂狗；本任务卡死会触发 5 s 复位。
         watchdog_note_canrx();
 
+        // [Phase 8] TXC ISR 只累积 '\r'；这里一次性交给 USB TX 队列，
+        // 把“每帧一次 pool alloc + 队列操作”合并成“每次唤醒一次”。
+        can_tx_ack_flush();
+
         // [Phase 4] 先上报上一轮累积的错误事件，再等待 RX；避免空闲总线上
-        // 错误事件被 50 ms 的 xQueueReceive() 超时拖延。
+        // 错误事件被 50 ms 的等待超时拖延。
         can_bulk_send_error_events();
 
-        if (xQueueReceive(can_rx_Queue, &rx_msg, 50) == pdPASS)
+        // [Phase 8] RX ISR / TXC 回调 / 错误入队都会释放该信号量。
+        // 50 ms 超时保留为兜底：批量 0x82 统计刷新、以及极端情况下丢失
+        // 通知时仍能处理队列。
+        if (can_rx_event_Semaphore != NULL)
         {
+            wait_status = osSemaphoreAcquire(can_rx_event_Semaphore, 50);
+        }
+        else
+        {
+            // can_init() 会在信号量创建失败时拒绝创建任务；这里只是防御。
+            osDelay(50);
+            wait_status = osErrorTimeout;
+        }
+
+        processed = 0U;
+        while (xQueueReceive(can_rx_Queue, &rx_msg, 0) == pdPASS)
+        {
+            processed = 1U;
+
+            // [Phase 8] 内层循环处理持续 RX 时不会回到顶层；心跳也必须
+            // 每帧更新，否则 IWDG 会把正常的高负载误判为 canrxTask 卡死。
+            watchdog_note_canrx();
+
+            // [Phase 8] 持续 RX 时内层循环可能长时间不返回顶层；在这里
+            // 也冲刷 TX 完成 ACK，避免高负载下 ACK 被 RX 流饿死。
+            can_tx_ack_flush();
+
             // [Phase 3] 自动波特率扫描期间只计数，不向主机上报候选速率的帧。
             if (can_rx_suppress)
             {
@@ -1520,7 +1661,7 @@ void can_rx_process(void)
                 }
             }
             osMemoryPoolFree(can_rx_msg_MemPool, rx_msg);
-			BOARD_LEDRX_ON();
+            BOARD_LEDRX_ON();
 
             // [Phase 4] 处理 RX 期间可能又产生了错误事件，立即补发。
             can_bulk_send_error_events();
@@ -1535,15 +1676,19 @@ void can_rx_process(void)
                 can_bulk_tx_done_last_ms = HAL_GetTick();
             }
         }
-        else
+
+        if (processed == 0U)
+            BOARD_LEDRX_OFF();
+
+        // [Phase 2/8] 空闲/事件唤醒路径的 0x82 汇总：等待超时或本轮
+        // 处理完队列后，若周期已到则上报一次。
+        if (can_bulk_mode &&
+            ((wait_status != osOK) ||
+             ((HAL_GetTick() - can_bulk_tx_done_last_ms) >=
+              CAN_BULK_TX_DONE_PERIOD_MS)))
         {
-			BOARD_LEDRX_OFF();
-            // [Phase 2] 批量模式：利用 50 ms 空转汇总发送 0x82
-            if (can_bulk_mode)
-            {
-                can_bulk_send_tx_done();
-                can_bulk_tx_done_last_ms = HAL_GetTick();
-            }
+            can_bulk_send_tx_done();
+            can_bulk_tx_done_last_ms = HAL_GetTick();
         }
     }
 }
@@ -1623,6 +1768,9 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
             else
             {
                 can_rx_frames_total++; // [Phase 2] 统计响应 rx_frames
+                // [Phase 8] 事件唤醒 canrxTask；二值信号量会合并连续帧。
+                if (can_rx_event_Semaphore != NULL)
+                    osSemaphoreRelease(can_rx_event_Semaphore);
             }
         }
     }
@@ -1747,11 +1895,17 @@ void HAL_FDCAN_TxBufferCompleteCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t Bu
             }
             else
             {
-                cdc_transmit(SLCAN_RET_OK, SLCAN_RET_LEN);
+                // [Phase 8] 批量累积，由 canrxTask 合并发送；缓冲满时
+                // can_tx_ack_push_isr() 内部立即冲刷，保证 ACK 不丢。
+                can_tx_ack_push_isr();
             }
         }
         BufferIndexes >>= 1U;
     }
+
+    // [Phase 8] 唤醒 canrxTask 冲刷 ACK 缓冲。
+    if (can_rx_event_Semaphore != NULL)
+        osSemaphoreRelease(can_rx_event_Semaphore);
 
     // [FIX-P1-TXEVENT] TX 完成意味着 FIFO 空出了位置，唤醒 cantxTask 继续
     // 发送上一轮因 FIFO 满而 requeue 的消息。二值信号量会自动合并多次释放。

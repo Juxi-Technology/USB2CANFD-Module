@@ -147,8 +147,13 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
         if (p->state == PARSE_IDLE)
         {
             p->data_index = 0;
+            /* [Phase 8] empty lines / CRLF are ignored while idle */
+            if ((byte == '\r') || (byte == '\n'))
+            {
+                /* ignore */
+            }
             /* [Phase 2] 0x55 0x00 enters bulk mode in enhance mode */
-            if (p->enhance && (byte == 0x55U))
+            else if (p->enhance && (byte == 0x55U))
             {
                 p->state = PARSE_BULK_MAGIC;
             }

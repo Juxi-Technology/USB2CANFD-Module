@@ -1000,10 +1000,18 @@ void usbrxTask(void *argument)
         if(usbrx_parse_state == PARSE_IDLE)
         {
           data_index = 0;
+          // [Phase 8] 空闲状态忽略空行/CRLF。上游实现把孤立的 '\r'/'\n'
+          // 当作下一行的行首存入 data[0]，导致下一条命令以 '\r'/'\n' 开头
+          // → default 分支 → BEL（docs/04 F-05）。忽略它们既不会重发上一
+          // 帧，也不会污染下一条命令。
+          if ((byte == '\r') || (byte == '\n'))
+          {
+            // ignore empty line
+          }
           // [Phase 2] 增强模式 (H1) 下探测二进制进入记录 0x55 0x00。
           // 0x55 ('U') 不是本固件实现的 ASCII 命令；只有后随 0x00 时
           // 才切换到批量模式，其它情况仍按原 ASCII 路径处理。
-          if (slcan_is_enhance_mode() && (byte == SLCAN_BIN_MAGIC))
+          else if (slcan_is_enhance_mode() && (byte == SLCAN_BIN_MAGIC))
           {
             usbrx_parse_state = PARSE_BULK_MAGIC;
           }

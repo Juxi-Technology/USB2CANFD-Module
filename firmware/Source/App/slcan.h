@@ -65,9 +65,12 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len);
 int32_t slcan_eh_parse_frame(uint8_t *buf, FDCAN_RxHeaderTypeDef *frame_header, uint8_t *frame_data);
 int32_t slcan_eh_parse_str(uint8_t *buf);
 
-// TODO: move to helper c file
 int8_t hal_dlc_code_to_bytes(uint32_t hal_dlc_code);
 
-uint8_t slan_is_need_to_update(void);
+// [Phase 8] ASCII 十六进制转换表（const -> Flash）。正常只在 slcan.c 内部
+// 使用；声明为 extern 是为了让 host 侧基准和回归测试验证同一份实现。
+#define SLCAN_HEX_INVALID 0xFFU
+extern const uint8_t slcan_hex_nibble_table[256];
+extern const uint8_t slcan_hex_digit_table[16];
 
 #endif // _SLCAN_H

@@ -38,6 +38,13 @@ jobs:
             tests/host/slcan_overflow_test.c firmware/Source/App/slcan_bin.c
           /tmp/slcan_overflow_test
 
+          clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+            -I tests/host/stubs -I firmware/Source/App \
+            -o /tmp/slcan_ascii_test \
+            tests/host/slcan_ascii_test.c \
+            firmware/Source/App/slcan.c tests/host/stubs/slcan_stub.c
+          /tmp/slcan_ascii_test
+
       - name: Python self-tests
         run: |
           python3 -I tools/juxi_canfd.py --self-test

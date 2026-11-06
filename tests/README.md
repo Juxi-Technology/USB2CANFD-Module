@@ -1,7 +1,8 @@
 # Host 侧测试
 
-不需要 ARM 工具链，用本机 clang 验证纯逻辑/状态机的边界安全。所有 C 测试均以
-AddressSanitizer + UndefinedBehaviorSanitizer 运行，期望最后一行输出 `PASS`。
+不需要 ARM 工具链，用本机 clang 验证纯逻辑/状态机的边界安全。除微基准外，
+所有 C 测试均以 AddressSanitizer + UndefinedBehaviorSanitizer 运行；全部
+测试（含微基准的输出一致性检查）期望最后一行输出 `PASS`。
 
 ## 1. SLCAN USB RX 状态机（ASCII 路径 + 批量模式进入协商）
 
@@ -152,10 +153,54 @@ make -C firmware BUILD_DIR=build-noiwdg IWDG=0
 ```
 
 无本机工具链时用 `firmware/scripts/build_arm.sh`（Docker）。CI 见
-`.github/workflows/ci.yml`，会跑本文件的 1–5 节、两个 ARM 变体并上传
-`firmware.elf/.hex/.map`。
+`.github/workflows/ci.yml`，会跑本文件的 1–5 节与第 7 节、两个 ARM 变体并
+上传 `firmware.elf/.hex/.map`。第 8 节的微基准不进 CI（数字依赖宿主 CPU）。
 
-2026-11-06 实测（Ubuntu 22.04 + arm-none-eabi-gcc 10.3）：
-`text=55000, data=540, bss=31496`，RAM 32040/32768 B（97.78%），
-Flash 55580/131072 B（42.40%）。目标构建成功不代表运行时正确，实机验证
-清单见 `docs/10 §6`。
+2026-11-06 Phase 8 实测（Ubuntu 22.04 + arm-none-eabi-gcc 10.3）：
+`text=55684, data=532, bss=31528`，RAM 32064/32768 B（97.85%），
+Flash 56256/131072 B（42.92%）。静态 RAM 比 Phase 7 增加 24 B；查表位于
+Flash，新增的 canrxTask 唤醒信号量从 FreeRTOS heap 分配（约 100 B 量级，
+未实机复核）。目标构建成功不代表运行时正确，实机验证清单见 `docs/10 §6`。
+
+## 7. ASCII 命令解析回归（Phase 8）
+
+用最小桩编译**真实的** `App/slcan.c`，验证命令层而不是镜像逻辑：
+
+```sh
+clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+  -I tests/host/stubs -I firmware/Source/App \
+  -o /tmp/slcan_ascii_test \
+  tests/host/slcan_ascii_test.c \
+  firmware/Source/App/slcan.c tests/host/stubs/slcan_stub.c
+/tmp/slcan_ascii_test
+```
+
+`tests/host/stubs/` 提供 `main.h`/`can.h`/`usbd_cdc_if.h` 的 host 替身和
+CAN/USB 记录桩；不模拟硬件。覆盖：
+
+- 两条命令之间只发 `\r`、`\r\r`、`\r\n`、分片：不重发上一帧，下一条命令
+  仍被接受（旧的 “Pressing enter repeats the previous TX” FIXME 不成立；
+  同时回归 F-05 空行污染问题）；
+- 非法 hex、截断/多余数据（旧的 “walking off the end” TODO 边界）；
+- 139 字节扩展 FD 64 B 行（`SLCAN_MTU` 边界）；
+- DLC 表 0..15、越界 16/0xFFFFFFFF；标准/FD/扩展/RTR 输出逐字节比对；
+- `Y0`/`Y6`/`YA` 回 `\a` 且不调用 setter；`Y1..Y5` 正常；`SD`/`SE` 边界。
+
+## 8. Host 微基准（Phase 8）
+
+```sh
+clang -O2 -Wall -Wextra \
+  -I tests/host/stubs -I firmware/Source/App \
+  -o /tmp/bench_ascii \
+  tests/host/bench_ascii.c \
+  firmware/Source/App/slcan.c tests/host/stubs/slcan_stub.c
+/tmp/bench_ascii
+```
+
+对旧实现（Phase 8 前的本地镜像）和新查表实现各跑 1,000,000 次 hex 解码/
+帧编码，3 轮取最快，输出 ops/s 与倍数；计时前先逐字节比对两者输出。
+2026-11-06 Apple clang 21 / Apple Silicon 的数字与口径见 `docs/10 §1.6`：
+hex 解码 3.99×；经典 8 B 帧 1.10×；扩展 FD 64 B 帧在原生 `-O2` 下为
+0.28×（旧循环被 host 自动向量化，Cortex-M4 无此路径）。这些是 **host
+数字，不代表 MCU 周期**；补充的 `-fno-vectorize -fno-slp-vectorize`
+标量口径为正收益，同样记录在 docs/10 §1.6。
