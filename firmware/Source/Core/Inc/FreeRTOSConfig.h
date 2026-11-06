@@ -77,7 +77,11 @@
  * 第一次目标链接（arm-none-eabi-gcc 10.3）在加入复位原因捕获、0x8A 设备
  * 信息和 IWDG 后溢出 RAM 296 B。FreeRTOS heap 是最大的可调静态块；按当前
  * 任务栈/队列/消息池估算稳态占用约 14.6 KiB，19 KiB 仍有余量。实机可用
- * 0x8A 的 heap_free/heap_min 字段验证；若余量不足再回调此值。 */
+ * 0x8A 的 heap_free/heap_min 字段验证；若余量不足再回调此值。
+ * [Phase 12/13] 早期 14.6 KiB 估算漏计了 newlib reent 和 usbtx/usbrx 的
+ * 两块常驻 pvPortMalloc 缓冲。Phase 13 关闭 configUSE_NEWLIB_REENTRANT
+ * 后，按 DWARF/heap_4 口径静态需求约 16872 B，19 KiB 余约 2576 B；仍需
+ * 上板用 0x8A 验证，不足时按 docs/12 §8.6 调整。 */
 #define configTOTAL_HEAP_SIZE                    ((size_t)19456)
 #define configMAX_TASK_NAME_LEN                  ( 16 )
 #define configUSE_TRACE_FACILITY                 1
@@ -115,7 +119,28 @@
 #define configTIMER_TASK_STACK_DEPTH             256
 
 /* The following flag must be enabled only when using newlib */
-#define configUSE_NEWLIB_REENTRANT          1
+/* [Phase 13] 1 -> 0：关闭 newlib 的 per-task reent 状态以释放 FreeRTOS heap。
+ *
+ * 原因：=1 时 TCB_t 内嵌 struct _reent（本工程 DWARF 实测 1064 B），6 个
+ * 动态创建的任务（default/ledrdy/cantx/canrx/usbtx/usbrx）各多占 1064 B
+ * heap，合计 6384 B。Phase 12 同口径需求约 21704 B > 可用 19448 B
+ * （缺口 2256 B）；计入 usbtx/usbrx 两块常驻 pvPortMalloc 缓冲 1552 B
+ * 后实际缺口约 3808 B。关闭后 TCB_t 降至 92 B（DWARF 实测），同口径
+ * 需求 15320 B，计入两块缓冲后约 16872 B / 19448 B，余量约 2576 B。
+ *
+ * 约束：=0 后 newlib 使用全局 _impure_ptr（指向 impure_data），stdio/errno/
+ * locale 状态不再按任务隔离。本工程只有 App/slcan.c 的 'V'（错误寄存器
+ * 非 0 时）和 'E' 命令响应调用 snprintf，且 slcan_parse_str() 只在
+ * usbrxTask 上下文执行；ISR 和其他任务不调用 printf/snprintf/scanf/
+ * fopen/malloc 等 newlib 接口。今后若在 ISR 或其他任务新增 stdio/errno
+ * 使用，必须加锁（专用互斥量）或恢复本选项为 1。
+ *
+ * 恢复方法：改回 1，并把 configTOTAL_HEAP_SIZE 至少提高到估算需求
+ * （Phase 12 口径 21704 B，另加运行时 pvPortMalloc 缓冲与碎片余量）。
+ * 注意 CFLAGS 未使用 nano.specs（只在链接阶段使用），应用侧 struct _reent
+ * 与 libc_nano 的 _REENT_SMALL 布局并不一致；=0 时 _impure_ptr 保持指向
+ * 库自带的 impure_data，避免任务切换把它切到应用侧 1064 B 结构体。 */
+#define configUSE_NEWLIB_REENTRANT          0
 
 /* CMSIS-RTOS V2 flags */
 #define configUSE_OS2_THREAD_SUSPEND_RESUME  1
