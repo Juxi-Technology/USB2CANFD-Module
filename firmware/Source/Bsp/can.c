@@ -10,6 +10,7 @@
 
 #include "error.h"
 #include "system.h"
+#include "watchdog.h"
 
 // Private variables
 #define can_handle hfdcan1
@@ -292,9 +293,25 @@ const osThreadAttr_t canrxTask_attributes = {
     .stack_size = 128 * 4};
 void canrxTask(void *argument);
 
+// [Phase 7] can_init()/can_enable() 失败原因位掩码。只用于调试器与
+// 0x07 event=14 的触发判断；对主机可见的语义是 error_assert(ERR_PERIPHINIT)
+// 与 ASCII 'V' 附带的错误寄存器。
+#define CAN_INIT_ERR_TX_QUEUE (1UL << 0)
+#define CAN_INIT_ERR_RX_QUEUE (1UL << 1)
+#define CAN_INIT_ERR_ERR_QUEUE (1UL << 2)
+#define CAN_INIT_ERR_TX_SEM (1UL << 3)
+#define CAN_INIT_ERR_TX_POOL (1UL << 4)
+#define CAN_INIT_ERR_RX_POOL (1UL << 5)
+#define CAN_INIT_ERR_TX_TASK (1UL << 6)
+#define CAN_INIT_ERR_RX_TASK (1UL << 7)
+#define CAN_INIT_ERR_HAL_ENABLE (1UL << 8)
+static volatile uint32_t can_init_errors = 0;
+
 // Initialize CAN peripheral settings, but don't actually start the peripheral
-void can_init(void)
+int32_t can_init(void)
 {
+    uint32_t errors = 0U;
+
     can_handle.Instance = FDCAN1;
     // default to 125 kbit/s
     can_set_bitrate(CAN_BITRATE_125K);
@@ -321,13 +338,55 @@ void can_init(void)
     can_rx_msg_MemPool = osMemoryPoolNew(CAN_RX_POOL_BLOCKS,
                                          sizeof(can_rx_msg_t), NULL);
 
+    if (can_tx_Queue == NULL)
+        errors |= CAN_INIT_ERR_TX_QUEUE;
+    if (can_rx_Queue == NULL)
+        errors |= CAN_INIT_ERR_RX_QUEUE;
+    if (can_err_Queue == NULL)
+        errors |= CAN_INIT_ERR_ERR_QUEUE;
+    if (can_tx_event_Semaphore == NULL)
+        errors |= CAN_INIT_ERR_TX_SEM;
+    if (can_tx_msg_MemPool == NULL)
+        errors |= CAN_INIT_ERR_TX_POOL;
+    if (can_rx_msg_MemPool == NULL)
+        errors |= CAN_INIT_ERR_RX_POOL;
+
+    // 任一对象创建失败都不能启动任务：任务会解引用 NULL 队列/池/信号量。
+    if (errors != 0U)
+    {
+        can_init_errors = errors;
+        error_assert(ERR_PERIPHINIT);
+        return -1;
+    }
+
     cantxTaskHandle = osThreadNew(cantxTask, NULL, &cantxTask_attributes);
     canrxTaskHandle = osThreadNew(canrxTask, NULL, &canrxTask_attributes);
+    if (cantxTaskHandle == NULL)
+        errors |= CAN_INIT_ERR_TX_TASK;
+    if (canrxTaskHandle == NULL)
+        errors |= CAN_INIT_ERR_RX_TASK;
+
+    can_init_errors = errors;
+    if (errors != 0U)
+    {
+        error_assert(ERR_PERIPHINIT);
+        return -1;
+    }
+
+    // [Phase 7] 只有 CAN 任务全部创建成功才启动 IWDG。失败时设备保持
+    // USB 可枚举，主机仍能通过 0x8A/V 读到故障，而不是进入看门狗复位循环。
+    watchdog_init();
+    return 0;
 }
 
-// Start the CAN peripheral
-void can_enable(void)
+// Start the CAN peripheral. Returns 0 on success, -1 on failure.
+// [Phase 7] 所有 HAL 返回值都检查；失败时不再 while(1)，而是记录错误、
+// 反初始化并返回，避免设备静默死机。
+int32_t can_enable(void)
 {
+    HAL_StatusTypeDef hal_status;
+    uint8_t hal_initialized = 0U;
+
     if (bus_state == OFF_BUS)
     {
         // [Phase 4] 在启动外设前清错误计数与队列，避免把上一次会话的事件
@@ -358,24 +417,34 @@ void can_enable(void)
         can_handle.Init.ExtFiltersNbr = 1;
         can_handle.Init.TxFifoQueueMode = FDCAN_TX_FIFO_OPERATION;
 
-        HAL_FDCAN_Init(&can_handle);
+        hal_status = HAL_FDCAN_Init(&can_handle);
+        if (hal_status != HAL_OK)
+            goto enable_fail;
+        hal_initialized = 1U;
 
         // [Phase 2] 16 位硬件时间戳计数器：TCP=1，计数单位随标称位时间变化。
         // 回绕由 HAL_FDCAN_TimestampWraparoundCallback 计数扩展为 u32。
         // 这些配置必须在 HAL_FDCAN_Start() 之前、State == READY 时完成。
-        HAL_FDCAN_ConfigTimestampCounter(&can_handle, FDCAN_TIMESTAMP_PRESC_1);
-        HAL_FDCAN_EnableTimestampCounter(&can_handle, FDCAN_TIMESTAMP_INTERNAL);
-        HAL_FDCAN_ResetTimestampCounter(&can_handle);
+        if (HAL_FDCAN_ConfigTimestampCounter(&can_handle,
+                                             FDCAN_TIMESTAMP_PRESC_1) != HAL_OK)
+            goto enable_fail;
+        if (HAL_FDCAN_EnableTimestampCounter(&can_handle,
+                                             FDCAN_TIMESTAMP_INTERNAL) != HAL_OK)
+            goto enable_fail;
+        if (HAL_FDCAN_ResetTimestampCounter(&can_handle) != HAL_OK)
+            goto enable_fail;
         // 清掉上一次会话可能残留的 TSW 标志，避免第一帧被误判为跨回绕
         __HAL_FDCAN_CLEAR_FLAG(&can_handle, FDCAN_FLAG_TIMESTAMP_WRAPAROUND);
         can_rx_ts_epoch = 0;
 
         // This is a must for high data bit rates, especially for isolated transceivers
-        HAL_FDCAN_ConfigTxDelayCompensation(
-            &can_handle,
-            can_handle.Init.DataPrescaler * can_handle.Init.DataTimeSeg1,
-            0);
-        HAL_FDCAN_EnableTxDelayCompensation(&can_handle);
+        if (HAL_FDCAN_ConfigTxDelayCompensation(
+                &can_handle,
+                can_handle.Init.DataPrescaler * can_handle.Init.DataTimeSeg1,
+                0) != HAL_OK)
+            goto enable_fail;
+        if (HAL_FDCAN_EnableTxDelayCompensation(&can_handle) != HAL_OK)
+            goto enable_fail;
 
         FDCAN_FilterTypeDef FDCAN1_RXFilter;
         FDCAN1_RXFilter.IdType = FDCAN_STANDARD_ID;
@@ -385,10 +454,7 @@ void can_enable(void)
         FDCAN1_RXFilter.FilterID1 = can_std_filter_id;
         FDCAN1_RXFilter.FilterID2 = can_std_filter_mask;
         if (HAL_FDCAN_ConfigFilter(&can_handle, &FDCAN1_RXFilter) != HAL_OK)
-        {
-            while (1)
-                ;
-        }
+            goto enable_fail;
 
         FDCAN1_RXFilter.IdType = FDCAN_EXTENDED_ID;
         FDCAN1_RXFilter.FilterIndex = 0;
@@ -397,35 +463,57 @@ void can_enable(void)
         FDCAN1_RXFilter.FilterID1 = can_ext_filter_id;
         FDCAN1_RXFilter.FilterID2 = can_ext_filter_mask;
         if (HAL_FDCAN_ConfigFilter(&can_handle, &FDCAN1_RXFilter) != HAL_OK)
-        {
-            while (1)
-                ;
-        }
+            goto enable_fail;
 
-        HAL_FDCAN_ConfigGlobalFilter(&can_handle, FDCAN_REJECT, FDCAN_REJECT, FDCAN_FILTER_REMOTE, FDCAN_FILTER_REMOTE);
+        if (HAL_FDCAN_ConfigGlobalFilter(&can_handle, FDCAN_REJECT,
+                                         FDCAN_REJECT, FDCAN_FILTER_REMOTE,
+                                         FDCAN_FILTER_REMOTE) != HAL_OK)
+            goto enable_fail;
 
         //		HAL_FDCAN_EnableEdgeFiltering(&can_handle);
 
         // [FIX-P1-RXDROP] 额外使能 FIFO0 溢出（message lost）通知，用于统计硬件丢帧
-        HAL_FDCAN_ActivateNotification(&can_handle, FDCAN_IT_RX_FIFO0_NEW_MESSAGE | FDCAN_IT_RX_FIFO0_MESSAGE_LOST, 0);
+        if (HAL_FDCAN_ActivateNotification(
+                &can_handle,
+                FDCAN_IT_RX_FIFO0_NEW_MESSAGE |
+                    FDCAN_IT_RX_FIFO0_MESSAGE_LOST,
+                0) != HAL_OK)
+            goto enable_fail;
 
         // [Phase 6] 必须同时使能 ERROR_PASSIVE (IE.EPE)，否则
         // HAL_FDCAN_ErrorStatusCallback 永远不会收到 EP 状态变化，
         // 0x07 event=10 与 0x88 err_passive 将恒为 0。
-        HAL_FDCAN_ActivateNotification(&can_handle, FDCAN_IT_DATA_PROTOCOL_ERROR | FDCAN_IT_ARB_PROTOCOL_ERROR | FDCAN_IT_ERROR_WARNING | FDCAN_IT_ERROR_PASSIVE | FDCAN_IT_BUS_OFF, 0);
+        if (HAL_FDCAN_ActivateNotification(
+                &can_handle,
+                FDCAN_IT_DATA_PROTOCOL_ERROR |
+                    FDCAN_IT_ARB_PROTOCOL_ERROR | FDCAN_IT_ERROR_WARNING |
+                    FDCAN_IT_ERROR_PASSIVE | FDCAN_IT_BUS_OFF,
+                0) != HAL_OK)
+            goto enable_fail;
 
-        HAL_FDCAN_ActivateNotification(&can_handle, FDCAN_IT_TX_COMPLETE, FDCAN_TX_BUFFER0 | FDCAN_TX_BUFFER1 | FDCAN_TX_BUFFER2);
+        if (HAL_FDCAN_ActivateNotification(
+                &can_handle, FDCAN_IT_TX_COMPLETE,
+                FDCAN_TX_BUFFER0 | FDCAN_TX_BUFFER1 |
+                    FDCAN_TX_BUFFER2) != HAL_OK)
+            goto enable_fail;
 
-        HAL_FDCAN_ActivateNotification(&can_handle, FDCAN_IT_TX_FIFO_EMPTY, 0);
+        if (HAL_FDCAN_ActivateNotification(&can_handle,
+                                           FDCAN_IT_TX_FIFO_EMPTY,
+                                           0) != HAL_OK)
+            goto enable_fail;
 
         // [Phase 2] 16 位时间戳回绕通知，用于扩展 u32 时间戳
-        HAL_FDCAN_ActivateNotification(&can_handle, FDCAN_IT_TIMESTAMP_WRAPAROUND, 0);
+        if (HAL_FDCAN_ActivateNotification(
+                &can_handle, FDCAN_IT_TIMESTAMP_WRAPAROUND, 0) != HAL_OK)
+            goto enable_fail;
 
-        HAL_FDCAN_Start(&can_handle);
+        if (HAL_FDCAN_Start(&can_handle) != HAL_OK)
+            goto enable_fail;
 
         bus_state = ON_BUS;
 
-        osThreadFlagsSet(ledrdyTaskHandle, LED_STATE_BLINK_200MS);
+        if (ledrdyTaskHandle != NULL)
+            osThreadFlagsSet(ledrdyTaskHandle, LED_STATE_BLINK_200MS);
 
         // [Phase 2] 每次开通道重置累计统计与批量计数
         can_tx_frame_count = 0;
@@ -441,6 +529,16 @@ void can_enable(void)
         can_bulk_tx_drop_reported = 0;
         can_bulk_tx_done_last_ms = HAL_GetTick();
     }
+
+    return 0;
+
+enable_fail:
+    can_init_errors |= CAN_INIT_ERR_HAL_ENABLE;
+    error_assert(ERR_PERIPHINIT);
+    bus_state = OFF_BUS;
+    if (hal_initialized != 0U)
+        (void)HAL_FDCAN_DeInit(&can_handle);
+    return -1;
 }
 
 // [Phase 3] 暂停/恢复 TX 任务；调用者必须保证不在 cantxTask 自身上调用。
@@ -545,7 +643,8 @@ void can_disable(void)
     can_resume_tx_task(tx_paused);
     can_rx_suppress = saved_suppress;
 
-    osThreadFlagsSet(ledrdyTaskHandle, LED_STATE_ON);
+    if (ledrdyTaskHandle != NULL)
+        osThreadFlagsSet(ledrdyTaskHandle, LED_STATE_ON);
 }
 
 enum can_bus_state can_is_enable(void)
@@ -683,6 +782,19 @@ uint32_t can_get_device_ms(void)
     return HAL_GetTick();
 }
 
+uint32_t can_get_init_errors(void)
+{
+    return can_init_errors;
+}
+
+uint32_t can_get_canrx_stack_free(void)
+{
+    if (canrxTaskHandle == NULL)
+        return 0U;
+
+    return osThreadGetStackSpace(canrxTaskHandle);
+}
+
 // [Phase 3] 自动波特率扫描。
 //
 // 候选表与 SLCAN S 索引一致（0=10k .. 8=1M），见
@@ -708,7 +820,7 @@ int32_t can_autobaud(uint16_t timeout_ms, uint8_t *rate_code,
     uint16_t saved_std_mask;
     uint32_t saved_ext_id;
     uint32_t saved_ext_mask;
-    uint16_t counts[SLCAN_BIN_AUTOBAUD_RATE_COUNT];
+    uint16_t counts[SLCAN_BIN_AUTOBAUD_RATE_COUNT] = {0};
     uint32_t start_ms;
     uint32_t elapsed;
     int32_t choice;
@@ -753,7 +865,13 @@ int32_t can_autobaud(uint16_t timeout_ms, uint8_t *rate_code,
 
         can_set_bitrate((enum can_bitrate)i);
         can_set_silent(1U); // FDCAN_MODE_BUS_MONITORING
-        can_enable();
+        if (can_enable() != 0)
+        {
+            // 初始化失败（而非“该速率无帧”）：继续扫描没有意义，且
+            // can_enable() 已记录 ERR_PERIPHINIT。
+            can_disable();
+            break;
+        }
 
         // can_enable() 会重置统计；can_disable() 会把 bulk 标志清零。
         // 恢复原批量状态仅为保持计数语义，can_rx_suppress 保证不上报。
@@ -1370,6 +1488,10 @@ void can_rx_process(void)
     int32_t msg_len;
     for (;;)
     {
+        // [Phase 7] canrxTask 心跳：StartDefaultTask 的 IWDG service 只有在
+        // 该心跳新鲜时才喂狗；本任务卡死会触发 5 s 复位。
+        watchdog_note_canrx();
+
         // [Phase 4] 先上报上一轮累积的错误事件，再等待 RX；避免空闲总线上
         // 错误事件被 50 ms 的 xQueueReceive() 超时拖延。
         can_bulk_send_error_events();

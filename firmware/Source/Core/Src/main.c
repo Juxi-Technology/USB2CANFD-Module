@@ -25,9 +25,12 @@
 #include "config.h"
 #include "board.h"
 #include "can.h"
+#include "device_info.h"
+#include "error.h"
 #include "slcan.h"
 #include "usb_device.h"
 #include "usbd_cdc_if.h"
+#include "watchdog.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -86,7 +89,9 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-
+  // [Phase 7] 必须在 HAL_Init() 及任何可能清 RCC->CSR 的代码之前读取
+  // 复位原因；函数内部读完立即清 RMVF。
+  device_info_init();
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -340,10 +345,19 @@ void StartDefaultTask(void *argument)
 	BOARD_LEDRX_OFF();
 	BOARD_LEDTX_OFF();
 	
-	cdc_task_init();
-	MX_USB_Device_Init();
-	
-	can_init();
+	// [Phase 7] cdc_task_init() 失败时不能继续 MX_USB_Device_Init()：
+	// CDC_Receive_FS() 会向 NULL 队列/池写入。保留 CAN 任务与错误状态，
+	// 便于调试器/后续复位定位；正常路径完全不变。
+	if (cdc_task_init() == 0)
+	{
+		MX_USB_Device_Init();
+	}
+	else
+	{
+		error_assert(ERR_PERIPHINIT);
+	}
+
+	(void)can_init();
   /* Infinite loop */
   for(;;)
   {
@@ -351,6 +365,9 @@ void StartDefaultTask(void *argument)
     // DefaultTask_space = osThreadGetStackSpace(defaultTaskHandle);
     // cdc_task_monitor();
     // can_task_monitor();
+    // [Phase 7] IWDG 只在 canrxTask 心跳新鲜时喂狗；本任务停止运行也会
+    // 在 5 s 后复位。USB CAN TX/RX 任务空闲时合法阻塞，不参与心跳。
+    watchdog_service();
     osDelay(100);
   }
   /* USER CODE END 5 */

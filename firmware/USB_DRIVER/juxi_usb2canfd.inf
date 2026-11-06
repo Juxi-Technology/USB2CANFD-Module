@@ -1,0 +1,66 @@
+;=============================================================================
+; Juxi USB2CANFD - Windows CDC-ACM driver INF template
+;
+; THIS IS A TEMPLATE, NOT A SIGNED DRIVER PACKAGE.
+;
+; * Device identity: placeholder VID/PID 1209:0001 (pid.codes). This is for
+;   development only. Production hardware MUST use a VID/PID owned by the
+;   vendor; pid.codes PIDs are not a substitute for USB-IF/vendor allocation.
+; * Build the firmware with -DUSB_IDENTITY_PRODUCT=1 (Makefile:
+;   USB_IDENTITY=product) so the device actually enumerates as 1209:0001.
+; * The default compat build (0483:5740) already binds to Windows' in-box
+;   usbser.sys on Windows 10/11 without this INF.
+;
+; Signing:
+;   Windows 10/11 x64 requires a driver package signed for kernel-mode
+;   loading (WHQL/attestation or a test-signed build with TESTSIGNING).
+;   This repository intentionally ships no certificate and no .cat file.
+;   For development without signing, use one of:
+;     - Windows' in-box CDC driver (default compat identity), or
+;     - Zadig + WinUSB/libusb (not a COM port), or
+;     - a test machine with TESTSIGNING enabled and your own test cert.
+;   Do not distribute an unsigned INF as a production driver.
+;
+; To stamp a catalog, run the WDK inf2cat + signtool steps described in
+; docs/10-构建与量产配置.md. Replace the placeholders below and delete the
+; "CatalogFile" line if you are only installing a test-signed package.
+;=============================================================================
+
+[Version]
+Signature="$Windows NT$"
+Class=Ports
+ClassGuid={4D36E978-E325-11CE-BFC1-08002BE10318}
+Provider=%MFGNAME%
+CatalogFile=JuxiUsb2CanFd.cat
+DriverVer=11/06/2026,0.7.0.0
+
+[Manufacturer]
+%MFGNAME%=Juxi,NTamd64,NTarm64
+
+[Juxi.NTamd64]
+%DEVNAME%=Juxi_Install, USB\VID_1209&PID_0001&MI_00
+%DEVNAME%=Juxi_Install, USB\VID_1209&PID_0001
+
+[Juxi.NTarm64]
+%DEVNAME%=Juxi_Install, USB\VID_1209&PID_0001&MI_00
+%DEVNAME%=Juxi_Install, USB\VID_1209&PID_0001
+
+[Juxi_Install.NTamd64]
+Include=usbser.inf
+Needs=USBSER.NT
+
+[Juxi_Install.NTamd64.Services]
+Include=usbser.inf
+Needs=USBSER.NT.Services
+
+[Juxi_Install.NTarm64]
+Include=usbser.inf
+Needs=USBSER.NT
+
+[Juxi_Install.NTarm64.Services]
+Include=usbser.inf
+Needs=USBSER.NT.Services
+
+[Strings]
+MFGNAME="Juxi (development placeholder)"
+DEVNAME="Juxi USB2CANFD (CDC, development)"

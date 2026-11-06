@@ -31,7 +31,39 @@ firmware/
 
 ## 构建方式
 
-工程为 **STM32CubeIDE** 工程，没有 Makefile。
+### 方式 A：Makefile / Docker（推荐，Phase 7）
+
+```sh
+# 本机有 arm-none-eabi-gcc：
+make -C firmware
+make -C firmware size
+
+# 本机无工具链但有 Docker：
+firmware/scripts/build_arm.sh
+```
+
+产物：`firmware/build/firmware.elf/.hex/.map`。
+
+Ubuntu/Debian 必须安装 `gcc-arm-none-eabi` **和**
+`libnewlib-arm-none-eabi`（后者提供 C 头文件）；macOS 可
+`brew install --cask gcc-arm-embedded`。Dockerfile 与 CI 已包含依赖。
+
+Phase 7 在本机 Docker（Ubuntu 22.04 + arm-none-eabi-gcc 10.3）实际构建成功：
+
+```
+RAM:   32040 B / 32768 B  (97.78%)
+FLASH: 55580 B / 131072 B (42.40%)
+text=55000  data=540  bss=31496
+```
+
+`USB_IDENTITY=product` 与 `IWDG=0` 变体也已编译通过。初次链接因新增
+复位捕获/设备信息/IWDG 溢出 RAM 296 B，FreeRTOS heap 由 20480 降到
+19456 后通过；实机用 `0x8A` 的 heap_free/heap_min 复核。详见
+`docs/10-构建与量产配置.md`。
+
+### 方式 B：STM32CubeIDE
+
+工程仍为 **STM32CubeIDE** 工程：
 
 1. STM32CubeIDE → `File` → `Open Projects from File System...`
 2. 选择 `firmware/Source` 目录导入工程 `WeAct-USB2CANFDV2`
@@ -46,12 +78,11 @@ firmware/
 
 工具链使用 STM32CubeIDE 自带的 GNU Arm Embedded Toolchain（`arm-none-eabi-gcc`）。
 
-> 验证状态（Phase 6，2026-11-06）：开发机（macOS）未安装 arm-none-eabi-gcc /
-> STM32CubeIDE，**未做目标编译/链接，也未上板**。已完成：三个 host ASan/UBSan
-> 测试、Python 工具与两个例程自测全部 PASS；`clang --target=arm-none-eabi
-> -fsyntax-only`（配合工程头文件与临时 libc 头文件桩）对 5 个改动 C 文件通过；
-> `-fstack-usage` 静态栈帧估算见 `docs/09-全盘复核报告.md`。首次目标构建必须在
-> CubeIDE 中完成，并在实物上验证栈高水位、heap 余量与高负载收发。
+> 验证状态（Phase 7，2026-11-06）：ARM 目标构建/链接已在 Docker 中实际完成，
+> 见上；三个 host ASan/UBSan 测试、Python 工具与两个例程自测全部 PASS。
+> **仍未上板**：IWDG 复位时间、复位原因位组合、`.noinit` 保持、0x8A 的
+> heap/栈余量、USB 身份枚举、Windows INF 安装均需实机验证。详见
+> `docs/10 §6`。
 
 ## 主机侧回归测试
 
@@ -75,7 +106,7 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 /tmp/slcan_overflow_test
 ```
 
-## 修改清单（Phase 0–6，2026-11-06）
+## 修改清单（Phase 0–7，2026-11-06）
 
 完整逐文件修改声明见 `NOTICE`，复核结论与遗留风险见
 `docs/09-全盘复核报告.md`。摘要：
@@ -92,6 +123,10 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 | 4 | `Source/Bsp/can.c/.h`、`usbd_cdc_if.c` | 错误事件 `0x07`、总线统计 `0x08/0x88`、时间同步 `0x09/0x89` |
 | 5 | （无固件 .c 改动） | cangaroo 核查、docs/08 协议文档、examples/ |
 | 6 | `Source/Bsp/can.c`、`usbd_cdc_if.c`、`slcan.c`、`slcan_bin.c`、`.cproject` | 全盘复核修复：ERROR_PASSIVE 中断、ISR 上下文队列、池块数 16、USB 任务优先级、USB TX 池超时路径、USB RX 端点武装/双重释放、栈静态化、ASCII ID/过滤器范围、Release 工程源目录 |
+| 7 | `Makefile`、`Dockerfile`、`scripts/build_arm.sh`、`.github/workflows/ci.yml` | 无 IDE 的 ARM 目标构建闭环；实际链接通过并输出 elf/hex/map |
+| 7 | `Source/Bsp/can.c/.h`、`watchdog.c/.h`、`device_info.c/.h`、`main.c`、`FreeRTOSConfig.h`、`STM32G431CBTX_FLASH.ld` | HAL/OS 返回值检查、失败不再死循环、IWDG 5 s、复位原因捕获、0x8A 设备信息、`.noinit`、heap 19456 |
+| 7 | `Source/App/slcan_bin.c/.h`、`slcan_bulk.c/.h`、`Source/USB_Device/App/usbd_cdc_if.c/.h`、`slcan.c` | `0x0A/0x8A` 设备信息记录、`0x07 event=14`、`V` 错误后缀、0x8A 分发 |
+| 7 | `Source/USB_Device/App/usbd_desc.c/.h`、`USB_DRIVER/juxi_usb2canfd.inf` | USB 身份双模式（compat/product）、UID96 序列号、Windows INF 模板 |
 
 代码注释使用 `[FIX-*]`（Phase 0）与 `[Phase N]`（Phase 1–6）标注。
 

@@ -1355,6 +1355,174 @@ int32_t slcan_bin_decode_timesync_response(
 }
 
 // ---------------------------------------------------------------------------
+// 0x0A / 0x8A 设备信息
+// ---------------------------------------------------------------------------
+
+int32_t slcan_bin_encode_device_info_request(uint8_t *out, size_t out_cap,
+                                             uint8_t proto)
+{
+    if (out == NULL)
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (2U + slcan_bin_proto_crc_len(proto) > out_cap)
+        return SLCAN_BIN_ERR_CAPACITY;
+
+    out[0] = SLCAN_BIN_MAGIC;
+    out[1] = SLCAN_BIN_TYPE_DEVICE_INFO;
+
+    return slcan_bin_append_crc(out, out_cap, 2U, proto);
+}
+
+int32_t slcan_bin_decode_device_info_request(const uint8_t *in, size_t in_len,
+                                             uint8_t proto)
+{
+    if (in == NULL)
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    size_t expected = 2U + slcan_bin_proto_crc_len(proto);
+
+    if (in_len < expected)
+        return SLCAN_BIN_ERR_TRUNCATED;
+    if (in_len > expected)
+        return SLCAN_BIN_ERR_TRAILING;
+
+    if (in[0] != SLCAN_BIN_MAGIC)
+        return SLCAN_BIN_ERR_MAGIC;
+
+    if (in[1] != SLCAN_BIN_TYPE_DEVICE_INFO)
+        return SLCAN_BIN_ERR_TYPE;
+
+    return slcan_bin_verify_crc(in, in_len, proto);
+}
+
+int32_t slcan_bin_encode_device_info(uint8_t *out, size_t out_cap,
+                                     const slcan_bin_device_info_t *info,
+                                     uint8_t proto)
+{
+    if ((out == NULL) || (info == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (SLCAN_BIN_DEVICE_INFO_WIRE_LEN + slcan_bin_proto_crc_len(proto) >
+        out_cap)
+        return SLCAN_BIN_ERR_CAPACITY;
+
+    out[0] = SLCAN_BIN_MAGIC;
+    out[1] = SLCAN_BIN_TYPE_DEVICE_INFO_RESPONSE;
+    out[2] = info->reset_cause;
+    out[3] = info->iwdg_enabled;
+    memcpy(&out[4], info->fw_version, sizeof(info->fw_version));
+    slcan_bin_put_u32_le(&out[12], info->heap_free);
+    slcan_bin_put_u32_le(&out[16], info->heap_min);
+    slcan_bin_put_u32_le(&out[20], info->stack_canrx);
+    slcan_bin_put_u32_le(&out[24], info->stack_usbrx);
+    slcan_bin_put_u32_le(&out[28], info->uptime_ms);
+
+    return slcan_bin_append_crc(out, out_cap, SLCAN_BIN_DEVICE_INFO_WIRE_LEN,
+                                proto);
+}
+
+int32_t slcan_bin_decode_device_info(const uint8_t *in, size_t in_len,
+                                     slcan_bin_device_info_t *info,
+                                     uint8_t proto)
+{
+    if ((in == NULL) || (info == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    size_t expected = SLCAN_BIN_DEVICE_INFO_WIRE_LEN +
+                      slcan_bin_proto_crc_len(proto);
+
+    if (in_len < expected)
+        return SLCAN_BIN_ERR_TRUNCATED;
+    if (in_len > expected)
+        return SLCAN_BIN_ERR_TRAILING;
+
+    if (in[0] != SLCAN_BIN_MAGIC)
+        return SLCAN_BIN_ERR_MAGIC;
+
+    if (in[1] != SLCAN_BIN_TYPE_DEVICE_INFO_RESPONSE)
+        return SLCAN_BIN_ERR_TYPE;
+
+    int32_t rc = slcan_bin_verify_crc(in, in_len, proto);
+    if (rc < 0)
+        return rc;
+
+    if (in[3] > 1U)
+        return SLCAN_BIN_ERR_FLAGS;
+
+    info->reset_cause = in[2];
+    info->iwdg_enabled = in[3];
+    memcpy(info->fw_version, &in[4], sizeof(info->fw_version));
+    info->heap_free = slcan_bin_get_u32_le(&in[12]);
+    info->heap_min = slcan_bin_get_u32_le(&in[16]);
+    info->stack_canrx = slcan_bin_get_u32_le(&in[20]);
+    info->stack_usbrx = slcan_bin_get_u32_le(&in[24]);
+    info->uptime_ms = slcan_bin_get_u32_le(&in[28]);
+
+    return SLCAN_BIN_OK;
+}
+
+uint8_t slcan_bin_reset_cause_primary(uint8_t cause_mask)
+{
+    static const uint8_t priority[] = {
+        SLCAN_BIN_RESET_CAUSE_IWDG,
+        SLCAN_BIN_RESET_CAUSE_WWDG,
+        SLCAN_BIN_RESET_CAUSE_SOFTWARE,
+        SLCAN_BIN_RESET_CAUSE_LOW_POWER,
+        SLCAN_BIN_RESET_CAUSE_BOR,
+        SLCAN_BIN_RESET_CAUSE_PIN,
+        SLCAN_BIN_RESET_CAUSE_OPTION_BYTE,
+        SLCAN_BIN_RESET_CAUSE_UNKNOWN,
+    };
+
+    for (size_t i = 0; i < sizeof(priority); i++)
+    {
+        if ((cause_mask & priority[i]) != 0U)
+            return priority[i];
+    }
+
+    return SLCAN_BIN_RESET_CAUSE_UNKNOWN;
+}
+
+const char *slcan_bin_reset_cause_name(uint8_t cause_mask)
+{
+    switch (cause_mask)
+    {
+    case 0U:
+        return "unknown";
+    case SLCAN_BIN_RESET_CAUSE_PIN:
+        return "pin";
+    case SLCAN_BIN_RESET_CAUSE_BOR:
+        return "bor";
+    case SLCAN_BIN_RESET_CAUSE_SOFTWARE:
+        return "software";
+    case SLCAN_BIN_RESET_CAUSE_IWDG:
+        return "iwdg";
+    case SLCAN_BIN_RESET_CAUSE_WWDG:
+        return "wwdg";
+    case SLCAN_BIN_RESET_CAUSE_LOW_POWER:
+        return "low_power";
+    case SLCAN_BIN_RESET_CAUSE_OPTION_BYTE:
+        return "option_byte";
+    case SLCAN_BIN_RESET_CAUSE_UNKNOWN:
+        return "unknown";
+    default:
+        return "multiple";
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 错误码映射 / 时间戳
 // ---------------------------------------------------------------------------
 

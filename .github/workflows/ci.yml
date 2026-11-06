@@ -1,0 +1,69 @@
+name: firmware-ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  host-and-arm:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-none-eabi libnewlib-arm-none-eabi make clang python3
+
+      - name: Host C tests (ASan/UBSan)
+        run: |
+          clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+            -I firmware/Source/App \
+            -o /tmp/slcan_bin_test \
+            tests/host/slcan_bin_test.c firmware/Source/App/slcan_bin.c
+          /tmp/slcan_bin_test
+
+          clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+            -I firmware/Source/App \
+            -o /tmp/slcan_bulk_test \
+            tests/host/slcan_bulk_test.c \
+            firmware/Source/App/slcan_bulk.c firmware/Source/App/slcan_bin.c
+          /tmp/slcan_bulk_test
+
+          clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+            -I firmware/Source/App \
+            -o /tmp/slcan_overflow_test \
+            tests/host/slcan_overflow_test.c firmware/Source/App/slcan_bin.c
+          /tmp/slcan_overflow_test
+
+      - name: Python self-tests
+        run: |
+          python3 -I tools/juxi_canfd.py --self-test
+          python3 -I examples/python/slcan_ascii_min.py --self-test
+          python3 -I examples/python/bulk_binary_min.py --self-test
+
+      - name: C example
+        run: |
+          cc -std=c99 -Wall -Wextra -Werror -DSLCAN_EXAMPLE_MAIN \
+            examples/c/slcan_ascii_parser.c -o /tmp/slcan_ascii_parser
+          /tmp/slcan_ascii_parser
+
+      - name: ARM build (compat identity, IWDG on)
+        run: make -C firmware
+
+      - name: ARM size
+        run: make -C firmware size
+
+      - name: ARM build (product identity compile check)
+        run: make -C firmware BUILD_DIR=build-product USB_IDENTITY=product
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: |
+            firmware/build/firmware.elf
+            firmware/build/firmware.hex
+            firmware/build/firmware.map

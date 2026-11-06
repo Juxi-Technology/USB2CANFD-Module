@@ -1411,6 +1411,118 @@ static void test_phase4_records(void)
               SLCAN_BIN_ERR_TRUNCATED, "timesync zero length");
 }
 
+static void test_device_info(void)
+{
+    static const uint8_t protos[2] = {SLCAN_BIN_PROTO_V1, SLCAN_BIN_PROTO_V2};
+    slcan_bin_device_info_t info;
+    slcan_bin_device_info_t out;
+    uint8_t buf[48];
+    uint8_t guard[48];
+
+    printf("case: device info record (0x0A / 0x8A)\n");
+
+    memset(&info, 0, sizeof(info));
+    info.reset_cause = SLCAN_BIN_RESET_CAUSE_PIN | SLCAN_BIN_RESET_CAUSE_IWDG;
+    info.iwdg_enabled = 1U;
+    memcpy(info.fw_version, "0.7.0", 5U);
+    info.heap_free = 12345U;
+    info.heap_min = 8000U;
+    info.stack_canrx = 300U;
+    info.stack_usbrx = 280U;
+    info.uptime_ms = 5000U;
+
+    for (unsigned p = 0; p < 2U; p++)
+    {
+        uint8_t proto = protos[p];
+        size_t crc = (proto == SLCAN_BIN_PROTO_V2) ? SLCAN_BIN_CRC_LEN : 0U;
+        int32_t len;
+
+        len = slcan_bin_encode_device_info_request(buf, sizeof(buf), proto);
+        check_i32(len, (int32_t)(2U + crc), "device info request length");
+        check(buf[1] == SLCAN_BIN_TYPE_DEVICE_INFO, "device info request type");
+        check_i32(slcan_bin_decode_device_info_request(buf, (size_t)len, proto),
+                  SLCAN_BIN_OK, "device info request decode");
+        check_i32(slcan_bin_decode_stats_request(buf, (size_t)len, proto),
+                  SLCAN_BIN_ERR_TYPE, "device info request is not 0x03");
+
+        len = slcan_bin_encode_device_info(buf, sizeof(buf), &info, proto);
+        check_i32(len, (int32_t)(SLCAN_BIN_DEVICE_INFO_WIRE_LEN + crc),
+                  "device info response length");
+        check(buf[1] == SLCAN_BIN_TYPE_DEVICE_INFO_RESPONSE,
+              "device info response type");
+        check(buf[2] == info.reset_cause && buf[3] == 1U,
+              "device info header fields");
+        check(memcmp(&buf[4], info.fw_version, 8U) == 0,
+              "device info version bytes");
+        check_i32(slcan_bin_decode_device_info(buf, (size_t)len, &out, proto),
+                  SLCAN_BIN_OK, "device info decode");
+        check(out.reset_cause == info.reset_cause &&
+                  out.iwdg_enabled == info.iwdg_enabled &&
+                  memcmp(out.fw_version, info.fw_version, 8U) == 0 &&
+                  out.heap_free == info.heap_free &&
+                  out.heap_min == info.heap_min &&
+                  out.stack_canrx == info.stack_canrx &&
+                  out.stack_usbrx == info.stack_usbrx &&
+                  out.uptime_ms == info.uptime_ms,
+              "device info round-trip");
+
+        check_i32(slcan_bin_decode_device_info(buf, (size_t)len - 1U, &out,
+                                               proto),
+                  SLCAN_BIN_ERR_TRUNCATED, "device info truncated");
+        check_i32(slcan_bin_decode_device_info(buf, (size_t)len + 1U, &out,
+                                               proto),
+                  SLCAN_BIN_ERR_TRAILING, "device info trailing");
+
+        memset(guard, 0xA5, sizeof(guard));
+        check_i32(slcan_bin_encode_device_info(
+                      guard, SLCAN_BIN_DEVICE_INFO_WIRE_LEN + crc - 1U, &info,
+                      proto),
+                  SLCAN_BIN_ERR_CAPACITY, "device info short buffer");
+
+        info.iwdg_enabled = 2U;
+        len = slcan_bin_encode_device_info(buf, sizeof(buf), &info, proto);
+        check_i32(slcan_bin_decode_device_info(buf, (size_t)len, &out, proto),
+                  SLCAN_BIN_ERR_FLAGS, "device info rejects iwdg > 1");
+        info.iwdg_enabled = 1U;
+
+        if (proto == SLCAN_BIN_PROTO_V2)
+        {
+            len = slcan_bin_encode_device_info(buf, sizeof(buf), &info, proto);
+            buf[12] ^= 0x01U;
+            check_i32(slcan_bin_decode_device_info(buf, (size_t)len, &out,
+                                                   proto),
+                      SLCAN_BIN_ERR_CRC, "device info CRC corruption");
+        }
+    }
+
+    check(slcan_bin_reset_cause_primary(0U) ==
+              SLCAN_BIN_RESET_CAUSE_UNKNOWN,
+          "reset cause zero -> unknown");
+    check(slcan_bin_reset_cause_primary(SLCAN_BIN_RESET_CAUSE_PIN |
+                                        SLCAN_BIN_RESET_CAUSE_IWDG) ==
+              SLCAN_BIN_RESET_CAUSE_IWDG,
+          "reset cause IWDG priority");
+    check(slcan_bin_reset_cause_primary(SLCAN_BIN_RESET_CAUSE_PIN |
+                                        SLCAN_BIN_RESET_CAUSE_BOR) ==
+              SLCAN_BIN_RESET_CAUSE_BOR,
+          "reset cause BOR before PIN");
+    check(slcan_bin_reset_cause_primary(SLCAN_BIN_RESET_CAUSE_SOFTWARE |
+                                        SLCAN_BIN_RESET_CAUSE_WWDG) ==
+              SLCAN_BIN_RESET_CAUSE_WWDG,
+          "reset cause WWDG before software");
+    check(strcmp(slcan_bin_reset_cause_name(SLCAN_BIN_RESET_CAUSE_IWDG),
+                 "iwdg") == 0,
+          "reset cause name IWDG");
+    check(strcmp(slcan_bin_reset_cause_name(SLCAN_BIN_RESET_CAUSE_PIN |
+                                            SLCAN_BIN_RESET_CAUSE_IWDG),
+                 "multiple") == 0,
+          "reset cause name multiple");
+    check(strcmp(slcan_bin_reset_cause_name(0U), "unknown") == 0,
+          "reset cause name zero");
+    check(SLCAN_BIN_ERR_EVT_INIT_FAILURE == 14U,
+          "init failure event code is 14");
+}
+
 static void test_error_code_mapping(void)
 {
     printf("case: negative error code -> u8 mapping\n");
@@ -1661,6 +1773,7 @@ int main(void)
     test_autobaud();
     test_filter();
     test_phase4_records();
+    test_device_info();
     test_error_code_mapping();
     test_timestamp_extend();
     test_fuzz_decode();

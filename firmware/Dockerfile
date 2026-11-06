@@ -1,0 +1,33 @@
+# Reproducible ARM build for the Juxi USB2CANFD firmware.
+#
+# Build from the firmware/ directory (this file's parent):
+#   docker build -f Dockerfile -t juxi-usb2canfd-firmware:local .
+#
+# The image bakes build/firmware.elf/.hex/.map. scripts/build_arm.sh copies
+# them out with docker cp.
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        gcc-arm-none-eabi \
+        libnewlib-arm-none-eabi \
+        make \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work
+
+COPY Makefile ./
+COPY Source ./Source
+
+ARG IWDG=1
+ARG USB_IDENTITY=compat
+
+RUN make -j"$(nproc)" IWDG="${IWDG}" USB_IDENTITY="${USB_IDENTITY}" \
+    && test -f build/firmware.elf \
+    && test -f build/firmware.hex \
+    && test -f build/firmware.map
+
+CMD ["/bin/sh"]

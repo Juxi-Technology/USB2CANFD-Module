@@ -47,6 +47,8 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 - 过滤器 `0x06/0x86` 往返、ID/mask 越界。
 - 错误事件 `0x07/0x87`、总线统计 `0x08/0x88`、时间同步 `0x09/0x89` 的
   v1/v2 往返、长度/CRC/容量/reserved 校验；新记录 20000 次随机 fuzz。
+- 设备信息 `0x0A/0x8A` 的 v1/v2 往返、固定 32/34 字节、`iwdg_enabled`
+  范围、截断/尾随/容量/CRC 校验；复位原因位掩码、主原因优先级与名称映射。
 - 负错误码 -> `0x84` u8 错误码映射（含 CRC=12、PROTO=14）。
 - 16 位硬件时间戳扩展：同 epoch、已处理回绕、TSW pending 的两种分支。
 - 随机 fuzz：v1/v2 解码器各 100000 次畸形输入 + 合法帧往返 100000 次。
@@ -70,6 +72,7 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 - Phase 4 记录 `0x08`（总线统计查询）、`0x09`（时间同步请求）、`0x87`
   （错误事件确认）的逐字节 framing、长度与解码；`0x07` 由主机发送时被拒绝；
   三种新记录连续出现在同一流中。
+- Phase 7 记录 `0x0A`（设备信息查询）的 framing、长度、解码与同流组合。
 - 畸形 magic（静默扫描）、type、count、flags、DLC；出错字节本身是 magic 时的立即重同步。
 - ERROR/复位后 `record_length()`/`get_record()` 不再暴露被半帧覆盖的旧记录。
 - 半帧停滞后的 `slcan_bulk_reset()` 恢复。
@@ -91,8 +94,13 @@ python3 -I tools/juxi_canfd.py --self-test
 `ensure_ascii` 双版本恢复、CSV/ASC 记录文件、自动波特率/过滤器编解码、Phase 4
 错误事件/总线统计/时间同步编解码与展示、NTP 风格 offset 估算、触发录制
 （ID 触发、BUS-OFF 触发、未触发不落盘），以及 FakeSerial + LoopbackDevice 的
-enter → TX → tx_done → stats → filter → autobaud → bus_stats → timesync → exit
-端到端回路（v1 与 v2 各一遍）。Phase 5 新增：
+enter → TX → tx_done → stats → filter → autobaud → bus_stats → timesync →
+device_info → exit 端到端回路（v1 与 v2 各一遍）。Phase 7 新增：
+
+- `0x8A` 设备信息解码、复位原因位掩码/主原因/展示、`--device-info` 查询；
+- `reset_cause_names()` / `reset_cause_primary()` 与固件优先级一致。
+
+Phase 5 新增：
 
 - 回放 CSV（本工具录制格式）与 ASC（经典、FD+BRS、扩展、RTR）解析；
 - 坏文件拒绝：未知扩展名、时间戳倒退、缺列、坏十六进制、畸形 ASC、空文件；
@@ -128,3 +136,26 @@ cc -std=c99 -Wall -Wextra -Werror -DSLCAN_EXAMPLE_MAIN \
 
 三个命令的最后一行都应为 `PASS`。这些自测只验证编解码与状态机，**不能
 替代实机 USB/CAN 验证**。
+
+## 6. ARM 目标构建与 CI
+
+Phase 7 起，host 测试之外还会做真实 ARM 编译/链接：
+
+```sh
+# Ubuntu/Debian 依赖（libnewlib 必须显式安装）
+sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi make
+
+make -C firmware
+make -C firmware size
+make -C firmware BUILD_DIR=build-product USB_IDENTITY=product
+make -C firmware BUILD_DIR=build-noiwdg IWDG=0
+```
+
+无本机工具链时用 `firmware/scripts/build_arm.sh`（Docker）。CI 见
+`.github/workflows/ci.yml`，会跑本文件的 1–5 节、两个 ARM 变体并上传
+`firmware.elf/.hex/.map`。
+
+2026-11-06 实测（Ubuntu 22.04 + arm-none-eabi-gcc 10.3）：
+`text=55000, data=540, bss=31496`，RAM 32040/32768 B（97.78%），
+Flash 55580/131072 B（42.40%）。目标构建成功不代表运行时正确，实机验证
+清单见 `docs/10 §6`。

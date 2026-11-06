@@ -67,8 +67,8 @@ extern "C"
     extern osMemoryPoolId_t can_tx_msg_MemPool;
 
     // Prototypes
-    void can_init(void);
-    void can_enable(void);
+    int32_t can_init(void);
+    int32_t can_enable(void);
     void can_disable(void);
 		enum can_bus_state can_is_enable(void);
     void can_set_bitrate(enum can_bitrate bitrate);
@@ -123,6 +123,18 @@ extern "C"
 
     /* 记录一次 TX 丢帧（池耗尽等无法进入 can_tx() 的路径）。 */
     void can_note_tx_drop(void);
+
+    /*
+     * [Phase 7] 初始化/开通道失败诊断。
+     * can_init()/can_enable() 返回 0 成功、-1 失败；失败时置
+     * error_assert(ERR_PERIPHINIT)，ASCII 'V' 会附带错误寄存器值，
+     * 批量模式进入时会补发一条 0x07 event=14（INIT_FAILURE）。
+     * can_get_init_errors() 返回内部位掩码，仅供调试器查看。
+     */
+    uint32_t can_get_init_errors(void);
+
+    /* canrxTask 剩余栈字节数；句柄未创建时返回 0。 */
+    uint32_t can_get_canrx_stack_free(void);
 
 		void can_task_monitor(void);
 

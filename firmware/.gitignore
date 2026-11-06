@@ -23,6 +23,7 @@ patches/
 # artefacts of top-level Makefile
 /downloads/
 /build/
+/build-*/
 # local changes only
 make/local.mk
 

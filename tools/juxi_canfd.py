@@ -22,6 +22,8 @@
   - 0x55 0x88 + 4B 头 + 14*u32 [+crc]  总线统计响应
   - 0x55 0x09 + host_ms_u32 [+crc]      时间同步请求
   - 0x55 0x89 + 3*u32 [+crc]            时间同步响应
+  - 0x55 0x0A [+crc]                    设备信息查询
+  - 0x55 0x8A + 复位原因/IWDG/版本/堆栈 [+crc]  设备信息响应
 
 默认协议版本是 v2；`--proto v1` 可切回旧线格式。
 
@@ -50,6 +52,9 @@
   # 查询总线错误统计并做 3 次时间同步
   python3 tools/juxi_canfd.py --port /dev/ttyACM0 --open \
       --bus-stats --timesync --listen 1
+
+  # 设备信息：复位原因、IWDG、固件版本、heap/栈余量、uptime
+  python3 tools/juxi_canfd.py --port /dev/ttyACM0 --device-info
 
   # 触发录制：保留触发前 20 帧，触发后 50 帧落盘
   python3 tools/juxi_canfd.py --port /dev/ttyACM0 --bitrate 6 --open \
@@ -125,6 +130,7 @@ TYPE_FILTER = 0x06
 TYPE_ERR_EVENT = 0x07
 TYPE_BUS_STATS_QUERY = 0x08
 TYPE_TIMESYNC = 0x09
+TYPE_DEVICE_INFO = 0x0A
 TYPE_EXIT = 0x7F
 TYPE_TX_DONE = 0x82
 TYPE_STATS_RESPONSE = 0x83
@@ -134,6 +140,7 @@ TYPE_FILTER_ACK = 0x86
 TYPE_ERR_ACK = 0x87
 TYPE_BUS_STATS_RESPONSE = 0x88
 TYPE_TIMESYNC_RESPONSE = 0x89
+TYPE_DEVICE_INFO_RESPONSE = 0x8A
 
 FLAG_EXT = 0x01
 FLAG_FD = 0x02
@@ -194,6 +201,7 @@ ERR_EVENT_NAMES = {
     11: "bus_off",
     12: "ram_access",
     13: "other",
+    14: "init_failure",
 }
 
 BUS_STATE_NAMES = {
@@ -225,6 +233,45 @@ BUS_STATS_WIRE_LEN = 62
 TIMESYNC_REQUEST_WIRE_LEN = 6
 TIMESYNC_RESPONSE_WIRE_LEN = 14
 ERR_EVENT_WIRE_LEN = 10
+DEVICE_INFO_WIRE_LEN = 32
+
+# 与 slcan_bin.h 的 SLCAN_BIN_RESET_CAUSE_* 一致（RCC->CSR 位掩码）。
+RESET_CAUSE_BITS = (
+    (0x01, "pin"),
+    (0x02, "bor"),
+    (0x04, "software"),
+    (0x08, "iwdg"),
+    (0x10, "wwdg"),
+    (0x20, "low_power"),
+    (0x40, "option_byte"),
+    (0x80, "unknown"),
+)
+
+
+def reset_cause_names(mask: int) -> List[str]:
+    """把 0x8A reset_cause 位掩码展开为名称列表。"""
+    if mask == 0:
+        return ["unknown"]
+    names = [name for bit, name in RESET_CAUSE_BITS if mask & bit]
+    return names or ["unknown"]
+
+
+def reset_cause_primary(mask: int) -> str:
+    """与固件 slcan_bin_reset_cause_primary() 相同的优先级。"""
+    names = set(reset_cause_names(mask))
+    for name in (
+        "iwdg",
+        "wwdg",
+        "software",
+        "low_power",
+        "bor",
+        "pin",
+        "option_byte",
+        "unknown",
+    ):
+        if name in names:
+            return name
+    return "unknown"
 
 # 回放：相邻帧的目标时间差不超过该窗口时合并为一次 TX 批量写入；
 # 整批在组内最后一帧的目标时刻发出，因此组内最早帧最多晚到该窗口。
@@ -572,6 +619,36 @@ def encode_timesync_response(device_tick: int, device_ms: int,
     return _finish(out, proto)
 
 
+def encode_device_info_request(proto: int = PROTO_V2) -> bytes:
+    _check_proto(proto)
+    return _finish(bytearray((MAGIC, TYPE_DEVICE_INFO)), proto)
+
+
+def encode_device_info(reset_cause: int, iwdg_enabled: bool,
+                       fw_version: Any, heap_free: int, heap_min: int,
+                       stack_canrx: int, stack_usbrx: int, uptime_ms: int,
+                       proto: int = PROTO_V2) -> bytes:
+    _check_proto(proto)
+    if isinstance(fw_version, str):
+        version = fw_version.encode("ascii", errors="replace")
+    else:
+        version = bytes(fw_version)
+    version = (version + b"\x00" * 8)[:8]
+
+    out = bytearray((MAGIC, TYPE_DEVICE_INFO_RESPONSE,
+                     reset_cause & 0xFF, 1 if iwdg_enabled else 0))
+    out += version
+    out += struct.pack(
+        "<IIIII",
+        heap_free & 0xFFFFFFFF,
+        heap_min & 0xFFFFFFFF,
+        stack_canrx & 0xFFFFFFFF,
+        stack_usbrx & 0xFFFFFFFF,
+        uptime_ms & 0xFFFFFFFF,
+    )
+    return _finish(out, proto)
+
+
 # ---------------------------------------------------------------------------
 # 流式解码（不假设一次 read 等于一条记录）
 # ---------------------------------------------------------------------------
@@ -666,6 +743,9 @@ class StreamDecoder:
 
             if type_ == TYPE_STATS_QUERY:
                 return self._fixed("stats_query", 2 + crc_len, {})
+
+            if type_ == TYPE_DEVICE_INFO:
+                return self._fixed("device_info_query", 2 + crc_len, {})
 
             if type_ == TYPE_TX_DONE:
                 total = 10 + crc_len
@@ -873,6 +953,44 @@ class StreamDecoder:
                         "device_tick": device_tick,
                         "device_ms": device_ms,
                         "host_ms_echo": host_ms_echo,
+                    },
+                )
+
+            if type_ == TYPE_DEVICE_INFO_RESPONSE:
+                total = DEVICE_INFO_WIRE_LEN + crc_len
+                if len(buf) < total:
+                    return None
+                if not self._check_crc(total):
+                    self._resync()
+                    return False
+                reset_cause, iwdg, version_raw, heap_free, heap_min, \
+                    stack_canrx, stack_usbrx, uptime_ms = struct.unpack_from(
+                        "<BB8sIIIII", buf, 2
+                    )
+                if iwdg > 1:
+                    self._resync()
+                    return False
+                version = version_raw.split(b"\x00", 1)[0].decode(
+                    "ascii", errors="replace"
+                )
+                names = reset_cause_names(reset_cause)
+                return self._fixed(
+                    "device_info",
+                    total,
+                    {
+                        "reset_cause": reset_cause,
+                        "reset_cause_names": names,
+                        "reset_cause_name": "+".join(names),
+                        "reset_cause_primary": reset_cause_primary(
+                            reset_cause
+                        ),
+                        "iwdg_enabled": bool(iwdg),
+                        "fw_version": version,
+                        "heap_free": heap_free,
+                        "heap_min": heap_min,
+                        "stack_canrx": stack_canrx,
+                        "stack_usbrx": stack_usbrx,
+                        "uptime_ms": uptime_ms,
                     },
                 )
 
@@ -1108,6 +1226,21 @@ class JuxiCanfd:
         if rec["type"] == "error":
             raise ProtocolError(
                 f"总线统计查询失败: {rec['name']} (code {rec['code']})"
+            )
+        return rec
+
+    def query_device_info(self,
+                          timeout: Optional[float] = None) -> Dict[str, Any]:
+        """0x0A / 0x8A：复位原因、IWDG、固件版本、heap/栈余量、uptime。"""
+        self.ser.write(encode_device_info_request(self.proto))
+        rec = self.wait_for(
+            lambda r: r["type"] in ("device_info", "error"), timeout
+        )
+        if rec is None:
+            raise ProtocolError("设备信息查询超时（未收到 0x8A 响应）")
+        if rec["type"] == "error":
+            raise ProtocolError(
+                f"设备信息查询失败: {rec['name']} (code {rec['code']})"
             )
         return rec
 
@@ -2204,6 +2337,22 @@ def format_record(record: Dict[str, Any], show_hex: bool = False,
     if kind == "timesync_request":
         return f"TIMESYNC-REQ host_ms={record['host_ms']}{suffix}"
 
+    if kind == "device_info_query":
+        return f"DEVICE-INFO-QUERY{suffix}"
+
+    if kind == "device_info":
+        return (
+            f"DEVICE-INFO reset={record['reset_cause_name']} "
+            f"(0x{record['reset_cause']:02X}) "
+            f"primary={record['reset_cause_primary']} "
+            f"iwdg={int(record['iwdg_enabled'])} "
+            f"fw={record['fw_version']} "
+            f"heap={record['heap_free']}/{record['heap_min']} "
+            f"stack_canrx={record['stack_canrx']} "
+            f"stack_usbrx={record['stack_usbrx']} "
+            f"uptime_ms={record['uptime_ms']}{suffix}"
+        )
+
     return f"UNKNOWN {record}{suffix}"
 
 
@@ -2346,6 +2495,26 @@ def record_to_json(record: Dict[str, Any],
 
     if kind == "timesync_request":
         return [{"type": "timesync_request", "host_ms": record["host_ms"]}]
+
+    if kind == "device_info":
+        return [
+            {
+                "type": "device_info",
+                "reset_cause": record["reset_cause"],
+                "reset_cause_names": record["reset_cause_names"],
+                "reset_cause_primary": record["reset_cause_primary"],
+                "iwdg_enabled": record["iwdg_enabled"],
+                "fw_version": record["fw_version"],
+                "heap_free": record["heap_free"],
+                "heap_min": record["heap_min"],
+                "stack_canrx": record["stack_canrx"],
+                "stack_usbrx": record["stack_usbrx"],
+                "uptime_ms": record["uptime_ms"],
+            }
+        ]
+
+    if kind == "device_info_query":
+        return [{"type": "device_info_query"}]
 
     if kind == "enter":
         return [{"type": "enter", "proto": record.get("proto", 0)}]
@@ -2562,6 +2731,16 @@ class LoopbackDevice:
             "err_other": 0,
             "err_drop": 0,
         }
+        self.device_info = {
+            "reset_cause": 0x08,  # IWDG
+            "iwdg_enabled": True,
+            "fw_version": "0.7.0",
+            "heap_free": 12345,
+            "heap_min": 8000,
+            "stack_canrx": 300,
+            "stack_usbrx": 280,
+            "uptime_ms": 1000,
+        }
         self.error_acks = 0
 
     def emit_rx(self, frame: Frame) -> bytes:
@@ -2679,6 +2858,14 @@ class LoopbackDevice:
             elif kind == "timesync_request":
                 out += encode_timesync_response(
                     0x12345678, 5000, rec["host_ms"], self.proto
+                )
+            elif kind == "device_info_query":
+                info = self.device_info
+                out += encode_device_info(
+                    info["reset_cause"], info["iwdg_enabled"],
+                    info["fw_version"], info["heap_free"],
+                    info["heap_min"], info["stack_canrx"],
+                    info["stack_usbrx"], info["uptime_ms"], self.proto,
                 )
             elif kind == "error_ack":
                 self.error_acks += 1
@@ -3338,6 +3525,29 @@ def self_test() -> int:
     check("TIMESYNC" in format_record(sync_rec),
           f"timesync display, got {format_record(sync_rec)!r}")
 
+    # 设备信息 0x8A：复位原因位掩码、IWDG、固定 8 字节版本
+    info_rec = StreamDecoder(PROTO_V2).feed(
+        encode_device_info(0x09, True, "0.7.0", 12345, 8000, 300, 280,
+                           1000, PROTO_V2)
+    )[0]
+    check(info_rec["type"] == "device_info", "device info decoded")
+    check(info_rec["reset_cause_names"] == ["pin", "iwdg"],
+          f"device info reset names, got {info_rec['reset_cause_names']!r}")
+    check(info_rec["reset_cause_primary"] == "iwdg",
+          f"device info reset primary, got {info_rec['reset_cause_primary']!r}")
+    check(info_rec["iwdg_enabled"] is True, "device info iwdg flag")
+    check(info_rec["fw_version"] == "0.7.0", "device info fw version")
+    check(info_rec["heap_free"] == 12345
+          and info_rec["stack_canrx"] == 300
+          and info_rec["uptime_ms"] == 1000,
+          "device info heap/stack/uptime")
+    check("DEVICE-INFO" in format_record(info_rec)
+          and "reset=pin+iwdg" in format_record(info_rec),
+          f"device info display, got {format_record(info_rec)!r}")
+    check(reset_cause_primary(0x02 | 0x01) == "bor",
+          "reset cause primary priority")
+    check(reset_cause_names(0) == ["unknown"], "reset cause zero mask")
+
     # 触发 ID 解析
     check(parse_trigger_spec("123") == (0x123, 0x7FF),
           "trigger spec std default mask")
@@ -3392,6 +3602,13 @@ def self_test() -> int:
               and sync["host_ms_echo"] == sync["host_ms"],
               f"v{proto} loopback timesync")
         check(sync["rtt_ms"] >= 0.0, f"v{proto} loopback timesync rtt")
+
+        info = link.query_device_info()
+        check(info["fw_version"] == "0.7.0"
+              and info["iwdg_enabled"] is True
+              and info["reset_cause_primary"] == "iwdg"
+              and info["stack_canrx"] == 300,
+              f"v{proto} loopback device info")
 
         link.exit()
         check(device.bulk is False, f"v{proto} loopback exited bulk")
@@ -3543,6 +3760,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stats", action="store_true", help="查询并打印统计")
     parser.add_argument("--bus-stats", action="store_true",
                         help="查询并打印 0x88 总线错误统计（TEC/REC/错误分类）")
+    parser.add_argument("--device-info", action="store_true",
+                        help="查询 0x8A 设备信息（复位原因/IWDG/版本/heap/栈/uptime）")
     parser.add_argument("--timesync", action="store_true",
                         help="运行 3 次 0x09/0x89 时间同步，打印最小 RTT 的偏移")
     parser.add_argument("--listen", type=float, default=0.0, metavar="SECONDS",
@@ -3909,6 +4128,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.bus_stats:
             out.emit(link.query_bus_stats())
+
+        if args.device_info:
+            out.emit(link.query_device_info())
 
         if args.timesync:
             samples = []

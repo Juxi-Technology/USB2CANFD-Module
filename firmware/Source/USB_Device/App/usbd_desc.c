@@ -62,13 +62,12 @@
   * @{
   */
 
-#define USBD_VID     1155
 #define USBD_LANGID_STRING     1033
-#define USBD_MANUFACTURER_STRING     "WeAct Studio"
-#define USBD_PID     22336
-#define USBD_PRODUCT_STRING     "USB2CANV2 ComPort"
 #define USBD_CONFIGURATION_STRING     "CDC Config"
 #define USBD_INTERFACE_STRING     "CDC Interface"
+
+/* USB_VID/USB_PID/USB_MANUFACTURER/USB_PRODUCT come from usbd_desc.h;
+ * see the USB_IDENTITY_PRODUCT switch there. */
 
 /* USER CODE BEGIN PRIVATE_DEFINES */
 
@@ -154,10 +153,10 @@ __ALIGN_BEGIN uint8_t USBD_CDC_DeviceDesc[USB_LEN_DEV_DESC] __ALIGN_END =
   0x02,                       /*bDeviceSubClass*/
   0x00,                       /*bDeviceProtocol*/
   USB_MAX_EP0_SIZE,           /*bMaxPacketSize*/
-  LOBYTE(USBD_VID),           /*idVendor*/
-  HIBYTE(USBD_VID),           /*idVendor*/
-  LOBYTE(USBD_PID),           /*idProduct*/
-  HIBYTE(USBD_PID),           /*idProduct*/
+  LOBYTE(USB_VID),            /*idVendor*/
+  HIBYTE(USB_VID),            /*idVendor*/
+  LOBYTE(USB_PID),            /*idProduct*/
+  HIBYTE(USB_PID),            /*idProduct*/
   0x00,                       /*bcdDevice rel. 2.00*/
   0x02,
   USBD_IDX_MFC_STR,           /*Index of manufacturer  string*/
@@ -249,11 +248,11 @@ uint8_t * USBD_CDC_ProductStrDescriptor(USBD_SpeedTypeDef speed, uint16_t *lengt
 {
   if(speed == 0)
   {
-    USBD_GetString((uint8_t *)USBD_PRODUCT_STRING, USBD_StrDesc, length);
+    USBD_GetString((uint8_t *)USB_PRODUCT, USBD_StrDesc, length);
   }
   else
   {
-    USBD_GetString((uint8_t *)USBD_PRODUCT_STRING, USBD_StrDesc, length);
+    USBD_GetString((uint8_t *)USB_PRODUCT, USBD_StrDesc, length);
   }
   return USBD_StrDesc;
 }
@@ -267,7 +266,7 @@ uint8_t * USBD_CDC_ProductStrDescriptor(USBD_SpeedTypeDef speed, uint16_t *lengt
 uint8_t * USBD_CDC_ManufacturerStrDescriptor(USBD_SpeedTypeDef speed, uint16_t *length)
 {
   UNUSED(speed);
-  USBD_GetString((uint8_t *)USBD_MANUFACTURER_STRING, USBD_StrDesc, length);
+  USBD_GetString((uint8_t *)USB_MANUFACTURER, USBD_StrDesc, length);
   return USBD_StrDesc;
 }
 
@@ -285,12 +284,6 @@ uint8_t * USBD_CDC_SerialStrDescriptor(USBD_SpeedTypeDef speed, uint16_t *length
   /* Update the serial number string descriptor with the data from the unique
    * ID */
   Get_SerialNum();
-
-  /* USER CODE BEGIN USBD_CDC_SerialStrDescriptor */
-  uint32_t deviceserial1;
-	deviceserial1 = 0xB2000000;
-	IntToUnicode(deviceserial1, &USBD_StringSerial[2], 2);
-  /* USER CODE END USBD_CDC_SerialStrDescriptor */
 
   return (uint8_t *) USBD_StringSerial;
 }
@@ -337,24 +330,34 @@ uint8_t * USBD_CDC_InterfaceStrDescriptor(USBD_SpeedTypeDef speed, uint16_t *len
   * @brief  Create the serial number string descriptor
   * @param  None
   * @retval None
+  *
+  * [Phase 7] 96-bit UID 的唯一十六进制表示（24 字符）。
+  * compat 模式前置 "B2" 以匹配 cangaroo 的 WeAct V2 识别；product 模式
+  * 直接使用 UID96。UID 按 UID[2] -> UID[1] -> UID[0] 的高位到低位顺序
+  * 输出，同一芯片每次启动结果稳定。
   */
 static void Get_SerialNum(void)
 {
-  uint32_t deviceserial0;
-  uint32_t deviceserial1;
-  uint32_t deviceserial2;
+  uint32_t uid0 = *(const volatile uint32_t *)DEVICE_ID1;
+  uint32_t uid1 = *(const volatile uint32_t *)DEVICE_ID2;
+  uint32_t uid2 = *(const volatile uint32_t *)DEVICE_ID3;
+  uint8_t pos = 2U;
 
-  deviceserial0 = *(uint32_t *) DEVICE_ID1;
-  deviceserial1 = *(uint32_t *) DEVICE_ID2;
-  deviceserial2 = *(uint32_t *) DEVICE_ID3;
+#if !USB_IDENTITY_PRODUCT
+  USBD_StringSerial[pos++] = 'B';
+  USBD_StringSerial[pos++] = 0U;
+  USBD_StringSerial[pos++] = '2';
+  USBD_StringSerial[pos++] = 0U;
+#endif
 
-  deviceserial0 += deviceserial2;
+  IntToUnicode(uid2, &USBD_StringSerial[pos], 8);
+  pos += 16U;
+  IntToUnicode(uid1, &USBD_StringSerial[pos], 8);
+  pos += 16U;
+  IntToUnicode(uid0, &USBD_StringSerial[pos], 8);
+  pos += 16U;
 
-  if (deviceserial0 != 0)
-  {
-    IntToUnicode(deviceserial1, &USBD_StringSerial[2], 4);
-    IntToUnicode(deviceserial0, &USBD_StringSerial[10], 8);
-  }
+  (void)pos;
 }
 
 /**

@@ -68,7 +68,12 @@
 #define configTICK_RATE_HZ                       ((TickType_t)1000)
 #define configMAX_PRIORITIES                     ( 56 )
 #define configMINIMAL_STACK_SIZE                 ((uint16_t)128)
-#define configTOTAL_HEAP_SIZE                    ((size_t)20480)
+/* [Phase 7] 20480 -> 19456 (19 KiB).
+ * 第一次目标链接（arm-none-eabi-gcc 10.3）在加入复位原因捕获、0x8A 设备
+ * 信息和 IWDG 后溢出 RAM 296 B。FreeRTOS heap 是最大的可调静态块；按当前
+ * 任务栈/队列/消息池估算稳态占用约 14.6 KiB，19 KiB 仍有余量。实机可用
+ * 0x8A 的 heap_free/heap_min 字段验证；若余量不足再回调此值。 */
+#define configTOTAL_HEAP_SIZE                    ((size_t)19456)
 #define configMAX_TASK_NAME_LEN                  ( 16 )
 #define configUSE_TRACE_FACILITY                 1
 #define configUSE_16_BIT_TICKS                   0

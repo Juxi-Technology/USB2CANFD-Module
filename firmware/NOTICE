@@ -14,7 +14,7 @@
 仓库根 LICENSE 为 GPL-3.0 全文副本。
 
 本文件是修改声明（GPL-3.0 §5(a)）。所有修改日期均为 2026-11-06。
-代码注释使用 [FIX-*]（Phase 0 修复）与 [Phase N]（Phase 1–6 功能/审计）标注。
+代码注释使用 [FIX-*]（Phase 0 修复）与 [Phase N]（Phase 1–7 功能/审计）标注。
 
 修改列表（按阶段）
 --------------------------------
@@ -100,6 +100,36 @@ Phase 6（全盘复核修复，2026-11-06）
 21. Source/.cproject：Release 配置补上 App/Bsp 源目录与 include 路径
     （上游 Release 配置缺少这两个目录，会漏编 slcan.c/can.c 等）。
 22. 新增 docs/09-全盘复核报告.md；更新 README、NOTICE、docs/06/08、tests/README。
+
+Phase 7（ARM 构建闭环 + 可靠性 + USB 身份，2026-11-06）
+23. 新增顶层 Makefile、Dockerfile、scripts/build_arm.sh、.github/workflows/ci.yml：
+    无 CubeIDE 的 arm-none-eabi-gcc 构建，实际链接通过并输出 elf/hex/map。
+24. Source/Bsp/watchdog.c/.h：寄存器级 IWDG（LSI 32 kHz、/32、RLR=4999、
+    5 s），默认开启，JUXI_IWDG_ENABLE/IWDG=0 可编译期关闭；只在
+    StartDefaultTask 且 canrxTask 心跳新鲜时喂狗。
+25. Source/Bsp/device_info.c/.h：启动时先读后清 RCC->CSR，复位原因保存到
+    .noinit；0x8A 设备信息（复位原因/IWDG/版本/heap/栈/uptime）。
+26. Source/Bsp/can.c/.h：can_init()/can_enable() 检查 OS/HAL 返回值，失败
+    置 ERR_PERIPHINIT 并返回 -1，不再 while(1)；新增任务/对象 NULL 检查、
+    canrx 栈查询、IWDG 启动。
+27. Source/App/slcan_bin.c/.h、slcan_bulk.c/.h：新增 0x0A/0x8A 设备信息
+    编解码、复位原因位掩码映射、0x07 event=14。
+28. Source/USB_Device/App/usbd_cdc_if.c/.h：设备信息分发、初始化失败补发
+    0x07 event=14、cdc_task_init() 返回值检查、usbrx 栈查询。
+29. Source/App/slcan.c：'O' 传播 can_enable() 失败；'V' 在错误寄存器非 0
+    时追加 ERR=xxxxxxxx。
+30. Source/Core/Src/main.c：device_info_init() 前置、IWDG service、
+    cdc_task_init()/can_init() 失败处理。
+31. Source/Core/Inc/FreeRTOSConfig.h：configTOTAL_HEAP_SIZE 20480 -> 19456，
+    解决新增功能后的目标链接 RAM 溢出 296 B。
+32. Source/STM32G431CBTX_FLASH.ld：新增 .noinit (NOLOAD) 段。
+33. Source/USB_Device/App/usbd_desc.c/.h：USB_VID/USB_PID/USB_MANUFACTURER/
+    USB_PRODUCT 宏化；USB_IDENTITY_PRODUCT 双模式；序列号改为 UID96
+    （compat 保留 B2 前缀）。
+34. 新增 firmware/USB_DRIVER/juxi_usb2canfd.inf（Windows CDC INF 模板，
+    占位 VID/PID，不含签名证书）。
+35. 新增 docs/10-构建与量产配置.md；更新 README、firmware/README、docs/06/08、
+    tests/README、tools/juxi_canfd.py 与 host 测试。
 
 第三方组件
 ----------

@@ -740,7 +740,7 @@ static void test_phase4_records(void)
     uint8_t record[64];
     uint8_t stream[128];
 
-    printf("case: phase 4 records (0x08/0x09/0x87) framing\n");
+    printf("case: phase 4/7 records (0x08/0x09/0x0A/0x87) framing\n");
 
     for (unsigned p = 0; p < 2U; p++)
     {
@@ -767,6 +767,22 @@ static void test_phase4_records(void)
                       slcan_bulk_record_ptr(), slcan_bulk_record_length(),
                       proto),
                   SLCAN_BIN_OK, "bus stats query decodable");
+
+        /* 0x0A 设备信息查询 */
+        slcan_bulk_init();
+        len = slcan_bin_encode_device_info_request(record, sizeof(record),
+                                                   proto);
+        check(len > 0, "device info query encode");
+        count = feed_stream(record, (size_t)len, NULL, 0);
+        check_i32(count, 1, "device info query yields one record");
+        check(slcan_bulk_record_type() == SLCAN_BIN_TYPE_DEVICE_INFO,
+              "device info query type");
+        check(slcan_bulk_record_length() == (size_t)(2 + crc),
+              "device info query record length");
+        check_i32(slcan_bin_decode_device_info_request(
+                      slcan_bulk_record_ptr(), slcan_bulk_record_length(),
+                      proto),
+                  SLCAN_BIN_OK, "device info query decodable");
 
         /* 0x09 时间同步请求（固定 4 B host_ms） */
         slcan_bulk_init();
@@ -819,12 +835,17 @@ static void test_phase4_records(void)
         check(slcan_bulk_last_error() == SLCAN_BIN_ERRC_TYPE,
               "0x07 rejection code is type");
 
-        /* 三种新记录连续出现在同一流中 */
+        /* 四种新记录连续出现在同一流中 */
         slcan_bulk_init();
         len = slcan_bin_encode_bus_stats_request(&stream[offset],
                                                  sizeof(stream) - offset,
                                                  proto);
         check(len > 0, "stream bus stats encode");
+        offset += (size_t)len;
+        len = slcan_bin_encode_device_info_request(&stream[offset],
+                                                   sizeof(stream) - offset,
+                                                   proto);
+        check(len > 0, "stream device info encode");
         offset += (size_t)len;
         len = slcan_bin_encode_timesync_request(&stream[offset],
                                                 sizeof(stream) - offset,
@@ -838,7 +859,7 @@ static void test_phase4_records(void)
         offset += (size_t)len;
 
         count = feed_stream(stream, offset, NULL, 0);
-        check_i32(count, 3, "phase 4 records in one stream");
+        check_i32(count, 4, "phase 4 records in one stream");
         check(!slcan_bulk_has_partial(), "phase 4 stream ends clean");
     }
 
@@ -952,6 +973,17 @@ static void test_fuzz_bytes(void)
                                   SLCAN_BIN_OK,
                                   "fuzz bus stats query decodable");
                     }
+                    else if (type == SLCAN_BIN_TYPE_DEVICE_INFO)
+                    {
+                        check(len_rec == 2U + ((proto == SLCAN_BIN_PROTO_V2)
+                                                   ? SLCAN_BIN_CRC_LEN
+                                                   : 0U),
+                              "fuzz device info query length");
+                        check_i32(slcan_bin_decode_device_info_request(
+                                      slcan_bulk_record_ptr(), len_rec, proto),
+                                  SLCAN_BIN_OK,
+                                  "fuzz device info query decodable");
+                    }
                     else if (type == SLCAN_BIN_TYPE_TIMESYNC)
                     {
                         slcan_bin_timesync_request_t req;
@@ -1015,7 +1047,7 @@ static void test_fuzz_valid_streams(void)
 
         for (unsigned r = 0; r < records; r++)
         {
-            uint32_t kind = rng_next() % 7U;
+            uint32_t kind = rng_next() % 8U;
 
             if (kind == 0U)
             {
@@ -1096,6 +1128,20 @@ static void test_fuzz_valid_streams(void)
                 {
                     failures++;
                     printf("FAIL: valid-stream error ack encode %d\n",
+                           (int)len);
+                    return;
+                }
+                offset += (size_t)len;
+                expected++;
+            }
+            else if (kind == 6U)
+            {
+                int32_t len = slcan_bin_encode_device_info_request(
+                    &stream[offset], sizeof(stream) - offset, proto);
+                if (len < 0)
+                {
+                    failures++;
+                    printf("FAIL: valid-stream device info encode %d\n",
                            (int)len);
                     return;
                 }

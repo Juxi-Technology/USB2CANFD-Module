@@ -112,7 +112,10 @@ uint8_t CDC_Transmit_FS(uint8_t* Buf, uint16_t Len);
 /* 返回 1 表示已成功入队，0 表示池/队列满或参数失败。 */
 int cdc_transmit(uint8_t* buf, uint16_t len);
 void cdc_task_monitor(void);
-void cdc_task_init(void);
+/* [Phase 7] 返回 0 成功，-1 表示 OS 对象/任务创建失败。 */
+int32_t cdc_task_init(void);
+/* usbrxTask 剩余栈字节数；句柄未创建时返回 0。 */
+uint32_t cdc_get_usbrx_stack_free(void);
 /* USER CODE END EXPORTED_FUNCTIONS */
 
 /**

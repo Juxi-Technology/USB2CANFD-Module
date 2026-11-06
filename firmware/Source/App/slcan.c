@@ -22,6 +22,9 @@ static uint8_t is_enhance_mode_on = 0;
 // [Phase 6] 'E' 响应缓冲改为静态：slcan_parse_str() 只在 usbrxTask 上下文
 // 调用，512 B 栈上不再需要 64 B 局部数组（-fstack-usage 原帧 104 B）。
 static char slcan_errstr[64];
+// [Phase 7] V 正常路径保持原字符串（cangaroo 兼容）；只有错误寄存器非 0
+// 时才追加 " ERR=xxxxxxxx"，让初始化/HAL 失败在 V 响应中可见。
+static char slcan_version[48];
 
 // FIXME: Pressing enter repeats the previous TX
 void slcan_init(void)
@@ -164,9 +167,16 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 			return SLCAN_ERROR;
 
 		if (buf[0] == 'O')
-			can_enable();
+		{
+			// [Phase 7] can_enable() 现在返回失败；初始化失败时回 BEL，
+			// 不再让主机误以为通道已打开。
+			if (can_enable() != 0)
+				return SLCAN_ERROR;
+		}
 		else
+		{
 			can_disable();
+		}
 
 		return SLCAN_OK;
 	}
@@ -463,7 +473,18 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 		if (len == 1)
 		{
 			// Report firmware version and remote
-			cdc_transmit((uint8_t *)fw_id, strlen(fw_id));
+			if (error_reg() == 0U)
+			{
+				cdc_transmit((uint8_t *)fw_id, strlen(fw_id));
+			}
+			else
+			{
+				snprintf(slcan_version, sizeof(slcan_version),
+				         "WeAct Studio V1.0.0.0 ERR=%08X\r",
+				         (unsigned int)error_reg());
+				cdc_transmit((uint8_t *)slcan_version,
+				             strlen(slcan_version));
+			}
 			return_value = SLCAN_OK_NOT_RESPONSE;
 		}
 		else

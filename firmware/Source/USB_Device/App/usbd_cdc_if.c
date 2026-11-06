@@ -26,6 +26,7 @@
 #include "slcan_bin.h"
 #include "slcan_bulk.h"
 #include "can.h"
+#include "device_info.h"
 #include "error.h"
 #include "system.h"
 #include "config.h"
@@ -104,6 +105,14 @@ static slcan_bin_timesync_request_t bulk_timesync_request;
 static slcan_bin_timesync_response_t bulk_timesync_response;
 static uint8_t bulk_timesync_buf[SLCAN_BIN_TIMESYNC_RESPONSE_WIRE_LEN +
                                  SLCAN_BIN_CRC_LEN];
+
+/* [Phase 7] 0x8A 设备信息：同样放静态存储，避免占 usbrxTask 栈。 */
+static slcan_bin_device_info_t bulk_device_info;
+static uint8_t bulk_device_info_buf[SLCAN_BIN_DEVICE_INFO_WIRE_LEN +
+                                    SLCAN_BIN_CRC_LEN];
+/* 进入批量模式时补报的 0x07 event=14（INIT_FAILURE）。 */
+static uint8_t bulk_init_error_buf[SLCAN_BIN_ERR_EVENT_WIRE_LEN +
+                                   SLCAN_BIN_CRC_LEN];
 
 /* 半帧停滞多久后丢弃并回 0x84（仅在半帧未完成时生效） */
 #define SLCAN_BULK_TIMEOUT_MS 100U
@@ -227,7 +236,7 @@ static int8_t CDC_Receive_FS(uint8_t* pbuf, uint32_t *Len);
 static int8_t CDC_TransmitCplt_FS(uint8_t *pbuf, uint32_t *Len, uint8_t epnum);
 
 /* USER CODE BEGIN PRIVATE_FUNCTIONS_DECLARATION */
-void cdc_task_init(void)
+int32_t cdc_task_init(void)
 {
   usb_tx_Queue = xQueueCreate(32, sizeof(uint32_t));
   usb_rx_Queue = xQueueCreate(32, sizeof(usb_rx_msg_buf_t));
@@ -238,11 +247,21 @@ void cdc_task_init(void)
   usb_tx_lock_Semaphore = osSemaphoreNew(1U, 1U, NULL);
   usb_rx_full_lock_Semaphore = osSemaphoreNew(1U, 0U, NULL);
 
+  // [Phase 7] 任一 OS 对象创建失败都不要继续：CDC_Receive_FS() 在中断里
+  // 直接使用这些队列/池，NULL 会触发 FreeRTOS assert 或空指针写。
+  if ((usb_tx_Queue == NULL) || (usb_rx_Queue == NULL) ||
+      (usb_tx_msg_MemPool == NULL) || (usb_rx_msg_MemPool == NULL) ||
+      (usb_tx_lock_Semaphore == NULL) || (usb_rx_full_lock_Semaphore == NULL))
+    return -1;
+
   usbtxTaskHandle = osThreadNew(usbtxTask, NULL, &usbtxTask_attributes);
   usbrxTaskHandle = osThreadNew(usbrxTask, NULL, &usbrxTask_attributes);
+  if ((usbtxTaskHandle == NULL) || (usbrxTaskHandle == NULL))
+    return -1;
 
   slcan_bulk_init(); // [Phase 2] 批量状态机从 ASCII/空闲状态开始
   slcan_init();
+  return 0;
 }
 /* USER CODE END PRIVATE_FUNCTIONS_DECLARATION */
 
@@ -798,6 +817,51 @@ static void bulk_handle_timesync(void)
         cdc_transmit(bulk_timesync_buf, (uint16_t)len);
 }
 
+static void bulk_handle_device_info(void)
+{
+    const uint8_t *record = slcan_bulk_record_ptr();
+    size_t record_len = slcan_bulk_record_length();
+    int32_t rc;
+    int32_t len;
+
+    rc = slcan_bin_decode_device_info_request(record, record_len, bulk_proto);
+    if (rc < 0)
+    {
+        bulk_send_error(slcan_bin_error_code(rc));
+        return;
+    }
+
+    device_info_fill(&bulk_device_info);
+    len = slcan_bin_encode_device_info(bulk_device_info_buf,
+                                       sizeof(bulk_device_info_buf),
+                                       &bulk_device_info, bulk_proto);
+    if (len > 0)
+        cdc_transmit(bulk_device_info_buf, (uint16_t)len);
+}
+
+/* [Phase 7] 如果启动阶段 can_init()/can_enable() 失败，进入批量模式后
+ * 补发一条 0x07 event=14。错误寄存器同时可通过 ASCII 'V' 查看。 */
+static void bulk_send_init_error(void)
+{
+    slcan_bin_error_event_t event;
+    int32_t len;
+
+    if (!error_occurred(ERR_PERIPHINIT))
+        return;
+
+    event.event = SLCAN_BIN_ERR_EVT_INIT_FAILURE;
+    event.bus_state = SLCAN_BIN_BUS_STATE_UNKNOWN;
+    event.tec = 0U;
+    event.rec = 0U;
+    event.timestamp = HAL_GetTick();
+
+    len = slcan_bin_encode_error_event(bulk_init_error_buf,
+                                       sizeof(bulk_init_error_buf), &event,
+                                       bulk_proto);
+    if (len > 0)
+        cdc_transmit(bulk_init_error_buf, (uint16_t)len);
+}
+
 static void bulk_enter(uint8_t proto)
 {
     uint8_t ack[2 + 1 + 1 + SLCAN_BIN_CRC_LEN];
@@ -818,6 +882,10 @@ static void bulk_enter(uint8_t proto)
     len = slcan_bin_encode_enter(ack, sizeof(ack), proto, 0U);
     if (len > 0)
         cdc_transmit(ack, (uint16_t)len);
+
+    // [Phase 7] 启动阶段初始化失败时，主机进入批量模式后立即能看到
+    // 一条 0x07 event=14；正常设备不会发这条记录。
+    bulk_send_init_error();
 }
 
 static void bulk_exit(void)
@@ -862,6 +930,9 @@ static void bulk_handle_event(slcan_bulk_event_t evt)
             break;
         case SLCAN_BIN_TYPE_TIMESYNC:
             bulk_handle_timesync();
+            break;
+        case SLCAN_BIN_TYPE_DEVICE_INFO:
+            bulk_handle_device_info();
             break;
         case SLCAN_BIN_TYPE_ERR_ACK:
             // [Phase 4] 主机可选确认，当前仅消费不回复。
@@ -1174,6 +1245,14 @@ void cdc_task_monitor(void)
   usb_rx_msg_MemPool_space = osMemoryPoolGetSpace(usb_rx_msg_MemPool);
   usbrxTask_space = osThreadGetStackSpace(usbrxTaskHandle);
   usbtxTask_space = osThreadGetStackSpace(usbtxTaskHandle);
+}
+
+uint32_t cdc_get_usbrx_stack_free(void)
+{
+  if (usbrxTaskHandle == NULL)
+    return 0U;
+
+  return osThreadGetStackSpace(usbrxTaskHandle);
 }
 
 // Enqueue data for transmission over USB CDC to host

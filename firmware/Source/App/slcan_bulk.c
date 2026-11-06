@@ -272,6 +272,12 @@ slcan_bulk_event_t slcan_bulk_feed(uint8_t b)
                 return bulk_fail(SLCAN_BIN_ERRC_CAPACITY, b);
             return bulk_begin_crc(SLCAN_BULK_EVT_RECORD_READY);
         }
+        if (b == SLCAN_BIN_TYPE_DEVICE_INFO)
+        {
+            if (!bulk_append(b))
+                return bulk_fail(SLCAN_BIN_ERRC_CAPACITY, b);
+            return bulk_begin_crc(SLCAN_BULK_EVT_RECORD_READY);
+        }
         if (b == SLCAN_BIN_TYPE_TIMESYNC)
         {
             if (!bulk_append(b))

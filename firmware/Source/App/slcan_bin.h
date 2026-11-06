@@ -94,6 +94,15 @@ extern "C"
  *   device_tick 是扩展后的 FDCAN 硬件时间戳（标称位时间为单位，OFF_BUS 时为 0）；
  *   device_ms 是 HAL_GetTick()。主机用 NTP 风格估算 offset，见 docs/06 §3.15。
  *
+ * 0x0A 设备信息查询（主机 -> 设备）：0x55 0x0A [+crc16]，无负载。
+ * 0x8A 设备信息响应（设备 -> 主机）：0x55 0x8A +
+ *   reset_cause u8 + iwdg_enabled u8 + fw_version[8] +
+ *   heap_free u32 + heap_min u32 + stack_canrx u32 + stack_usbrx u32 +
+ *   uptime_ms u32 [+crc16]，固定 32/34 字节，见 docs/06 §3.16。
+ *   fw_version 为 ASCII，NUL 填充，不保证以 NUL 结尾。
+ *   reset_cause 是 RCC_CSR 复位标志的位掩码（SLCAN_BIN_RESET_CAUSE_*）；
+ *   stack_canrx/stack_usbrx 是 osThreadGetStackSpace() 的剩余字节数。
+ *
  * flags 位定义：
  *   bit0 EXT   扩展 29 位 ID；0 表示标准 11 位 ID
  *   bit1 FD    CAN FD 帧
@@ -125,6 +134,7 @@ extern "C"
 #define SLCAN_BIN_TYPE_ERR_EVENT 0x07U
 #define SLCAN_BIN_TYPE_BUS_STATS_QUERY 0x08U
 #define SLCAN_BIN_TYPE_TIMESYNC 0x09U
+#define SLCAN_BIN_TYPE_DEVICE_INFO 0x0AU
 #define SLCAN_BIN_TYPE_EXIT 0x7FU
 #define SLCAN_BIN_TYPE_TX_DONE 0x82U
 #define SLCAN_BIN_TYPE_STATS_RESPONSE 0x83U
@@ -134,6 +144,7 @@ extern "C"
 #define SLCAN_BIN_TYPE_ERR_ACK 0x87U
 #define SLCAN_BIN_TYPE_BUS_STATS_RESPONSE 0x88U
 #define SLCAN_BIN_TYPE_TIMESYNC_RESPONSE 0x89U
+#define SLCAN_BIN_TYPE_DEVICE_INFO_RESPONSE 0x8AU
 
 #define SLCAN_BIN_FLAG_EXT 0x01U
 #define SLCAN_BIN_FLAG_FD 0x02U
@@ -260,6 +271,7 @@ typedef struct
 #define SLCAN_BIN_ERR_EVT_BUS_OFF 11U
 #define SLCAN_BIN_ERR_EVT_RAM_ACCESS 12U
 #define SLCAN_BIN_ERR_EVT_OTHER 13U
+#define SLCAN_BIN_ERR_EVT_INIT_FAILURE 14U /* can_init/can_enable 初始化失败 */
 
 /* 错误事件/总线统计中的 CAN 总线状态（不是通道 ON_BUS/OFF_BUS） */
 #define SLCAN_BIN_BUS_STATE_ACTIVE 0U
@@ -273,6 +285,7 @@ typedef struct
 #define SLCAN_BIN_BUS_STATS_WIRE_LEN 62U
 #define SLCAN_BIN_TIMESYNC_REQUEST_WIRE_LEN 6U
 #define SLCAN_BIN_TIMESYNC_RESPONSE_WIRE_LEN 14U
+#define SLCAN_BIN_DEVICE_INFO_WIRE_LEN 32U
 
 typedef struct
 {
@@ -323,6 +336,33 @@ typedef struct
     uint32_t device_ms;     /* HAL_GetTick() */
     uint32_t host_ms_echo;  /* 回显请求中的 host_ms */
 } slcan_bin_timesync_response_t;
+
+/*
+ * 0x8A reset_cause 位掩码。一个字节容纳 RCC_CSR 的全部复位标志；
+ * 同时置位多个标志时按位保留，主机可显示全部原因。
+ * 典型上电是 PIN|BOR，IWDG 复位通常只有 IWDG。
+ */
+#define SLCAN_BIN_RESET_CAUSE_PIN 0x01U         /* RCC_CSR_PINRSTF */
+#define SLCAN_BIN_RESET_CAUSE_BOR 0x02U         /* RCC_CSR_BORRSTF */
+#define SLCAN_BIN_RESET_CAUSE_SOFTWARE 0x04U    /* RCC_CSR_SFTRSTF */
+#define SLCAN_BIN_RESET_CAUSE_IWDG 0x08U        /* RCC_CSR_IWDGRSTF */
+#define SLCAN_BIN_RESET_CAUSE_WWDG 0x10U        /* RCC_CSR_WWDGRSTF */
+#define SLCAN_BIN_RESET_CAUSE_LOW_POWER 0x20U   /* RCC_CSR_LPWRRSTF */
+#define SLCAN_BIN_RESET_CAUSE_OPTION_BYTE 0x40U /* RCC_CSR_OBLRSTF */
+#define SLCAN_BIN_RESET_CAUSE_UNKNOWN 0x80U     /* 无任何标志置位 */
+
+/* 0x0A / 0x8A 设备信息。字段顺序即线格式顺序。 */
+typedef struct
+{
+    uint8_t reset_cause;    /* SLCAN_BIN_RESET_CAUSE_* 位掩码 */
+    uint8_t iwdg_enabled;   /* 1 = IWDG 已启动 */
+    uint8_t fw_version[8];  /* ASCII，NUL 填充 */
+    uint32_t heap_free;     /* xPortGetFreeHeapSize() */
+    uint32_t heap_min;      /* xPortGetMinimumEverFreeHeapSize() */
+    uint32_t stack_canrx;   /* canrxTask 剩余栈字节数 */
+    uint32_t stack_usbrx;   /* usbrxTask 剩余栈字节数 */
+    uint32_t uptime_ms;     /* HAL_GetTick() */
+} slcan_bin_device_info_t;
 
 /* CRC-16/CCITT-FALSE；data 为 NULL 或 len 为 0 时返回 init 值 0xFFFF。 */
 uint16_t slcan_bin_crc16_ccitt_false(const uint8_t *data, size_t len);
@@ -478,6 +518,30 @@ int32_t slcan_bin_encode_timesync_response(
 int32_t slcan_bin_decode_timesync_response(
     const uint8_t *in, size_t in_len, slcan_bin_timesync_response_t *response,
     uint8_t proto);
+
+/* 0x0A 设备信息查询：编码长度 2（v1）/ 4（v2）。 */
+int32_t slcan_bin_encode_device_info_request(uint8_t *out, size_t out_cap,
+                                             uint8_t proto);
+int32_t slcan_bin_decode_device_info_request(const uint8_t *in, size_t in_len,
+                                             uint8_t proto);
+
+/* 0x8A 设备信息响应：编码长度 32（v1）/ 34（v2）。 */
+int32_t slcan_bin_encode_device_info(uint8_t *out, size_t out_cap,
+                                     const slcan_bin_device_info_t *info,
+                                     uint8_t proto);
+int32_t slcan_bin_decode_device_info(const uint8_t *in, size_t in_len,
+                                     slcan_bin_device_info_t *info,
+                                     uint8_t proto);
+
+/*
+ * 复位原因映射（纯逻辑，host 可测）。
+ * slcan_bin_reset_cause_primary() 按 IWDG > WWDG > 软件 > 低功耗 > BOR >
+ * PIN > 选项字节 > UNKNOWN 的优先级返回单个 SLCAN_BIN_RESET_CAUSE_* 位；
+ * 掩码为 0 返回 UNKNOWN。slcan_bin_reset_cause_name() 用于显示：
+ * 单一位返回具体名称，多个位返回 "multiple"，0 返回 "unknown"。
+ */
+uint8_t slcan_bin_reset_cause_primary(uint8_t cause_mask);
+const char *slcan_bin_reset_cause_name(uint8_t cause_mask);
 
 /*
  * 自动波特率候选选择：返回第一个 detected[i] != 0 的索引；
