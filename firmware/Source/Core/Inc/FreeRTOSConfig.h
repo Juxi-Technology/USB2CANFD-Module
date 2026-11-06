@@ -64,6 +64,18 @@
 #define configSUPPORT_DYNAMIC_ALLOCATION         1
 #define configUSE_IDLE_HOOK                      0
 #define configUSE_TICK_HOOK                      0
+/* [Phase 15] 未定义 -> 2（原默认值 0）。
+ *
+ * 方法 2 在每次任务切换时检查任务栈底最后 20 B 的 0xA5 填充图案；一旦
+ * 被破坏就调用 vApplicationStackOverflowHook()（Core/Src/main.c），把
+ * 任务名/标记写入 .noinit 后 NVIC_SystemReset()。方法 1（仅检查 SP 是否
+ * 越界）会漏掉“SP 尚在块内但已写穿栈底”的情况，因此用 2。
+ *
+ * 注意：这是任务切换时的软件检测，不是即时硬件保护；最坏情况下溢出
+ * 可能先破坏 heap 再被检测到。代价是任务栈创建时填 0xA5 及每次切换的
+ * 少量比较，Flash/时间开销可忽略，RAM 不增加。
+ */
+#define configCHECK_FOR_STACK_OVERFLOW           2
 #define configCPU_CLOCK_HZ                       ( SystemCoreClock )
 #define configTICK_RATE_HZ                       ((TickType_t)1000)
 /* [Phase 12] 曾评估 56 -> 40（pxReadyTasksLists 可省 16*20 = 320 B），

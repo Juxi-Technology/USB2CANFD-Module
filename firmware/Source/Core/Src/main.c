@@ -31,6 +31,9 @@
 #include "usb_device.h"
 #include "usbd_cdc_if.h"
 #include "watchdog.h"
+
+#include "FreeRTOS.h"
+#include "task.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -63,7 +66,11 @@ osThreadId_t ledrdyTaskHandle;
 const osThreadAttr_t ledrdyTask_attributes = {
     .name = "ledrdyTask",
     .priority = (osPriority_t)osPriorityNormal,
-    .stack_size = 128 * 1};
+    // [Phase 15] P0-01: 128 B -> 512 B。
+    // -fstack-usage + Cortex-M4F 上下文静态计算：osThreadFlagsWait ->
+    // xTaskNotifyWait 链约 104 B，任务切换再加 64 B 异常帧，128 B 栈
+    // 在首次阻塞时即越过栈块。512 B 留出约 336 B 余量。
+    .stack_size = 128 * 4};
 void ledrdyTask(void *argument);
 /* USER CODE END PV */
 
@@ -78,6 +85,24 @@ void StartDefaultTask(void *argument);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+/*
+ * [Phase 15] 栈溢出现场记录。
+ *
+ * configCHECK_FOR_STACK_OVERFLOW=2 在任务切换时发现栈底 0xA5 填充被破坏
+ * 后调用 vApplicationStackOverflowHook()。hook 先把任务名和标记写入
+ * .noinit（启动代码不清该段），再 NVIC_SystemReset()；复位后调试器可读
+ * g_stack_overflow_magic/g_stack_overflow_task，0x8A 的 reset_cause 会
+ * 显示 software reset（NVIC_SystemReset 置 SFTRSTF）。
+ *
+ * 与 device_info 的 .noinit 相同的限制：掉电后内容随机，靠 32 位 magic
+ * 区分（误判概率 2^-32）；hook 不调用任何函数，避免在已溢出的栈上再
+ * 增加调用帧。
+ */
+#define STACK_OVERFLOW_MAGIC 0x53544F56UL /* "STOV" */
+__attribute__((section(".noinit"))) volatile uint32_t g_stack_overflow_magic;
+__attribute__((section(".noinit"))) volatile char
+    g_stack_overflow_task[configMAX_TASK_NAME_LEN];
 
 /* USER CODE END 0 */
 
@@ -276,6 +301,42 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+/*
+ * [Phase 15] configCHECK_FOR_STACK_OVERFLOW=2 的溢出钩子。
+ *
+ * 运行上下文：FreeRTOS 在 PendSV/vTaskSwitchContext 内调用本函数，此时
+ * 中断关闭且任务栈已经越界。这里只做两件事：复制任务名到 .noinit、
+ * 写 magic，然后调用 NVIC_SystemReset()；不调用 FreeRTOS/newlib API、
+ * 不打印、不额外死循环。NVIC_SystemReset() 自身在写 AIRCR 后自旋等待
+ * 复位，这是 CMSIS 的实现，不是本 hook 的忙等。
+ */
+void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
+{
+  uint32_t i;
+
+  (void)xTask;
+
+  if (pcTaskName != NULL)
+  {
+    for (i = 0U;
+         (i < (uint32_t)(configMAX_TASK_NAME_LEN - 1)) &&
+         (pcTaskName[i] != '\0');
+         i++)
+    {
+      g_stack_overflow_task[i] = pcTaskName[i];
+    }
+    g_stack_overflow_task[i] = '\0';
+  }
+  else
+  {
+    g_stack_overflow_task[0] = '\0';
+  }
+
+  /* magic 最后写：名字未写完时不会被误判为一次完整记录。 */
+  g_stack_overflow_magic = STACK_OVERFLOW_MAGIC;
+  NVIC_SystemReset();
+}
+
 void ledrdyTask(void *argument)
 {
   uint32_t tick, tick_now;

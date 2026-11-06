@@ -14,6 +14,9 @@ typedef enum _error_t
 	ERR_FULLBUF_USBRX,
 	ERR_FULLBUF_USBTX,
 	ERR_NULLBUF_USBTX,
+	// [Phase 15] usbrxTask 的 pvPortMalloc() 失败（堆耗尽/碎片）。
+	// 追加在末尾，保持已有错误位不变。
+	ERR_NULLBUF_USBRX,
 	ERR_MAX
 } error_t;
 

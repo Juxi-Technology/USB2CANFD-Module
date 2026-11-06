@@ -7,12 +7,18 @@
 > （Ubuntu 22.04 + arm-none-eabi-gcc 10.3.1，`-O2 -g3`）；host 测试用
 > Apple clang + ASan/UBSan。
 > 方式：全部内联完成；未使用 workflow/子 agent/后台任务；未修改
-> `reference/`；未修改固件代码。
+> `reference/`；本报告主体未修改固件代码（Phase 15 修复见 §9）。
 >
-> **结论先行：当前固件不能上板，更不能出货。** 静态栈分析发现
+> **结论先行（Phase 14 评估时）：当前固件不能上板，更不能出货。** 静态栈分析发现
 > `ledrdyTask` 的 128 B 栈在首次阻塞时必然越过任务栈块边界（P0，见
 > §5.3），会破坏 FreeRTOS heap。host 测试与 ARM 构建全部通过，只证明
 > “编解码逻辑和目标构建正确”，不证明运行时正确。
+>
+> **Phase 15 更新（2026-11-06）**：P0-01/P1-01 已按本报告建议在源码
+> 修复（ledrdy 512 B、usbrx 1024 B），并启用
+> `configCHECK_FOR_STACK_OVERFLOW=2` + 溢出 hook；P1-02 的两处
+> `pvPortMalloc` 已判空。**仍未上板**，在完成 §6.4 HIL 前，
+> “不能上板/不能出货”的结论仍然成立。修复细节与静态复核见 §9。
 >
 > 标签与置信度：`[KNOWN]` 训练/规范/源码事实；`[COMPUTED]` 本次计算或
 > 实测；`[INFERRED]` 推断；`[未上板]/[未实测]` 明确未验证。置信度：
@@ -28,9 +34,10 @@
 | 能否出货 | **不能** | P0；VID/PID 占位；SLA0044/GPL 未确认；无 HIL `[KNOWN，高]` |
 | ARM 构建 | product/compat 均通过；Flash 使用 41.66%/41.68%；静态 RAM 85.62%/85.64% | 本次 Docker 实测 `[COMPUTED，高]` |
 | host 测试 | 5 个 C 测试 + 4 个 Python 自测 + C 例程全部 PASS | 本次实测 `[COMPUTED，高]` |
-| 最大风险 | `ledrdyTask` 128 B 栈 → 首次阻塞即堆越界（P0） | `.su` + 反汇编静态计算 `[COMPUTED，高；未上板]` |
-| 第二风险 | `usbrxTask` 512 B 栈在 `E`/`V(error)` 的 newlib-nano `snprintf` 链上约 492 B，叠加 64 B 上下文帧后 556 B > 504 B 可用 | `.su` + 反汇编 `[COMPUTED，高；未上板]` |
-| 内存 | FreeRTOS heap 19456 B，静态估算需求 16872 B，余量 2576 B（13.2%） | `docs/12 §8.3`，未实测 `[COMPUTED，中高；未上板]` |
+| 最大风险（Phase 14） | `ledrdyTask` 128 B 栈 → 首次阻塞即堆越界（P0）；**Phase 15 已修复为 512 B，待上板** | `.su` + 反汇编静态计算 `[COMPUTED，高；未上板]` |
+| 第二风险（Phase 14） | `usbrxTask` 512 B 栈在 `E`/`V(error)` 的 newlib-nano `snprintf` 链上约 492 B，叠加 64 B 上下文帧后 556 B > 504 B 可用；**Phase 15 已修复为 1024 B，待上板** | `.su` + 反汇编 `[COMPUTED，高；未上板]` |
+| Phase 15 修复 | ledrdy 512 B、usbrx 1024 B、`configCHECK_FOR_STACK_OVERFLOW=2` + hook、两处 `pvPortMalloc` 判空；静态栈余量约 336/448 B | §9 `[COMPUTED，高；未上板]` |
+| 内存（Phase 15） | FreeRTOS heap 19456 B，静态估算需求 17768 B，余量 1680 B（8.6%）；heap 大小未改 | `docs/12 §8.3/§10`，未实测 `[COMPUTED，中高；未上板]` |
 | 测试覆盖 | `slcan_bin`/`slcan_bulk` 真实实现覆盖好；USB 解析器、`can.c`、watchdog、device_info 无真实集成测试 | `[KNOWN，高]` |
 | 合规 | GPL-3.0 文件齐全；NOTICE 修改列表停在 Phase 10；VID/PID 为不可用占位 | `[KNOWN，高]` |
 
@@ -218,7 +225,7 @@
 | 栈溢出检测 | 未定义 `configCHECK_FOR_STACK_OVERFLOW`，默认 0 | `FreeRTOS.h:397-398` `[KNOWN，高]` |
 | malloc 失败钩子 | 未定义 `configUSE_MALLOC_FAILED_HOOK`，默认 0 | `FreeRTOS.h:737-738` `[KNOWN，高]` |
 | `configASSERT` | 关中断死循环；IWDG 已启动时会 5 s 复位，未启动时永久挂起 | `FreeRTOSConfig.h:203-207` `[KNOWN，高]` |
-| 任务栈（字节） | default 512、ledrdy **128**、cantx 512、canrx 512、usbtx 512、usbrx 512 | `main.c:56-66`、`can.c:443-455`、`usbd_cdc_if.c:63-79` `[KNOWN，高]` |
+| 任务栈（字节，Phase 14） | default 512、ledrdy **128→512**、cantx 512、canrx 512、usbtx 512、usbrx 512→1024 | `main.c:56-66`、`can.c:443-455`、`usbd_cdc_if.c:63-79` `[KNOWN，高]` |
 | `USBD_MAX_STR_DESC_SIZ` | 512→128；当前最长 compat product 36 B，安全；`USBD_GetString()` 无边界检查 | `usbd_conf.h:70-80` `[KNOWN，高]` |
 
 ### 2.6 品牌/USB 身份一致性
@@ -286,6 +293,9 @@ arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
 
 沿用 `docs/12 §8.3` 的 DWARF/heap_4 口径：
 
+> **口径说明**：下表是 Phase 14（ledrdy 128 B / usbrx 512 B）的估算；
+> Phase 15 栈加大后为 17768 B / 余量 1680 B，见 §9.4。
+
 | 对象 | 数量 | 实际占用 | 小计 |
 |---|---:|---:|---:|
 | 任务 TCB（`TCB_t` 92 + 头/对齐） | 6 | 104 | 624 |
@@ -297,16 +307,16 @@ arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
 | usbtx `tx_buf` / usbrx `data` | 2 | 1400 / 152 | 1552 |
 | **合计** | | | **16872** |
 
-- 可用初值 19456 − 8 = 19448 B；余量 **2576 B（13.2%）**。
-  `[COMPUTED，中高；未上板]`
+- （Phase 14 口径）可用初值 19456 − 8 = 19448 B；余量
+  **2576 B（13.2%）**。`[COMPUTED，中高；未上板]`
 - 初始化阶段所有分配单调递增、无中间释放，碎片风险低；
   运行期消息池只操作预分配数组，不再进 heap。`[INFERRED，中]`
 - **未实测**：必须用 0x8A 的 `heap_free/heap_min` 验证；健康判据建议
   两者 ≥1.5–2 KB。`[未上板]`
-- 若按 §5.3/§5.4 加大任务栈（ledrdy 128→256、usbrx 512→768），
-  heap 需求增加约 384 B，余量约 2192 B；若 usbrx→1024，余量约 1936 B。
-  必要时把 `configTOTAL_HEAP_SIZE` 加到 20480（静态 RAM 余量
-  4712→3688 B），再复测。`[COMPUTED，中]`
+- **[Phase 15 已应用]** ledrdy 128→512、usbrx 512→1024，heap 需求
+  +896 B → 17768 B / 可用 19448 B，余量 **1680 B（8.6%）**。
+  未改 `configTOTAL_HEAP_SIZE`；上板读 `heap_min`，若 <1.5 KB 按
+  `docs/12 §8.6` 处理。`[COMPUTED，中高；未上板]`
 
 ### 3.4 任务栈静态分析（本次新增的关键发现）
 
@@ -343,6 +353,13 @@ arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
   叠加 492 B。`[COMPUTED]`
 - 1 kHz SysTick 或 USB ISR 在 `snprintf` 期间抢占即再加 64 B；512 B
   栈不可能长期承受。`[COMPUTED]`
+
+> **[Phase 15 复核]** 新栈下：ledrdy 512 B（链 168 B，余约 336 B）；
+> usbrx 1024 B。本次按同一 Docker 工具链重新反汇编 `libc_nano.a`，
+> newlib 帧为 `sniprintf` 128 + `_svfprintf_r` 160 + `_printf_i` 64 +
+> `_printf_common` 32，叠加 usbrxTask 88 + slcan_parse_str 32 =
+> **504 B**，加 64 B 上下文 = 568 B，余约 448 B。评估报告的 492 B
+> 略低，但结论不变：512 B 栈不足，1024 B 有余量。详见 §9。
 
 ### 3.5 构建体系差异/漂移
 
@@ -454,6 +471,12 @@ arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
 |---|---|---|---|---|---|
 | **P0-01** | `ledrdyTask` 128 B 栈不足以容纳 `osThreadFlagsWait`/`xTaskNotifyWait` 调用链 + Cortex-M4F 上下文帧；首次阻塞即越过栈块约 48 B | `main.c:63-66,290`；`.su`：16+48+40；CM4F 初始帧 68 B/可用 120 B；阻塞时 PendSV +64 B；`configCHECK_FOR_STACK_OVERFLOW=0` | FreeRTOS heap 块头/相邻块被覆盖；每次启动都可能随机 HardFault 或静默 heap 损坏；**阻断上板** | ledrdy 栈改 256–512 B；启用 `configCHECK_FOR_STACK_OVERFLOW=2`；或改成 `osDelay`/信号量等待并复核 `.su` | 修复后必须 |
 
+> **Phase 15 状态（2026-11-06）**：P0-01 **已修复（待上板）**。
+> `ledrdyTask` 栈 128→512 B；`configCHECK_FOR_STACK_OVERFLOW=2` +
+> `vApplicationStackOverflowHook()` 已实现（任务名/`STOV` magic 写
+> `.noinit` 后 `NVIC_SystemReset()`）。静态栈余量约 336 B；实机触发/
+> 复位验证见 `docs/10 §6` 第 15 项。`[COMPUTED，高；未上板]`
+
 ### 5.2 P1
 
 | ID | 问题 | 证据 | 影响 | 建议 | 上板? |
@@ -462,6 +485,16 @@ arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
 | **P1-02** | heap 需求 16872 B / 可用 19448 B 为静态估算，未上板；两块 `pvPortMalloc` 未判 NULL；无 malloc 失败钩子 | `FreeRTOSConfig.h:85`；`usbd_cdc_if.c:557,983`；`FreeRTOS.h:737-738`；`docs/12 §8.3` | 若估算偏差/碎片，`memcpy(NULL)` HardFault；USB 任务启动前失败，0x8A 也无法使用 | 上板读 `heap_free/heap_min`；加 NULL 检查 + `configUSE_MALLOC_FAILED_HOOK` | 必须 |
 | **P1-03** | USB TX 消费端 100 ms 超时清空队列；`USBD_CDC_TransmitPacket()` 返回值未检查；BUSY/FAIL 整批丢失；Phase 14 的 ACK 重试只保证入队，不保证送达 | `usbd_cdc_if.c:563-611`；`docs/04` Phase 14 残余；`docs/07 §5.3` 的“不会静默丢失”需收窄 | host 暂停读取/USB 拥塞时丢 ACK、RX、响应；cangaroo 可能少 CR/丢帧 | 检查 `TransmitPacket` 返回值；BUSY 时保留队列/重试；增加消费端丢弃计数；HIL 主机暂停读取测试 | 必须 |
 | **P1-04** | USB ISR 的 `CDC_DeInit_FS()` 复位非 volatile 解析/bulk 状态；`bulk_enter()` 的 `can_bulk_mode`/`bulk_mode_active` 两步写可被 ISR 插入，造成模式不一致 | `usbd_cdc_if.c:122-133,309-330,866-890,972-1240`；`slcan_bulk.c:25-41`；F-31 仍开 | 断链/重枚举边界可能解析错位；极端时 USB 侧 bulk、CAN 侧 ASCII，ASCII 命令被忽略到 0x7F/重插 | ISR 只置 `deinit_pending`，由 usbrxTask 在任务上下文复位；或用临界区/原子状态机 | 必须（HIL 热插拔） |
+
+> **Phase 15 状态（2026-11-06）**：
+> - P1-01 **已修复（待上板）**：usbrxTask 栈 512→1024 B；本次重新统计
+>   snprintf 链 504 B + 64 B 上下文 = 568 B，静态余量约 448 B。
+> - P1-02 **部分修复**：两处 `pvPortMalloc`（`tx_buf`、`data`）已判空，
+>   失败置 `ERR_NULLBUF_USBTX` / `ERR_NULLBUF_USBRX` 并每秒重试，
+>   不会 `memcpy(NULL)`；heap 预算更新为 17768/19448 B（余 1680 B，
+>   8.6%），但 `heap_min` **仍未实测**。`configUSE_MALLOC_FAILED_HOOK`
+>   未启用。
+> - P1-03/P1-04 不在本次范围，仍未修复。`[COMPUTED，高；未上板]`
 
 ### 5.3 P2
 
@@ -570,9 +603,9 @@ arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
 
 **不能。** 最低出货门槛（按优先级）：
 
-1. 修复 P0-01（ledrdy 栈），重跑 `.su`/反汇编复核；
-2. 修复/加固 P1-01（usbrx 栈），HIL 读 `stack_usbrx` 高水位；
-3. 上板验证 heap（`0x8A heap_free/heap_min`）、`can_init_errors==0`；
+1. ~~修复 P0-01（ledrdy 栈）~~ **Phase 15 已修复（512 B + overflow hook），待上板复核**；
+2. ~~修复/加固 P1-01（usbrx 栈）~~ **Phase 15 已修复（1024 B），待 HIL 读 `stack_usbrx` 高水位**；
+3. 上板验证 heap（`0x8A heap_free/heap_min`；Phase 15 静态余量 1680 B）、`can_init_errors==0`；
 4. 完成 §6.4 的 HIL 清单（IWDG、USB 热插拔、ACK 数=帧数、错误注入、
    持续 RX/TX、电源循环）；
 5. 解决 P1-03 的 USB 消费端丢包与 P1-04 的断链竞态；
@@ -581,14 +614,15 @@ arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
 
 ### 7.3 优先级排序的下一步（最多 8 条）
 
-1. **P0-01**：`ledrdyTask` 栈 128→256/512 B；启用
-   `configCHECK_FOR_STACK_OVERFLOW=2`；用 `.su`/反汇编复核；
-   若改栈后 heap 紧张，按 §3.3 加 `configTOTAL_HEAP_SIZE`。
-2. **P1-01**：`usbrxTask` 栈 512→768/1024 B，或把 `V`/`E` 改为
-   有界十六进制格式化；HIL 读 `stack_usbrx`，确认 ≥25% 余量。
-3. **P1-02**：上板读 0x8A `heap_free/heap_min`、`stack_canrx/usbrx`、
-   `can_get_init_errors()`；加两块 `pvPortMalloc` 的 NULL 检查与
-   `configUSE_MALLOC_FAILED_HOOK`。
+1. **P0-01（Phase 15 已完成源码修复）**：`ledrdyTask` 栈 128→512 B；
+   已启用 `configCHECK_FOR_STACK_OVERFLOW=2` + hook；`.su`/反汇编
+   复核余约 336 B。待上板复核。
+2. **P1-01（Phase 15 已完成源码修复）**：`usbrxTask` 栈 512→1024 B；
+   已重跑反汇编（链 568 B，余约 448 B）。待 HIL 读 `stack_usbrx`，
+   确认 ≥25% 余量。
+3. **P1-02（部分完成）**：两处 `pvPortMalloc` 已判空；仍须上板读
+   0x8A `heap_free/heap_min`、`stack_canrx/usbrx`、
+   `can_get_init_errors()`；`configUSE_MALLOC_FAILED_HOOK` 未启用。
 4. **P1-03**：检查 `USBD_CDC_TransmitPacket()` 返回值；BUSY/FAIL 时
    保留队列并重试；不要 100 ms 无条件清空；增加消费端丢弃计数；
    HIL“主机暂停读取 200 ms/2 s”测试。
@@ -686,8 +720,9 @@ python3 -I tools/usb_identity.py --check --strict       # exit 2（按设计）
 
 1. IWDG 实际复位时间、LSI 偏差、复位源位组合；
 2. `.noinit` 在各复位源下的保持；
-3. 0x8A 的 heap/stack 数值与 `can_get_init_errors()`；
-4. P0/P1 栈溢出的实机表现与修复后的高水位；
+3. 0x8A 的 heap/stack 数值（Phase 15 估算余量 1680 B）与
+   `can_get_init_errors()`；
+4. P0/P1 栈修复后的高水位，以及栈溢出 hook 的触发/复位/`.noinit` 现场；
 5. USB 双身份在 Windows/Linux/macOS 的枚举、COM 号、INF；
 6. cangaroo 实机兼容与 200 ms ACK 窗口；
 7. Phase 14 ACK 数=帧数、USB 拥塞重试、BEL 计数、模式切换边界；
@@ -698,10 +733,97 @@ python3 -I tools/usb_identity.py --check --strict       # exit 2（按设计）
 
 ---
 
-## 9. 规则遵守声明
+## 9. Phase 15 修复记录（2026-11-06）
 
-- 本报告未修改任何固件代码或 `reference/`；仅新增本文件并更新根
-  `README.md` 状态/索引。
+> 全部内联完成；未使用 workflow/子 agent/后台任务；未修改
+> `reference/`；**未上板**。本节只记录源码修复、静态复核、目标构建与
+> host 回归，不代表已通过 HIL。
+
+### 9.1 P0/P1 状态
+
+| ID | Phase 14 结论 | Phase 15 状态 | 证据 |
+|---|---|---|---|
+| P0-01 | ledrdyTask 128 B 栈首次阻塞即越界 | **已修复（待上板）**：栈 512 B；`configCHECK_FOR_STACK_OVERFLOW=2` + hook | `main.c`、`FreeRTOSConfig.h`；静态链 168 B，余 ~336 B |
+| P1-01 | usbrxTask 512 B 栈在 snprintf 链临界/溢出 | **已修复（待上板）**：栈 1024 B | `usbd_cdc_if.c`；静态链 568 B，余 ~448 B |
+| P1-02 | 两处 pvPortMalloc 未判空；heap 未实测 | **部分修复**：已判空 + 错误位 + 1 s 重试；heap 仍未实测 | `usbd_cdc_if.c`、`error.h`；heap 估算 17768/19448 B |
+| P1-03/P1-04 | USB 消费端丢包、DeInit 竞态 | 不在本次范围，未修复 | 见 §5.2 |
+
+### 9.2 代码改动
+
+- `Core/Src/main.c`：`ledrdyTask_attributes.stack_size` `128*1 → 128*4`
+  （128→512 B）；新增 `vApplicationStackOverflowHook()`，把任务名与
+  `0x53544F56`（"STOV"）magic 写入 `.noinit` 后 `NVIC_SystemReset()`；
+  hook 在 PendSV 上下文运行，只写内存，不调用 FreeRTOS API。
+- `Core/Inc/FreeRTOSConfig.h`：`configCHECK_FOR_STACK_OVERFLOW` 未定义
+  （默认 0）→ `2`。方法 2 在任务切换时检查栈底 20 B 的 0xA5 填充。
+- `USB_Device/App/usbd_cdc_if.c`：`usbrxTask` 栈 `128*4 → 128*8`
+  （512→1024 B）；`usbtxTask` 的 `tx_buf` 与 `usbrxTask` 的 `data`
+  两处 `pvPortMalloc` 判 NULL；失败置错误位并每秒重试，不继续
+  `memcpy`。
+- `App/error.h`：新增 `ERR_NULLBUF_USBRX`（追加在 `ERR_MAX` 前，已有
+  错误位不变）；`ERR_NULLBUF_USBTX` 原已存在，本次开始使用。
+- `Bsp/can.c`、`App/slcan.c`、`usbd_cdc_if.c` 其余
+  `osMemoryPoolAlloc`/`osMemoryPoolNew` 复核后均已判空，无需改动。
+
+### 9.3 栈静态复核
+
+本次 `-O2 -g3` ARM 构建的 `.su` 直接帧：
+
+| 任务 | 新栈 | 直接帧 | +64 B 上下文 | 静态余量 |
+|---|---:|---|---:|---:|
+| ledrdyTask | 512 | 16 + 48 + 40 = 104 | 168 | ~336 B（~67%） |
+| usbrxTask | 1024 | 88 + 32 + 128 + 160 + 64 + 32 = 504 | 568 | ~448 B（~44%） |
+
+`vApplicationStackOverflowHook` 自身 `.su` 帧为 **0 B**，hook 内不调用
+函数，避免在已溢出的栈上再增加帧。
+
+newlib 帧由同一 Docker `arm-none-eabi-gcc 10.3.1` 的 `libc_nano.a`
+反汇编 prologue 重新统计：`sniprintf` 128、`_svfprintf_r`/
+`_svfiprintf_r` 160、`_printf_i` 64、`_printf_common` 32。评估报告
+的 492 B 略低（当时按 152/52/40 计）；结论不变：512 B 栈不足，
+1024 B 有余量。若计入 `__ssputs_r`（32 B）最坏嵌套，链约 600 B，
+余量仍约 416 B。
+
+### 9.4 heap 预算
+
+- 任务栈 heap：5×520 + 1×1032 = 3632 B（原 2736 B，+896 B）。
+- 总需求：16872 → **17768 B**；可用 19448 B；余量 **1680 B（8.6%）**。
+- `configTOTAL_HEAP_SIZE` 保持 19456 B。
+- 上板读 `0x8A heap_free/heap_min`；若 `heap_min < 1.5 KB`，按
+  `docs/12 §8.6` 处理（优先 CAN TX/RX 池 16→12，约省 832 B；或恢复
+  reent/加 heap）。
+
+### 9.5 构建与回归
+
+| 身份 | text | data | bss | RAM | Flash（bin） |
+|---|---:|---:|---:|---:|---:|
+| product | 54248 | 528 | 27552 | 28080 / 32768（85.69%） | 54816 / 131072（41.82%） |
+| compat | 54284 | 532 | 27556 | 28088 / 32768（85.72%） | 54856 / 131072（41.85%） |
+
+- 相对 Phase 14：text +208/+224，bss/RAM +24，Flash +208/+224。
+  `.noinit` 12→32 B（+20），错误时间戳数组 +4 B（`ERR_MAX` 8→9）。
+- `strings` 隔离不变：product `Juxi` 7 / `WeAct` 0；compat `Juxi` 0 /
+  `WeAct` 5。
+- 全部 host 测试/工具 self-test/C 例程 PASS；`git diff --check` 通过。
+- **未上板**：栈高水位、hook 触发/复位、heap_min、`stack_usbrx`
+  仍需按 `docs/10 §6` 验证。
+
+### 9.6 残余风险
+
+- 栈溢出检测是任务切换时的软件检查，不是即时硬件保护；若溢出先
+  破坏 heap 再被检测到，hook 只能记录并复位，不能恢复数据。
+- heap 静态余量从 2576 B 降到 1680 B（8.6%）；若实测 `heap_min`
+  接近 0，按 `docs/12 §8.6` 处理。未启用
+  `configUSE_MALLOC_FAILED_HOOK`，任务/队列/池创建失败仍依赖现有
+  返回值检查与 `ERR_PERIPHINIT`。
+- P1-03/P1-04 未修复；USB 消费端丢包与 DeInit 竞态仍需 HIL。
+
+---
+
+## 10. 规则遵守声明
+
+- 本报告主体（Phase 14 评估）未修改任何固件代码或 `reference/`；
+  Phase 15 的源码修复见 §9。
 - 所有“必须上板”的结论均标注未实测；所有数值均给出构建/测试口径。
 - `[RULES I BROKE]`：无。未使用 `[GUESS]`；未把 `[FRAME]` 结论翻译成
   现实结论；未编造法规/引用。

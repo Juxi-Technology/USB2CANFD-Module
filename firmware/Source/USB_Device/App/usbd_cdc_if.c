@@ -75,7 +75,12 @@ const osThreadAttr_t usbrxTask_attributes = {
     .name = "usbrxTask",
     // [Phase 6] 同上：持续 RX 时保证主机命令仍能被及时处理。
     .priority = (osPriority_t)osPriorityAboveNormal2,
-    .stack_size = 128 * 4};
+    // [Phase 15] P1-01: 512 B -> 1024 B。
+    // E / V(error) 走 newlib-nano snprintf 链（usbrxTask -> slcan_parse_str
+    // -> sniprintf -> _svfiprintf_r -> _printf_i -> _printf_common），
+    // -fstack-usage/反汇编静态计算约 492 B，叠加 64 B 异常帧后 556 B，
+    // 已超过 512 B 栈的约 504 B 可用空间。1024 B 留出约 460 B 余量。
+    .stack_size = 128 * 8};
 void usbrxTask(void *argument);
 
 /* USER CODE BEGIN PV */
@@ -92,12 +97,12 @@ static uint32_t bulk_enter_pending_ms = 0;
 
 /*
  * TX 批次解码数组放静态存储：4 * sizeof(slcan_bin_frame_t) ≈ 304 B，
- * 而 usbrxTask 栈只有 512 B。该数组只由 usbrxTask 使用。
+ * 而 usbrxTask 栈有限（Phase 15 起 1024 B）。该数组只由 usbrxTask 使用。
  */
 static slcan_bin_frame_t bulk_tx_frames[SLCAN_BIN_MAX_BATCH];
 
-/* [Phase 4] 0x88 / 0x89 响应的静态缓冲与结构体：usbrxTask 栈只有 512 B，
- * 约 60 B 的统计结构不能放栈上。只有 usbrxTask 使用。 */
+/* [Phase 4] 0x88 / 0x89 响应的静态缓冲与结构体：usbrxTask 栈有限
+ * （Phase 15 起 1024 B），约 60 B 的统计结构不能放栈上。只有 usbrxTask 使用。 */
 static slcan_bin_bus_stats_t bulk_bus_stats;
 static uint8_t bulk_bus_stats_buf[SLCAN_BIN_BUS_STATS_WIRE_LEN +
                                   SLCAN_BIN_CRC_LEN];
@@ -555,6 +560,18 @@ void usbtxTask(void *argument)
 	
 //	uint8_t tx_buf[SLCAN_MTU*10];
 	uint8_t *tx_buf = pvPortMalloc(SLCAN_MTU*10);
+	if (tx_buf == NULL)
+	{
+		// [Phase 15] P1-02: 堆耗尽/碎片时不能继续 memcpy 到 NULL。
+		// 记录错误位后每秒重试；期间不消费 USB TX 队列，队列满时
+		// cdc_transmit() 会自行丢弃并置 ERR_FULLBUF_USBTX。
+		error_assert(ERR_NULLBUF_USBTX);
+		do
+		{
+			osDelay(1000);
+			tx_buf = pvPortMalloc(SLCAN_MTU*10);
+		} while (tx_buf == NULL);
+	}
 
 	uint32_t tx_len;
 
@@ -981,6 +998,18 @@ void usbrxTask(void *argument)
   uint16_t data_index = 0;
   uint16_t raw_length = 0;
   uint8_t *data = pvPortMalloc(SLCAN_MTU);
+  if (data == NULL)
+  {
+    // [Phase 15] P1-02: 不能把 NULL 当行缓冲使用。置错误位后每秒重试；
+    // 重试期间不消费 usb_rx_Queue，RX 池耗尽时 CDC_Receive_FS() 会
+    // 停止重新武装端点，不会崩溃或越界。
+    error_assert(ERR_NULLBUF_USBRX);
+    do
+    {
+      osDelay(1000);
+      data = pvPortMalloc(SLCAN_MTU);
+    } while (data == NULL);
+  }
   for (;;)
   {
     if (xQueueReceive(usb_rx_Queue, &usb_rx_msg, 10) == pdPASS)
