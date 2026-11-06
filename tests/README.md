@@ -101,3 +101,29 @@ enter → TX → tx_done → stats → filter → autobaud → bus_stats → tim
 - JSON Lines 的 RX/错误/总线统计字段与可序列化性。
 
 只依赖标准库，不需要 pyserial。
+
+## 5. docs/08 例程自测（不需要硬件）
+
+`docs/08-串口协议解析与例程.md` 配套的例程各自带内存假设备自测，不连接
+真实串口；C 解析器用 `-DSLCAN_EXAMPLE_MAIN` 打开 `main()`。
+
+```sh
+python3 -I examples/python/slcan_ascii_min.py --self-test
+python3 -I examples/python/bulk_binary_min.py --self-test
+cc -std=c99 -Wall -Wextra -Werror -DSLCAN_EXAMPLE_MAIN \
+  examples/c/slcan_ascii_parser.c -o /tmp/slcan_ascii_parser
+/tmp/slcan_ascii_parser
+```
+
+覆盖：
+
+- ASCII：`V/O/C/S/Y` 命令、经典/FD/RTR 帧编码、`t/T/r/R/d/D/b/B` 行解析、
+  DLC 码到字节数（含 DLC 9=12 B）、扩展 ID、BEL/ACK、hexdump；
+- 批量：CRC 已知向量、v2 进入/退出、v1 显式进入、TX 批次编码、
+  RX/TX-DONE/统计/总线统计/自动波特率/过滤器/时间同步解码、假设备完整
+  会话；
+- C：逐字节喂入、跨分片、标准/扩展、经典/FD/RTR、坏 DLC、截断行、
+  非帧文本、超长行。
+
+三个命令的最后一行都应为 `PASS`。这些自测只验证编解码与状态机，**不能
+替代实机 USB/CAN 验证**。
