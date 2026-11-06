@@ -12,6 +12,8 @@
 #include "system.h"
 #include "watchdog.h"
 
+#include <string.h>
+
 // Private variables
 #define can_handle hfdcan1
 extern FDCAN_HandleTypeDef can_handle;
@@ -99,87 +101,154 @@ static volatile uint32_t can_err_other_count = 0;
 // 错误事件编码缓冲：只由 canrxTask 使用，约 12 B
 static uint8_t can_err_bin_buf[10U + SLCAN_BIN_CRC_LEN];
 
-// [Phase 8] ASCII TX 完成 ACK 批量缓冲。
-// 上游实现每完成一帧就在 TXC ISR 里 cdc_transmit("\r")，一帧一次消息池
-// 分配 + USB TX 队列操作。现在 TXC ISR 只把 '\r' 追加到 32 B ping-pong
-// 缓冲，canrxTask 被唤醒后一次性发送；缓冲满时在 ISR 内立即冲刷，保证
-// “每帧恰好一个 CR”的字节数语义（cangaroo 依赖 ACK 计数）。
-// ping-pong 的目的：任务侧 cdc_transmit 复制缓冲时，ISR 可以继续往另一
-// 块写，不需要把 cdc_transmit 放进临界区。
-#define CAN_TX_ACK_BUF_SIZE 32U
-static uint8_t can_tx_ack_buf[2][CAN_TX_ACK_BUF_SIZE];
-static volatile uint8_t can_tx_ack_active = 0U;
-static volatile uint8_t can_tx_ack_count = 0U;
+// [Phase 14] ASCII TX 完成 ACK / 错误 BEL 改为“计数器 + 任务侧分块发送”。
+// 上游每完成一帧就在 TXC ISR 里 cdc_transmit("\r")，会从 ISR 触碰 USB
+// 消息池/队列。Phase 8 改成 32 B ping-pong 缓冲，但缓冲满时仍在 ISR 内
+// 调用 cdc_transmit，且任务侧发送失败会静默丢弃 ACK。现在 ISR 只递增
+// 计数，canrxTask 在任务上下文按 ≤64 B 块发送；失败把剩余数量加回计数，
+// 由下一次 TXC 唤醒或 50 ms 兜底重试，直到全部入队。
+//
+// 计数单位是“通知条数”，不是字节数。uint32 溢出只可能在 USB 永久停摆
+// 且持续发帧数天/数十天后发生（1 Mbps 经典 8 B 约 7.3k 帧/s，约 6.8 天
+// 回绕；125 kbps 约 55 天）；回绕只会让主机 ACK 计数变少，不会阻塞 ISR
+// 或破坏内存。
+static volatile uint32_t can_tx_ack_pending = 0U;
+static volatile uint32_t can_tx_bel_pending = 0U;
+// 清空代际：can_tx_ack_clear() 递增。在途 flush 发现代际变化后立即放弃
+// 局部余量，避免把关通道/切模式前的 ACK 带进下一次会话。uint8 回绕需要
+// 在一次 flush 期间发生 256 次 clear，实际不可能。
+static volatile uint8_t can_tx_ack_epoch = 0U;
+// 任务侧 flush 互斥：canrxTask 与 usbrxTask 的 can_set_bulk_mode() 都可能
+// 调用。另一个任务正在发送时本次直接返回，余量留待下次，不阻塞。
+static volatile uint8_t can_tx_ack_flushing = 0U;
+#define CAN_TX_ACK_CHUNK_SIZE 64U
+static uint8_t can_tx_ack_buf[CAN_TX_ACK_CHUNK_SIZE];
 
 // [Phase 8] canrxTask 唤醒信号量。RX ISR 入队成功、TXC 回调、错误事件
 // 入队成功后各释放一次；二值信号量自动合并重复释放。canrxTask 仍保留
 // 50 ms 超时，用于批量 0x82 统计刷新和丢事件兜底。
 static osSemaphoreId_t can_rx_event_Semaphore;
 
-// 追加一个 TX 完成 ACK（仅在 TXC ISR 调用）。
-static void can_tx_ack_push_isr(void)
-{
-    UBaseType_t isrm;
-    uint8_t flush_idx = 0U;
-    uint8_t flush_len = 0U;
-
-    isrm = taskENTER_CRITICAL_FROM_ISR();
-    can_tx_ack_buf[can_tx_ack_active][can_tx_ack_count++] = '\r';
-    if (can_tx_ack_count >= CAN_TX_ACK_BUF_SIZE)
-    {
-        flush_idx = can_tx_ack_active;
-        flush_len = can_tx_ack_count;
-        can_tx_ack_count = 0U;
-        can_tx_ack_active ^= 1U;
-    }
-    taskEXIT_CRITICAL_FROM_ISR(isrm);
-
-    // 缓冲满：ISR 内立即发出。此时任务不可能运行。即使之后 active 再次
-    // 回绕到该块，写入的仍然是相同字节 '\r'，并发读取的内容不会变化。
-    if (flush_len != 0U)
-        (void)cdc_transmit(can_tx_ack_buf[flush_idx], flush_len);
-}
-
-// 任务上下文：把当前缓冲一次性交给 USB TX 队列。ISR 上下文直接返回，
-// 由 can_disable()/can_set_bulk_mode() 在任务侧负责收尾。
+// 任务上下文：把待发 CR/BEL 按 ≤64 B 块交给 USB TX 队列。
+// 某次 cdc_transmit() 失败时，把本块及剩余数量加回计数后返回；全部入队
+// 成功才算完成。ISR 上下文直接返回：关通道/切模式的 ISR 路径只清空计数
+// （见 can_tx_ack_clear）。批量模式不产生 ASCII 通知，直接返回。
 static void can_tx_ack_flush(void)
 {
-    uint8_t idx;
-    uint8_t len;
+    uint32_t pending;
+    uint32_t bels;
+    uint32_t chunk;
+    uint8_t epoch;
 
     if (__get_IPSR() != 0U)
         return;
 
+    if (can_bulk_mode != 0U)
+        return;
+
     taskENTER_CRITICAL();
-    idx = can_tx_ack_active;
-    len = can_tx_ack_count;
-    if (len != 0U)
+    if (can_tx_ack_flushing != 0U)
     {
-        can_tx_ack_count = 0U;
-        can_tx_ack_active ^= 1U;
+        taskEXIT_CRITICAL();
+        return;
     }
+    can_tx_ack_flushing = 1U;
+    pending = can_tx_ack_pending;
+    can_tx_ack_pending = 0U;
+    bels = can_tx_bel_pending;
+    can_tx_bel_pending = 0U;
+    epoch = can_tx_ack_epoch;
     taskEXIT_CRITICAL();
 
-    if (len != 0U)
-        (void)cdc_transmit(can_tx_ack_buf[idx], len);
+    while (pending != 0U)
+    {
+        // 关通道/切批量模式可能发生在发送途中；在每块之前复查，最多让
+        // 已经在 cdc_transmit() 里的那一块完成，之后不再追加 ASCII 字节。
+        taskENTER_CRITICAL();
+        if ((can_tx_ack_epoch != epoch) || (can_bulk_mode != 0U))
+        {
+            taskEXIT_CRITICAL();
+            pending = 0U;
+            bels = 0U;
+            break;
+        }
+        chunk = (pending > CAN_TX_ACK_CHUNK_SIZE)
+                    ? CAN_TX_ACK_CHUNK_SIZE
+                    : pending;
+        taskEXIT_CRITICAL();
+
+        (void)memset(can_tx_ack_buf, '\r', chunk);
+        if (cdc_transmit(can_tx_ack_buf, (uint16_t)chunk) == 0)
+        {
+            // USB TX 池/队列满：本块未入队，连同剩余 CR 和全部 BEL 一起
+            // 加回；下一次唤醒重试。代际已变化说明本次余量已被 clear 丢弃。
+            taskENTER_CRITICAL();
+            if ((can_tx_ack_epoch == epoch) && (can_bulk_mode == 0U))
+            {
+                can_tx_ack_pending += pending;
+                can_tx_bel_pending += bels;
+            }
+            taskEXIT_CRITICAL();
+            pending = 0U;
+            bels = 0U;
+            break;
+        }
+
+        pending -= chunk;
+    }
+
+    while (bels != 0U)
+    {
+        taskENTER_CRITICAL();
+        if ((can_tx_ack_epoch != epoch) || (can_bulk_mode != 0U))
+        {
+            taskEXIT_CRITICAL();
+            bels = 0U;
+            break;
+        }
+        chunk = (bels > CAN_TX_ACK_CHUNK_SIZE)
+                    ? CAN_TX_ACK_CHUNK_SIZE
+                    : bels;
+        taskEXIT_CRITICAL();
+
+        (void)memset(can_tx_ack_buf, '\a', chunk);
+        if (cdc_transmit(can_tx_ack_buf, (uint16_t)chunk) == 0)
+        {
+            taskENTER_CRITICAL();
+            if ((can_tx_ack_epoch == epoch) && (can_bulk_mode == 0U))
+                can_tx_bel_pending += bels;
+            taskEXIT_CRITICAL();
+            bels = 0U;
+            break;
+        }
+
+        bels -= chunk;
+    }
+
+    taskENTER_CRITICAL();
+    can_tx_ack_flushing = 0U;
+    taskEXIT_CRITICAL();
 }
 
-// 丢弃所有待上报 ACK（关通道/断链/切换批量模式）。写操作在临界区内完成，
-// 避免与 TXC ISR 的追加形成半更新状态。
+// 丢弃所有待上报 ACK/BEL（关通道/断链/切换批量模式）。写操作在临界区内
+// 完成，避免与 TXC/错误 ISR 的递增形成半更新状态；代际递增会让在途
+// flush 放弃尚未发送的局部余量。
 static void can_tx_ack_clear(void)
 {
     if (__get_IPSR() != 0U)
     {
         UBaseType_t isrm = taskENTER_CRITICAL_FROM_ISR();
-        can_tx_ack_count = 0U;
-        can_tx_ack_active = 0U;
+        can_tx_ack_pending = 0U;
+        can_tx_bel_pending = 0U;
+        can_tx_ack_epoch++;
         taskEXIT_CRITICAL_FROM_ISR(isrm);
     }
     else
     {
         taskENTER_CRITICAL();
-        can_tx_ack_count = 0U;
-        can_tx_ack_active = 0U;
+        can_tx_ack_pending = 0U;
+        can_tx_bel_pending = 0U;
+        can_tx_ack_epoch++;
         taskEXIT_CRITICAL();
     }
 }
@@ -757,12 +826,16 @@ void can_set_bulk_mode(uint8_t on)
 {
     if (on != 0U)
     {
-        // [Phase 8] 切换前先把 ASCII 模式下已完成的 TX ACK 发完；批量模式
-        // 本身不再产生 ASCII '\r'。
+        // [Phase 14] 进入批量模式前尽力把 ASCII ACK/BEL 发完。flush 可能
+        // 因 USB TX 池/队列满或另一任务正在发送而返回；切换是显式边界，
+        // 未发出的 ASCII 通知在下面丢弃，绝不能混入二进制流。
         can_tx_ack_flush();
         // [Phase 4] 丢弃 ASCII 期间/上一次会话遗留的事件，再开始上报。
         can_err_drain_queue();
         can_bulk_mode = 1U;
+        // 先切模式再清零：切换窗口内到达的 TXC 位已经按批量模式累计到
+        // done，不会留下待发 CR；清零同时递增代际，让在途 flush 停手。
+        can_tx_ack_clear();
         can_bulk_tx_done_total = 0;
         can_bulk_tx_drop_total = 0;
         can_bulk_tx_done_reported = 0;
@@ -771,8 +844,9 @@ void can_set_bulk_mode(uint8_t on)
     }
     else
     {
-        // [Phase 8] 退出批量/断链/关通道：发完已完成的 ASCII ACK 后清空，
-        // 不把上一次会话的 ACK 带进下一次（ISR 上下文只能清空）。
+        // [Phase 14] 退出批量/断链/关通道：批量期间不产生 ASCII ACK，
+        // flush 在批量模式下会直接返回；仍调用一次以覆盖切换窗口的残留，
+        // 随后清零，不把上一次会话的 ACK 带进下一次（ISR 上下文只能清空）。
         can_tx_ack_flush();
         can_tx_ack_clear();
         can_bulk_mode = 0U;
@@ -1856,9 +1930,19 @@ void HAL_FDCAN_ErrorCallback(FDCAN_HandleTypeDef *hfdcan)
         {
             can_tx_frame_count--;
             if (can_bulk_mode)
+            {
                 can_note_tx_drop();
+            }
             else
-                cdc_transmit(SLCAN_RET_ERR, SLCAN_RET_LEN);
+            {
+                // [Phase 14] ISR 只累计 BEL 数；canrxTask 在任务上下文发送。
+                // USB TX 池/队列满时保留下次重试，不再从 ISR 触碰池/队列。
+                UBaseType_t isrm = taskENTER_CRITICAL_FROM_ISR();
+                can_tx_bel_pending++;
+                taskEXIT_CRITICAL_FROM_ISR(isrm);
+                if (can_rx_event_Semaphore != NULL)
+                    osSemaphoreRelease(can_rx_event_Semaphore);
+            }
         }
     }
 
@@ -1877,6 +1961,8 @@ void HAL_FDCAN_ErrorCallback(FDCAN_HandleTypeDef *hfdcan)
 
 void HAL_FDCAN_TxBufferCompleteCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t BufferIndexes)
 {
+    uint32_t ack_count = 0U;
+
     // [FIX-P1-TXACK] BufferIndexes 是 TX 缓冲区位掩码，每一位代表一帧发送完成。
     // 原实现无论完成几帧都只回一个 '\r'、计数只减 1，批量发送时 ACK 数会少于帧数。
     while (BufferIndexes != 0U)
@@ -1895,15 +1981,22 @@ void HAL_FDCAN_TxBufferCompleteCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t Bu
             }
             else
             {
-                // [Phase 8] 批量累积，由 canrxTask 合并发送；缓冲满时
-                // can_tx_ack_push_isr() 内部立即冲刷，保证 ACK 不丢。
-                can_tx_ack_push_isr();
+                // [Phase 14] ISR 只累计待发 CR 数，不再触碰 USB 消息池/队列。
+                // 一次回调按位累加后统一进临界区，与逐位 ++ 语义相同。
+                ack_count++;
             }
         }
         BufferIndexes >>= 1U;
     }
 
-    // [Phase 8] 唤醒 canrxTask 冲刷 ACK 缓冲。
+    if (ack_count != 0U)
+    {
+        UBaseType_t isrm = taskENTER_CRITICAL_FROM_ISR();
+        can_tx_ack_pending += ack_count;
+        taskEXIT_CRITICAL_FROM_ISR(isrm);
+    }
+
+    // [Phase 14] 唤醒 canrxTask 发送 ACK/BEL；批量模式下用于 0x82 汇总。
     if (can_rx_event_Semaphore != NULL)
         osSemaphoreRelease(can_rx_event_Semaphore);
 

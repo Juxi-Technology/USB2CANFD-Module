@@ -248,17 +248,19 @@ cangaroo `readMessage()`（`SLCANInterface.cpp:1043-1259`）：
 
 本固件行为：
 
-- ASCII TX 完成中断按 **每个 TX 缓冲区位** 回一个 `\r`；Phase 8 起这些
-  `\r` 先在 ISR 累积到 32 B 缓冲，由 `canrxTask` 合并成一次 `cdc_transmit`，
-  但每帧一个 CR 的计数语义和 200 ms 内的时序要求不变（`can.c`）。
-  （`can.c:1576-1607`），因此一批多帧会得到同样数量的 ACK；失败路径回
-  `\a`。`[KNOWN，HIGH]`
+- ASCII TX 完成中断按 **每个 TX 缓冲区位** 计一个 `\r`。Phase 14 起
+  TXC ISR 只累加 `can_tx_ack_pending`，由 `canrxTask` 在任务上下文按
+  ≤64 B 块发送；`cdc_transmit()` 失败时把剩余数量加回计数重试。每帧
+  一个 CR 的计数语义不变；正常负载下 ACK 仍在 cangaroo 的 200 ms 窗口
+  内，USB 持续拥塞时会被延迟/重试，可能超过 200 ms，但不会静默丢失
+  （`can.c`）。失败路径回 `\a`。`[KNOWN，HIGH]`
 - 增强模式不是二进制批量模式：`H1` 只改编码格式，`can_bulk_mode` 仍为 0，
-  所以增强帧 TX 完成同样回 `\r`（`can.c:1588-1597`）。cangaroo 在增强模式
-  下仍用同一套 `_send_wait_respond` 计数，因此这一点是兼容的。
+  所以增强帧 TX 完成同样回 `\r`（Phase 14 的同一 ACK 路径）。cangaroo
+  在增强模式下仍用同一套 `_send_wait_respond` 计数，因此这一点是兼容的。
   `[KNOWN，HIGH]`
 - 协议错误回调只在 `can_tx_frame_count > 0` 时回 `\a`
-  （`can.c:1553-1560`），不会把纯接收期间的总线错误误报成 TX 失败。
+  （`HAL_FDCAN_ErrorCallback()`）；Phase 14 起 BEL 也由 ISR 计数、
+  `canrxTask` 发送，不会把纯接收期间的总线错误误报成 TX 失败。
   `[KNOWN，HIGH]`
 
 ### 5.4 cangaroo 不解析错误帧

@@ -595,8 +595,9 @@ void usbtxTask(void *argument)
 //      USBD_Stop(&hUsbDeviceFS);
 
       // [Phase 6] 运行期不能 osMemoryPoolDelete()/osMemoryPoolNew()：
-      // cdc_transmit() 会从 canrxTask / ISR 并发分配、释放同一池，
-      // 删除池会造成 use-after-free；新建失败还会让池永久为 NULL。
+      // cdc_transmit() 会从 canrxTask/usbrxTask 等任务并发分配、释放同一池
+      // （Phase 14 起不再从 ISR 调用），删除池会造成 use-after-free；
+      // 新建失败还会让池永久为 NULL。
       // 这里只清空队列并归还消息块（每条消息只会被一个消费者取到）。
       usb_tx_msg_buf_t *pending;
       while (xQueueReceive(usb_tx_Queue, &pending, 0) == pdPASS)
