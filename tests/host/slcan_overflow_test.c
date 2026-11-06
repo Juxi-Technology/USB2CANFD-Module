@@ -7,7 +7,9 @@
  *
  * Build and run:
  *   clang -fsanitize=address,undefined -g -O0 \
- *     -o /tmp/slcan_overflow_test tests/host/slcan_overflow_test.c
+ *     -I firmware/Source/App \
+ *     -o /tmp/slcan_overflow_test tests/host/slcan_overflow_test.c \
+ *     firmware/Source/App/slcan_bin.c
  *   /tmp/slcan_overflow_test
  *
  * The data buffer is allocated with exactly SLCAN_MTU bytes so that
@@ -18,6 +20,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "slcan_bin.h"
 
 #define SLCAN_MTU (1 + 8 + 1 + 128 + 1)
 #define SLCAN_EH_START (0x80)
@@ -30,7 +34,9 @@ typedef enum {
     PARSE_RAW_LENGTH,
     PARSE_RAW,
     PARSE_DISCARD,
-    PARSE_BULK_MAGIC   /* [Phase 2] 0x55 seen, waiting for 0x00 */
+    PARSE_BULK_MAGIC,      /* [Phase 2] 0x55 seen, waiting for 0x00 */
+    PARSE_BULK_ENTER_VER,  /* [Phase 3] 55 00 seen, waiting for version */
+    PARSE_BULK_ENTER_V2    /* [Phase 3] 55 00 02 seen, collecting flags+CRC */
 } ParseState;
 
 typedef struct {
@@ -45,9 +51,22 @@ typedef struct {
     unsigned acks;              /* cdc_transmit() calls */
     /* [Phase 2] binary bulk-mode mirror */
     int bulk_active;
+    int bulk_proto;
     unsigned bulk_enter_calls;
+    unsigned bulk_enter_v1_calls;
+    unsigned bulk_enter_v2_calls;
     unsigned bulk_feed_calls;
+    unsigned crc_notes;
+    /* [Phase 3] enter negotiation */
+    uint8_t enter_v2[3];
+    uint8_t enter_v2_len;
+    uint32_t now_ms;
+    uint32_t enter_pending_ms;
+    unsigned enter_errors;
 } Parser;
+
+#define SLCAN_BULK_ENTER_TIMEOUT_MS 50U
+#define SLCAN_BULK_TIMEOUT_MS 100U
 
 static Parser *g_cur;          /* parser under test, for the stubs below */
 static int failures;
@@ -85,10 +104,15 @@ static void cdc_transmit_stub(uint8_t *buf, uint16_t len)
     g_cur->acks++;
 }
 
-/* [Phase 2] bulk-mode stubs: this test only mirrors the ASCII dispatcher. */
-static void bulk_enter_stub(void)
+/* [Phase 2/3] bulk-mode stubs: this test only mirrors the ASCII dispatcher. */
+static void bulk_enter_stub(uint8_t proto)
 {
     g_cur->bulk_enter_calls++;
+    if (proto == SLCAN_BIN_PROTO_V2)
+        g_cur->bulk_enter_v2_calls++;
+    else
+        g_cur->bulk_enter_v1_calls++;
+    g_cur->bulk_proto = proto;
     g_cur->bulk_active = 1;
 }
 
@@ -96,6 +120,11 @@ static void bulk_feed_stub(uint8_t b)
 {
     (void)b;
     g_cur->bulk_feed_calls++;
+}
+
+static void bulk_note_crc_error_stub(void)
+{
+    g_cur->crc_notes++;
 }
 
 /* --- mirror of the fixed usbrxTask() parser ---------------------------- */
@@ -141,8 +170,8 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
         {
             if (byte == 0x00U)
             {
-                p->state = PARSE_IDLE;
-                bulk_enter_stub();
+                p->enter_pending_ms = p->now_ms;
+                p->state = PARSE_BULK_ENTER_VER;
             }
             else
             {
@@ -151,6 +180,56 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
                 p->data_index = 0;
                 p->data[p->data_index++] = 0x55U;
                 goto reprocess;
+            }
+        }
+        else if (p->state == PARSE_BULK_ENTER_VER)
+        {
+            if (byte == SLCAN_BIN_PROTO_V1)
+            {
+                p->state = PARSE_IDLE;
+                bulk_enter_stub(SLCAN_BIN_PROTO_V1);
+            }
+            else if (byte == SLCAN_BIN_PROTO_V2)
+            {
+                p->enter_v2_len = 0;
+                p->state = PARSE_BULK_ENTER_V2;
+            }
+            else
+            {
+                /* legacy v1 host did not wait for the ACK */
+                p->state = PARSE_IDLE;
+                bulk_enter_stub(SLCAN_BIN_PROTO_V1);
+                bulk_feed_stub(byte);
+            }
+        }
+        else if (p->state == PARSE_BULK_ENTER_V2)
+        {
+            if (p->enter_v2_len < sizeof(p->enter_v2))
+                p->enter_v2[p->enter_v2_len++] = byte;
+
+            if (p->enter_v2_len >= sizeof(p->enter_v2))
+            {
+                uint8_t rec[6] = {0x55U, 0x00U, SLCAN_BIN_PROTO_V2,
+                                  p->enter_v2[0], p->enter_v2[1],
+                                  p->enter_v2[2]};
+                uint8_t proto = 0;
+                uint8_t flags = 0;
+                int32_t rc = slcan_bin_decode_enter(rec, sizeof(rec), &proto,
+                                                    &flags);
+
+                p->state = PARSE_IDLE;
+                p->enter_v2_len = 0;
+
+                if (rc == SLCAN_BIN_OK)
+                {
+                    bulk_enter_stub(proto);
+                }
+                else
+                {
+                    if (rc == SLCAN_BIN_ERR_CRC)
+                        bulk_note_crc_error_stub();
+                    p->enter_errors++;
+                }
             }
         }
         else if (p->state == PARSE_SLCAN)
@@ -217,6 +296,30 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
                 p->state = PARSE_IDLE;
             }
         }
+    }
+}
+
+/* [Phase 3] 模拟 usbrxTask 空闲分支的超时处理。 */
+static void parser_tick(Parser *p, uint32_t ms)
+{
+    g_cur = p;
+    p->now_ms += ms;
+
+    if (p->bulk_active)
+        return;
+
+    if (p->state == PARSE_BULK_ENTER_VER &&
+        (p->now_ms - p->enter_pending_ms) >= SLCAN_BULK_ENTER_TIMEOUT_MS)
+    {
+        p->state = PARSE_IDLE;
+        bulk_enter_stub(SLCAN_BIN_PROTO_V1);
+    }
+    else if (p->state == PARSE_BULK_ENTER_V2 &&
+             (p->now_ms - p->enter_pending_ms) >= SLCAN_BULK_TIMEOUT_MS)
+    {
+        p->state = PARSE_IDLE;
+        p->enter_v2_len = 0;
+        p->enter_errors++;
     }
 }
 
@@ -371,21 +474,69 @@ static void test_enhanced_invalid_length(void)
 
 static void test_bulk_enter_detection(void)
 {
-    const uint8_t enter[] = {0x55U, 0x00U};
+    const uint8_t explicit_v1[] = {0x55U, 0x00U, 0x01U};
+    const uint8_t legacy_v1[] = {0x55U, 0x00U};
     const uint8_t not_enter[] = {0x55U, 0x03U, '\r'};
     const uint8_t ascii_u[] = {0x55U, 0x00U, '\r'};
+    uint8_t v2[8];
+    int32_t v2_len;
     Parser p;
 
-    printf("case: binary bulk enter detection (0x55 0x00)\n");
+    printf("case: binary bulk enter negotiation (v1/v2)\n");
 
+    /* 显式 v1：55 00 01，无 20/50 ms 等待 */
     parser_init(&p, 1);
-    feed(&p, enter, sizeof(enter));
-    check(p.bulk_enter_calls == 1, "0x55 0x00 enters bulk mode");
+    feed(&p, explicit_v1, sizeof(explicit_v1));
+    check(p.bulk_enter_v1_calls == 1, "55 00 01 enters v1");
+    check(p.bulk_enter_calls == 1, "explicit v1 enter count");
+    check(p.bulk_proto == SLCAN_BIN_PROTO_V1, "explicit v1 proto");
     check(p.bulk_active == 1, "bulk_active set");
     check(p.parse_calls == 0, "no ASCII parse on enter");
     feed(&p, (const uint8_t *)"t1\r", 3);
     check(p.bulk_feed_calls == 3, "bulk mode consumes all bytes");
     check(p.parse_calls == 0, "bulk mode does not parse ASCII");
+    parser_free(&p);
+
+    /* legacy v1：只有 55 00，超时后进入 */
+    parser_init(&p, 1);
+    feed(&p, legacy_v1, sizeof(legacy_v1));
+    check(p.bulk_active == 0, "55 00 waits for version or timeout");
+    check(p.state == PARSE_BULK_ENTER_VER, "state is ENTER_VER");
+    parser_tick(&p, SLCAN_BULK_ENTER_TIMEOUT_MS - 1U);
+    check(p.bulk_active == 0, "timeout not reached yet");
+    parser_tick(&p, 1U);
+    check(p.bulk_enter_v1_calls == 1, "legacy v1 enters after timeout");
+    check(p.bulk_proto == SLCAN_BIN_PROTO_V1, "legacy v1 proto");
+    parser_free(&p);
+
+    /* v2：55 00 02 00 crc */
+    v2_len = slcan_bin_encode_enter(v2, sizeof(v2), SLCAN_BIN_PROTO_V2, 0U);
+    check(v2_len == 6, "v2 enter vector length");
+    parser_init(&p, 1);
+    feed(&p, v2, (uint32_t)v2_len);
+    check(p.bulk_enter_v2_calls == 1, "v2 enter accepted");
+    check(p.bulk_proto == SLCAN_BIN_PROTO_V2, "v2 proto");
+    check(p.bulk_active == 1, "v2 bulk_active set");
+    check(p.enter_errors == 0, "valid v2 enter has no error");
+    parser_free(&p);
+
+    /* v2 坏 CRC：不进入，计数 +1 */
+    v2[v2_len - 1] ^= 0x01U;
+    parser_init(&p, 1);
+    feed(&p, v2, (uint32_t)v2_len);
+    check(p.bulk_enter_calls == 0, "bad v2 CRC does not enter");
+    check(p.crc_notes == 1, "bad v2 CRC counted");
+    check(p.enter_errors == 1, "bad v2 CRC error counted");
+    check(p.state == PARSE_IDLE, "bad v2 CRC returns to IDLE");
+    parser_free(&p);
+
+    /* v2 半帧超时 */
+    parser_init(&p, 1);
+    feed(&p, v2, 3U); /* 55 00 02 */
+    check(p.state == PARSE_BULK_ENTER_V2, "v2 enter collecting payload");
+    parser_tick(&p, SLCAN_BULK_TIMEOUT_MS);
+    check(p.state == PARSE_IDLE, "v2 half enter times out");
+    check(p.enter_errors == 1, "v2 half enter error counted");
     parser_free(&p);
 
     parser_init(&p, 1);
@@ -437,6 +588,7 @@ static void test_fuzz(void)
                 chunk[i] = (uint8_t)rng_next();
             }
             feed(&p, chunk, len);
+            parser_tick(&p, rng_next() % 201U);
             parser_sanity(&p, "fuzz");
             if (failures != 0)
             {

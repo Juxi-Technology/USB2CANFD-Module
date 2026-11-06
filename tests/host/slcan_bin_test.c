@@ -2,8 +2,8 @@
  * Host-side test for the binary batch protocol codec (slcan_bin).
  *
  * Pure logic: no STM32 HAL / FreeRTOS dependencies. The test exercises
- * encode/decode round-trips, capacity boundaries, malformed input and
- * randomized fuzzing of both the decoder and the round-trip path.
+ * v1/v2 encode/decode round-trips, CRC16, capacity boundaries, malformed
+ * input, autobaud/filter records and randomized fuzzing.
  *
  * Build and run (from the repository root):
  *   clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
@@ -112,7 +112,68 @@ static void check_frame_equal(const slcan_bin_frame_t *expected,
     }
 }
 
-/* --- TX batch round-trip ----------------------------------------------- */
+/* 取记录末尾 CRC（LE）并与重新计算的值比较 */
+static void check_crc_tail(const uint8_t *buf, size_t len)
+{
+    uint16_t expected = (uint16_t)buf[len - 2U] |
+                        ((uint16_t)buf[len - 1U] << 8);
+    uint16_t actual = slcan_bin_crc16_ccitt_false(buf, len - 2U);
+    check(expected == actual, "v2 CRC tail matches recomputation");
+}
+
+/* --- CRC16 ------------------------------------------------------------- */
+
+/* 逐位参考实现，用于交叉验证 nibble 查表版本 */
+static uint16_t ref_crc16(const uint8_t *data, size_t len)
+{
+    uint16_t crc = 0xFFFFU;
+
+    for (size_t i = 0; i < len; i++)
+    {
+        crc ^= (uint16_t)data[i] << 8;
+        for (int bit = 0; bit < 8; bit++)
+        {
+            if ((crc & 0x8000U) != 0U)
+                crc = (uint16_t)((crc << 1) ^ 0x1021U);
+            else
+                crc = (uint16_t)(crc << 1);
+        }
+    }
+
+    return crc;
+}
+
+static void test_crc16(void)
+{
+    static const uint8_t vector[] = "123456789";
+    uint8_t empty[1] = {0};
+    uint8_t buf[64];
+
+    printf("case: CRC-16/CCITT-FALSE known vectors\n");
+
+    check(slcan_bin_crc16_ccitt_false(vector, 9U) == 0x29B1U,
+          "\"123456789\" -> 0x29B1");
+    check(slcan_bin_crc16_ccitt_false(empty, 0U) == 0xFFFFU,
+          "empty -> init 0xFFFF");
+    check(slcan_bin_crc16_ccitt_false(NULL, 5U) == 0xFFFFU,
+          "NULL -> init 0xFFFF");
+
+    /* 1000 组随机数据与逐位参考实现对比 */
+    rng_state = 0xC0CA5A5U;
+    for (int iter = 0; iter < 1000; iter++)
+    {
+        size_t len = (size_t)(rng_next() % (uint32_t)(sizeof(buf) + 1U));
+        for (size_t i = 0; i < len; i++)
+            buf[i] = (uint8_t)rng_next();
+
+        check(slcan_bin_crc16_ccitt_false(buf, len) == ref_crc16(buf, len),
+              "nibble-table CRC matches bitwise reference");
+        if (failures != 0)
+            break;
+    }
+}
+
+/* --- TX batch round-trip (v1) ------------------------------------------ */
 
 static void test_tx_roundtrip(void)
 {
@@ -121,7 +182,7 @@ static void test_tx_roundtrip(void)
     uint8_t buf[512];
     uint8_t seed = 0x11;
 
-    printf("case: TX batch round-trip (classic/FD/RTR/timestamp)\n");
+    printf("case: TX batch round-trip v1 (classic/FD/RTR/timestamp)\n");
 
     /* 经典标准帧，8 字节 */
     make_frame(&frames[0], 0, 8, 0x123, 0, seed++);
@@ -139,8 +200,9 @@ static void test_tx_roundtrip(void)
     make_frame(&frames[5], SLCAN_BIN_FLAG_TS, 2, 0x001, 0xDEADBEEFU, seed++);
 
     /* MAX_BATCH = 4：分两批覆盖 6 种帧型 */
-    int32_t len = slcan_bin_encode_tx_batch(buf, sizeof(buf), frames, 4);
-    check_i32(len, 111, "batch1 encoded length == 111");
+    int32_t len = slcan_bin_encode_tx_batch(buf, sizeof(buf), frames, 4,
+                                            SLCAN_BIN_PROTO_V1);
+    check_i32(len, 111, "v1 batch1 encoded length == 111");
     check(buf[0] == SLCAN_BIN_MAGIC, "magic byte");
     check(buf[1] == SLCAN_BIN_TYPE_TX_BATCH, "type byte");
     check(buf[2] == 4U, "count byte");
@@ -152,26 +214,30 @@ static void test_tx_roundtrip(void)
               buf[8] == 0x00U,
           "record0 id little-endian");
 
-    int32_t count = slcan_bin_decode_tx_batch(buf, (size_t)len, decoded, 6);
-    check_i32(count, 4, "decoded record count");
+    int32_t count = slcan_bin_decode_tx_batch(buf, (size_t)len, decoded, 6,
+                                              SLCAN_BIN_PROTO_V1);
+    check_i32(count, 4, "v1 decoded record count");
     for (int i = 0; i < 4; i++)
     {
         check_frame_equal(
             &frames[i], &decoded[i],
-            (frames[i].flags & SLCAN_BIN_FLAG_TS) != 0U, "TX round-trip frame");
+            (frames[i].flags & SLCAN_BIN_FLAG_TS) != 0U,
+            "v1 TX round-trip frame");
     }
 
     /* 第二批：RTR + 带时间戳帧 */
-    len = slcan_bin_encode_tx_batch(buf, sizeof(buf), &frames[4], 2);
-    check_i32(len, 21, "batch2 encoded length == 21");
-    count = slcan_bin_decode_tx_batch(buf, (size_t)len, decoded, 6);
-    check_i32(count, 2, "batch2 decoded record count");
+    len = slcan_bin_encode_tx_batch(buf, sizeof(buf), &frames[4], 2,
+                                    SLCAN_BIN_PROTO_V1);
+    check_i32(len, 21, "v1 batch2 encoded length == 21");
+    count = slcan_bin_decode_tx_batch(buf, (size_t)len, decoded, 6,
+                                      SLCAN_BIN_PROTO_V1);
+    check_i32(count, 2, "v1 batch2 decoded record count");
     for (int i = 0; i < 2; i++)
     {
         check_frame_equal(
             &frames[4 + i], &decoded[i],
             (frames[4 + i].flags & SLCAN_BIN_FLAG_TS) != 0U,
-            "TX round-trip frame (batch2)");
+            "v1 TX round-trip frame (batch2)");
     }
 
     /* 最后一条记录 = flags+dlc+id(6) + timestamp(4) + data(2) */
@@ -182,6 +248,94 @@ static void test_tx_roundtrip(void)
     check(buf[ts_offset + 3U] == 0xDEU, "timestamp LE byte 3");
 }
 
+/* --- TX batch v2 ------------------------------------------------------- */
+
+static void test_tx_v2(void)
+{
+    slcan_bin_frame_t frames[3];
+    slcan_bin_frame_t decoded[3];
+    uint8_t v1[512];
+    uint8_t v2[512];
+    uint8_t guard[512];
+
+    printf("case: TX batch v2 CRC and capacity\n");
+
+    make_frame(&frames[0], 0, 8, 0x123, 0, 0x21);
+    make_frame(&frames[1], SLCAN_BIN_FLAG_EXT | SLCAN_BIN_FLAG_FD |
+                               SLCAN_BIN_FLAG_BRS,
+               9, 0x1ABCDE, 0, 0x22);
+    make_frame(&frames[2], SLCAN_BIN_FLAG_RTR, 8, 0x055, 0, 0x23);
+
+    int32_t len1 = slcan_bin_encode_tx_batch(v1, sizeof(v1), frames, 3,
+                                             SLCAN_BIN_PROTO_V1);
+    int32_t len2 = slcan_bin_encode_tx_batch(v2, sizeof(v2), frames, 3,
+                                             SLCAN_BIN_PROTO_V2);
+    check(len1 > 0 && len2 == len1 + (int32_t)SLCAN_BIN_CRC_LEN,
+          "v2 length == v1 length + 2");
+    check(memcmp(v1, v2, (size_t)len1) == 0, "v2 prefix identical to v1");
+    check_crc_tail(v2, (size_t)len2);
+
+    int32_t count = slcan_bin_decode_tx_batch(v2, (size_t)len2, decoded, 3,
+                                              SLCAN_BIN_PROTO_V2);
+    check_i32(count, 3, "v2 decoded record count");
+    for (int i = 0; i < 3; i++)
+    {
+        check_frame_equal(&frames[i], &decoded[i], 0,
+                          "v2 TX round-trip frame");
+    }
+
+    /* 单比特错误（CRC 保证可检测）。只翻转保持结构合法的位置：
+     * 第一帧 ID 低字节、第一帧数据区、CRC 本身。 */
+    const size_t corrupt_positions[] = {5U, 9U, 10U, 15U, 16U,
+                                        (size_t)len2 - 2U,
+                                        (size_t)len2 - 1U};
+    for (size_t k = 0; k < sizeof(corrupt_positions) /
+                                sizeof(corrupt_positions[0]);
+         k++)
+    {
+        uint8_t corrupted[512];
+        size_t pos = corrupt_positions[k];
+        memcpy(corrupted, v2, (size_t)len2);
+        corrupted[pos] ^= 0x01U;
+        int32_t rc = slcan_bin_decode_tx_batch(
+            corrupted, (size_t)len2, decoded, 3, SLCAN_BIN_PROTO_V2);
+        if (rc != SLCAN_BIN_ERR_CRC)
+        {
+            failures++;
+            printf("FAIL: v2 corrupt byte %u -> %d (expected CRC error)\n",
+                   (unsigned)pos, (int)rc);
+        }
+    }
+    check(1, "v2 single-bit corruption detected");
+
+    /* CRC 字段本身被篡改（翻转最高 CRC 字节的一个 bit） */
+    memcpy(guard, v2, (size_t)len2);
+    guard[len2 - 1] ^= 0x80U;
+    check_i32(slcan_bin_decode_tx_batch(guard, (size_t)len2, decoded, 3,
+                                        SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_ERR_CRC, "v2 corrupted CRC rejected");
+
+    /* 容量边界：v2 需要比 v1 多 2 字节 */
+    for (int32_t cap = 0; cap < len2; cap++)
+    {
+        memset(guard, 0xA5, sizeof(guard));
+        int32_t rc = slcan_bin_encode_tx_batch(guard, (size_t)cap, frames, 3,
+                                               SLCAN_BIN_PROTO_V2);
+        check_i32(rc, SLCAN_BIN_ERR_CAPACITY, "v2 short buffer rejected");
+        if (guard[cap] != 0xA5U && (size_t)cap < sizeof(guard))
+        {
+            failures++;
+            printf("FAIL: v2 encode wrote past capacity %d\n", (int)cap);
+            break;
+        }
+    }
+
+    check_i32(slcan_bin_encode_tx_batch(v2, sizeof(v2), frames, 3, 0),
+              SLCAN_BIN_ERR_ARG, "invalid proto rejected");
+}
+
+/* --- TX encode capacity (v1) ------------------------------------------ */
+
 static void test_tx_encode_capacity(void)
 {
     slcan_bin_frame_t frame;
@@ -191,13 +345,15 @@ static void test_tx_encode_capacity(void)
     printf("case: TX encode capacity and argument validation\n");
 
     make_frame(&frame, SLCAN_BIN_FLAG_FD, 15, 0x123, 0xA5A5A5A5U, 0x33);
-    int32_t full_len = slcan_bin_encode_tx_batch(buf, sizeof(buf), &frame, 1);
+    int32_t full_len = slcan_bin_encode_tx_batch(buf, sizeof(buf), &frame, 1,
+                                                 SLCAN_BIN_PROTO_V1);
     check(full_len > 0, "FD 64-byte frame encodes");
 
     for (int32_t cap = 0; cap < full_len; cap++)
     {
         memset(guard, 0xA5, sizeof(guard));
-        int32_t rc = slcan_bin_encode_tx_batch(guard, (size_t)cap, &frame, 1);
+        int32_t rc = slcan_bin_encode_tx_batch(guard, (size_t)cap, &frame, 1,
+                                               SLCAN_BIN_PROTO_V1);
         check_i32(rc, SLCAN_BIN_ERR_CAPACITY, "encode rejects short buffer");
 
         for (size_t i = (size_t)cap; i < sizeof(guard); i++)
@@ -213,7 +369,8 @@ static void test_tx_encode_capacity(void)
     }
 
     memset(guard, 0xA5, sizeof(guard));
-    check_i32(slcan_bin_encode_tx_batch(guard, (size_t)full_len, &frame, 1),
+    check_i32(slcan_bin_encode_tx_batch(guard, (size_t)full_len, &frame, 1,
+                                        SLCAN_BIN_PROTO_V1),
               full_len, "encode accepts exact capacity");
     for (size_t i = (size_t)full_len; i < sizeof(guard); i++)
     {
@@ -222,14 +379,18 @@ static void test_tx_encode_capacity(void)
             break;
     }
 
-    check_i32(slcan_bin_encode_tx_batch(NULL, 64, &frame, 1),
+    check_i32(slcan_bin_encode_tx_batch(NULL, 64, &frame, 1,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_ARG, "NULL output rejected");
-    check_i32(slcan_bin_encode_tx_batch(buf, sizeof(buf), NULL, 1),
+    check_i32(slcan_bin_encode_tx_batch(buf, sizeof(buf), NULL, 1,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_ARG, "NULL frames rejected");
-    check_i32(slcan_bin_encode_tx_batch(buf, sizeof(buf), &frame, 0),
+    check_i32(slcan_bin_encode_tx_batch(buf, sizeof(buf), &frame, 0,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_COUNT, "count 0 rejected");
     check_i32(slcan_bin_encode_tx_batch(buf, sizeof(buf), &frame,
-                                        SLCAN_BIN_MAX_BATCH + 1U),
+                                        SLCAN_BIN_MAX_BATCH + 1U,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_COUNT, "count > max rejected");
 }
 
@@ -237,7 +398,8 @@ static void build_valid_tx_frame(uint8_t *buf, size_t *len)
 {
     slcan_bin_frame_t frame;
     make_frame(&frame, 0, 8, 0x123, 0, 0x44);
-    int32_t encoded = slcan_bin_encode_tx_batch(buf, 128, &frame, 1);
+    int32_t encoded = slcan_bin_encode_tx_batch(buf, 128, &frame, 1,
+                                                SLCAN_BIN_PROTO_V1);
     *len = (size_t)encoded;
 }
 
@@ -248,7 +410,7 @@ static void test_tx_decode_malformed(void)
     uint8_t buf[128];
     size_t len;
 
-    printf("case: TX decode malformed input\n");
+    printf("case: TX decode malformed input (v1)\n");
 
     check_i32(slcan_bin_payload_len(SLCAN_BIN_FLAG_FD, 15), 64,
               "payload len FD dlc 15 == 64");
@@ -264,66 +426,79 @@ static void test_tx_decode_malformed(void)
     build_valid_tx_frame(valid, &len);
     check(len == 17U, "valid single frame length == 17");
 
-    check_i32(slcan_bin_decode_tx_batch(NULL, len, frames, 16),
+    check_i32(slcan_bin_decode_tx_batch(NULL, len, frames, 16,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_ARG, "NULL input rejected");
-    check_i32(slcan_bin_decode_tx_batch(valid, len, NULL, 16),
+    check_i32(slcan_bin_decode_tx_batch(valid, len, NULL, 16,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_ARG, "NULL output rejected");
 
     for (size_t n = 0; n < 3U; n++)
     {
-        check_i32(slcan_bin_decode_tx_batch(valid, n, frames, 16),
+        check_i32(slcan_bin_decode_tx_batch(valid, n, frames, 16,
+                                            SLCAN_BIN_PROTO_V1),
                   SLCAN_BIN_ERR_TRUNCATED, "short header rejected");
     }
 
     memcpy(buf, valid, len);
     buf[0] = 0x54U;
-    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16),
+    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_MAGIC, "bad magic rejected");
 
     memcpy(buf, valid, len);
     buf[1] = SLCAN_BIN_TYPE_RX_REPORT;
-    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16),
+    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_TYPE, "wrong type rejected");
 
     memcpy(buf, valid, len);
     buf[2] = 0U;
-    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16),
+    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_COUNT, "count 0 rejected");
 
     memcpy(buf, valid, len);
     buf[2] = SLCAN_BIN_MAX_BATCH + 1U;
-    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16),
+    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_COUNT, "count > max rejected");
 
     memcpy(buf, valid, len);
     buf[2] = 2U;
-    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16),
+    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_TRUNCATED, "missing second record rejected");
 
     memcpy(buf, valid, len);
     buf[3] |= SLCAN_BIN_FLAG_RESERVED;
-    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16),
+    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_FLAGS, "reserved flags rejected");
 
     memcpy(buf, valid, len);
     buf[3] = SLCAN_BIN_FLAG_BRS;
-    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16),
+    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_FLAGS, "BRS without FD rejected");
 
     memcpy(buf, valid, len);
     buf[3] = SLCAN_BIN_FLAG_RTR | SLCAN_BIN_FLAG_FD;
-    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16),
+    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_FLAGS, "RTR + FD rejected");
 
     memcpy(buf, valid, len);
     buf[3] = SLCAN_BIN_FLAG_ESI;
-    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16),
+    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_FLAGS, "ESI without FD rejected");
 
     memcpy(buf, valid, len);
     buf[5] = 0x00U;
     buf[6] = 0x08U; /* id = 0x800，标准帧越界 */
-    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16),
+    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_ID, "standard ID > 0x7FF rejected");
 
     memcpy(buf, valid, len);
@@ -332,25 +507,30 @@ static void test_tx_decode_malformed(void)
     buf[6] = 0x00U;
     buf[7] = 0x00U;
     buf[8] = 0x20U; /* id = 0x20000000，扩展帧越界 */
-    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16),
+    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_ID, "extended ID > 0x1FFFFFFF rejected");
 
     memcpy(buf, valid, len);
     buf[4] = 9U; /* 经典帧 DLC > 8 */
-    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16),
+    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 16,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_DLC, "classic DLC > 8 rejected");
 
     memcpy(buf, valid, len);
-    check_i32(slcan_bin_decode_tx_batch(buf, len - 1U, frames, 16),
+    check_i32(slcan_bin_decode_tx_batch(buf, len - 1U, frames, 16,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_TRUNCATED, "truncated data rejected");
 
     memcpy(buf, valid, len);
     buf[len] = 0x00U;
-    check_i32(slcan_bin_decode_tx_batch(buf, len + 1U, frames, 16),
+    check_i32(slcan_bin_decode_tx_batch(buf, len + 1U, frames, 16,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_TRAILING, "trailing byte rejected");
 
     memcpy(buf, valid, len);
-    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 0),
+    check_i32(slcan_bin_decode_tx_batch(buf, len, frames, 0,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_CAPACITY, "output array too small rejected");
 
     /* 声明 TS 位但没有 timestamp 字节 */
@@ -363,7 +543,8 @@ static void test_tx_decode_malformed(void)
     buf[6] = 0x00U;
     buf[7] = 0x00U;
     buf[8] = 0x00U;
-    check_i32(slcan_bin_decode_tx_batch(buf, 9U, frames, 16),
+    check_i32(slcan_bin_decode_tx_batch(buf, 9U, frames, 16,
+                                        SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_TRUNCATED, "missing timestamp rejected");
 }
 
@@ -376,14 +557,15 @@ static void test_rx_record(void)
     uint8_t buf[128];
     uint8_t guard[128];
 
-    printf("case: RX report encode/decode\n");
+    printf("case: RX report encode/decode (v1 + v2)\n");
 
     make_frame(&frame, SLCAN_BIN_FLAG_EXT | SLCAN_BIN_FLAG_FD |
                            SLCAN_BIN_FLAG_BRS,
                9, 0x1ABCDE, 0x12345678U, 0x77);
 
-    int32_t len = slcan_bin_encode_rx_record(buf, sizeof(buf), &frame);
-    check_i32(len, 25, "RX FD 12-byte record length == 25");
+    int32_t len = slcan_bin_encode_rx_record(buf, sizeof(buf), &frame,
+                                             SLCAN_BIN_PROTO_V1);
+    check_i32(len, 25, "v1 RX FD 12-byte record length == 25");
     check(buf[0] == SLCAN_BIN_MAGIC, "RX magic");
     check(buf[1] == SLCAN_BIN_TYPE_RX_REPORT, "RX type");
     check(buf[2] == 1U, "RX count == 1");
@@ -397,13 +579,41 @@ static void test_rx_record(void)
           "RX timestamp little-endian");
     check(memcmp(&buf[13], frame.data, 12) == 0, "RX payload");
 
-    int32_t count = slcan_bin_decode_rx_report(buf, (size_t)len, decoded, 16);
-    check_i32(count, 1, "RX decoded count");
-    check_frame_equal(&frame, &decoded[0], 1, "RX round-trip frame");
+    int32_t count = slcan_bin_decode_rx_report(buf, (size_t)len, decoded, 16,
+                                               SLCAN_BIN_PROTO_V1);
+    check_i32(count, 1, "v1 RX decoded count");
+    check_frame_equal(&frame, &decoded[0], 1, "v1 RX round-trip frame");
+
+    /* v2：长度 +2，CRC 校验，单比特错误可检测 */
+    uint8_t v2[128];
+    int32_t len2 = slcan_bin_encode_rx_record(v2, sizeof(v2), &frame,
+                                              SLCAN_BIN_PROTO_V2);
+    check_i32(len2, len + (int32_t)SLCAN_BIN_CRC_LEN, "v2 RX length + 2");
+    check_crc_tail(v2, (size_t)len2);
+    count = slcan_bin_decode_rx_report(v2, (size_t)len2, decoded, 16,
+                                       SLCAN_BIN_PROTO_V2);
+    check_i32(count, 1, "v2 RX decoded count");
+    check_frame_equal(&frame, &decoded[0], 1, "v2 RX round-trip frame");
+
+    const size_t rx_corrupt[] = {5U, 13U, 24U, (size_t)len2 - 2U,
+                                 (size_t)len2 - 1U};
+    for (size_t k = 0; k < sizeof(rx_corrupt) / sizeof(rx_corrupt[0]); k++)
+    {
+        uint8_t corrupted[128];
+        size_t pos = rx_corrupt[k];
+        memcpy(corrupted, v2, (size_t)len2);
+        corrupted[pos] ^= 0x01U;
+        check_i32(slcan_bin_decode_rx_report(corrupted, (size_t)len2, decoded,
+                                             16, SLCAN_BIN_PROTO_V2),
+                  SLCAN_BIN_ERR_CRC, "v2 RX single-bit corruption detected");
+        if (failures != 0)
+            break;
+    }
 
     /* 容量边界：不得写到 cap 之后 */
     memset(guard, 0xA5, sizeof(guard));
-    check_i32(slcan_bin_encode_rx_record(guard, (size_t)(len - 1), &frame),
+    check_i32(slcan_bin_encode_rx_record(guard, (size_t)(len - 1), &frame,
+                                         SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_CAPACITY, "RX short buffer rejected");
     for (size_t i = (size_t)(len - 1); i < sizeof(guard); i++)
     {
@@ -414,37 +624,45 @@ static void test_rx_record(void)
 
     /* RX 记录禁止 TS 位 */
     frame.flags |= SLCAN_BIN_FLAG_TS;
-    check_i32(slcan_bin_encode_rx_record(buf, sizeof(buf), &frame),
+    check_i32(slcan_bin_encode_rx_record(buf, sizeof(buf), &frame,
+                                         SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_FLAGS, "RX TS flag rejected on encode");
 
     memset(buf, 0, sizeof(buf));
     make_frame(&frame, SLCAN_BIN_FLAG_EXT | SLCAN_BIN_FLAG_FD |
                            SLCAN_BIN_FLAG_BRS,
                9, 0x1ABCDE, 0x12345678U, 0x77);
-    len = slcan_bin_encode_rx_record(buf, sizeof(buf), &frame);
+    len = slcan_bin_encode_rx_record(buf, sizeof(buf), &frame,
+                                     SLCAN_BIN_PROTO_V1);
     buf[3] |= SLCAN_BIN_FLAG_TS;
-    check_i32(slcan_bin_decode_rx_report(buf, (size_t)len, decoded, 16),
+    check_i32(slcan_bin_decode_rx_report(buf, (size_t)len, decoded, 16,
+                                         SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_FLAGS, "RX TS flag rejected on decode");
 
     /* 经典远程帧：有 DLC，无数据字节 */
     make_frame(&frame, SLCAN_BIN_FLAG_RTR, 8, 0x055, 0xAABBCCDDU, 0x99);
-    len = slcan_bin_encode_rx_record(buf, sizeof(buf), &frame);
-    check_i32(len, 13, "RX RTR record length == 13");
-    count = slcan_bin_decode_rx_report(buf, (size_t)len, decoded, 16);
-    check_i32(count, 1, "RX RTR decoded");
+    len = slcan_bin_encode_rx_record(buf, sizeof(buf), &frame,
+                                     SLCAN_BIN_PROTO_V1);
+    check_i32(len, 13, "v1 RX RTR record length == 13");
+    count = slcan_bin_decode_rx_report(buf, (size_t)len, decoded, 16,
+                                       SLCAN_BIN_PROTO_V1);
+    check_i32(count, 1, "v1 RX RTR decoded");
     check(decoded[0].flags == SLCAN_BIN_FLAG_RTR, "RX RTR flags");
     check(decoded[0].dlc == 8U, "RX RTR dlc preserved");
     check(decoded[0].timestamp == 0xAABBCCDDU, "RX RTR timestamp");
 
     for (size_t n = 0; n < 13U; n++)
     {
-        check_i32(slcan_bin_decode_rx_report(buf, n, decoded, 16),
+        check_i32(slcan_bin_decode_rx_report(buf, n, decoded, 16,
+                                             SLCAN_BIN_PROTO_V1),
                   SLCAN_BIN_ERR_TRUNCATED, "RX truncated record rejected");
     }
 
-    check_i32(slcan_bin_decode_rx_report(buf, (size_t)len + 1U, decoded, 16),
+    check_i32(slcan_bin_decode_rx_report(buf, (size_t)len + 1U, decoded, 16,
+                                         SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_TRAILING, "RX trailing byte rejected");
-    check_i32(slcan_bin_decode_rx_report(buf, (size_t)len, decoded, 0),
+    check_i32(slcan_bin_decode_rx_report(buf, (size_t)len, decoded, 0,
+                                         SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_CAPACITY, "RX output array too small rejected");
 }
 
@@ -457,7 +675,7 @@ static void test_stats(void)
     uint8_t buf[64];
     uint8_t guard[64];
 
-    printf("case: stats query/response\n");
+    printf("case: stats query/response (v1 + v2)\n");
 
     stats.tx_frames = 0x01020304U;
     stats.rx_frames = 0x11223344U;
@@ -466,16 +684,18 @@ static void test_stats(void)
     stats.rx_fifo_lost = 0xDDEEFF00U;
     stats.bus_off_count = 0x0A0B0C0DU;
 
-    int32_t len = slcan_bin_encode_stats(buf, sizeof(buf), &stats);
-    check_i32(len, 26, "stats response length == 26");
+    int32_t len = slcan_bin_encode_stats(buf, sizeof(buf), &stats,
+                                         SLCAN_BIN_PROTO_V1);
+    check_i32(len, 26, "v1 stats response length == 26");
     check(buf[0] == SLCAN_BIN_MAGIC, "stats magic");
     check(buf[1] == SLCAN_BIN_TYPE_STATS_RESPONSE, "stats type");
     check(buf[2] == 0x04U && buf[3] == 0x03U && buf[4] == 0x02U &&
               buf[5] == 0x01U,
           "tx_frames little-endian");
 
-    check_i32(slcan_bin_decode_stats_response(buf, (size_t)len, &decoded),
-              SLCAN_BIN_OK, "stats decode OK");
+    check_i32(slcan_bin_decode_stats_response(buf, (size_t)len, &decoded,
+                                              SLCAN_BIN_PROTO_V1),
+              SLCAN_BIN_OK, "v1 stats decode OK");
     check(decoded.tx_frames == stats.tx_frames, "tx_frames round-trip");
     check(decoded.rx_frames == stats.rx_frames, "rx_frames round-trip");
     check(decoded.rx_pool_drop == stats.rx_pool_drop, "rx_pool_drop round-trip");
@@ -485,55 +705,91 @@ static void test_stats(void)
     check(decoded.bus_off_count == stats.bus_off_count,
           "bus_off_count round-trip");
 
+    uint8_t v2[64];
+    int32_t len2 = slcan_bin_encode_stats(v2, sizeof(v2), &stats,
+                                          SLCAN_BIN_PROTO_V2);
+    check_i32(len2, 28, "v2 stats response length == 28");
+    check_crc_tail(v2, (size_t)len2);
+    check_i32(slcan_bin_decode_stats_response(v2, (size_t)len2, &decoded,
+                                              SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_OK, "v2 stats decode OK");
+    check(decoded.bus_off_count == stats.bus_off_count, "v2 stats values");
+    v2[10] ^= 0x01U;
+    check_i32(slcan_bin_decode_stats_response(v2, (size_t)len2, &decoded,
+                                              SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_ERR_CRC, "v2 stats corruption rejected");
+
     memset(guard, 0xA5, sizeof(guard));
-    check_i32(slcan_bin_encode_stats(guard, 25U, &stats),
+    check_i32(slcan_bin_encode_stats(guard, 25U, &stats, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_CAPACITY, "stats short buffer rejected");
-    for (size_t i = 25U; i < sizeof(guard); i++)
+    check_i32(slcan_bin_encode_stats(guard, 27U, &stats, SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_ERR_CAPACITY, "v2 stats short buffer rejected");
+    for (size_t i = 27U; i < sizeof(guard); i++)
     {
         check(guard[i] == 0xA5U, "stats encode leaves tail untouched");
         if (guard[i] != 0xA5U)
             break;
     }
 
-    check_i32(slcan_bin_decode_stats_response(buf, 25U, &decoded),
+    check_i32(slcan_bin_decode_stats_response(buf, 25U, &decoded,
+                                              SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_TRUNCATED, "stats truncated rejected");
-    check_i32(slcan_bin_decode_stats_response(buf, 27U, &decoded),
+    check_i32(slcan_bin_decode_stats_response(buf, 27U, &decoded,
+                                              SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_TRAILING, "stats trailing rejected");
 
     memcpy(guard, buf, (size_t)len);
     guard[0] = 0x00U;
-    check_i32(slcan_bin_decode_stats_response(guard, (size_t)len, &decoded),
+    check_i32(slcan_bin_decode_stats_response(guard, (size_t)len, &decoded,
+                                              SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_MAGIC, "stats bad magic rejected");
     memcpy(guard, buf, (size_t)len);
     guard[1] = SLCAN_BIN_TYPE_STATS_QUERY;
-    check_i32(slcan_bin_decode_stats_response(guard, (size_t)len, &decoded),
+    check_i32(slcan_bin_decode_stats_response(guard, (size_t)len, &decoded,
+                                              SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_TYPE, "stats wrong type rejected");
-    check_i32(slcan_bin_decode_stats_response(NULL, (size_t)len, &decoded),
+    check_i32(slcan_bin_decode_stats_response(NULL, (size_t)len, &decoded,
+                                              SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_ARG, "stats NULL input rejected");
-    check_i32(slcan_bin_decode_stats_response(buf, (size_t)len, NULL),
+    check_i32(slcan_bin_decode_stats_response(buf, (size_t)len, NULL,
+                                              SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_ARG, "stats NULL output rejected");
-    check_i32(slcan_bin_encode_stats(NULL, 64U, &stats),
+    check_i32(slcan_bin_encode_stats(NULL, 64U, &stats, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_ARG, "stats NULL encode buffer rejected");
-    check_i32(slcan_bin_encode_stats(buf, 64U, NULL),
+    check_i32(slcan_bin_encode_stats(buf, 64U, NULL, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_ARG, "stats NULL stats rejected");
 
     const uint8_t query[2] = {SLCAN_BIN_MAGIC, SLCAN_BIN_TYPE_STATS_QUERY};
-    check_i32(slcan_bin_decode_stats_request(query, 2U), SLCAN_BIN_OK,
-              "stats query accepted");
-    check_i32(slcan_bin_decode_stats_request(NULL, 2U),
+    check_i32(slcan_bin_decode_stats_request(query, 2U, SLCAN_BIN_PROTO_V1),
+              SLCAN_BIN_OK, "v1 stats query accepted");
+    check_i32(slcan_bin_decode_stats_request(NULL, 2U, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_ARG, "stats query NULL rejected");
-    check_i32(slcan_bin_decode_stats_request(query, 0U),
+    check_i32(slcan_bin_decode_stats_request(query, 0U, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_TRUNCATED, "stats query empty rejected");
-    check_i32(slcan_bin_decode_stats_request(query, 1U),
+    check_i32(slcan_bin_decode_stats_request(query, 1U, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_TRUNCATED, "stats query short rejected");
-    check_i32(slcan_bin_decode_stats_request(query, 3U),
+    check_i32(slcan_bin_decode_stats_request(query, 3U, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_TRAILING, "stats query trailing rejected");
+
+    uint8_t query_v2[8];
+    int32_t qlen = slcan_bin_encode_stats_request(query_v2, sizeof(query_v2),
+                                                  SLCAN_BIN_PROTO_V2);
+    check_i32(qlen, 4, "v2 stats query length == 4");
+    check_i32(slcan_bin_decode_stats_request(query_v2, (size_t)qlen,
+                                             SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_OK, "v2 stats query accepted");
+    query_v2[3] ^= 0x01U;
+    check_i32(slcan_bin_decode_stats_request(query_v2, (size_t)qlen,
+                                             SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_ERR_CRC, "v2 stats query corruption rejected");
 
     const uint8_t bad_magic[2] = {0x00U, SLCAN_BIN_TYPE_STATS_QUERY};
     const uint8_t bad_type[2] = {SLCAN_BIN_MAGIC, SLCAN_BIN_TYPE_TX_BATCH};
-    check_i32(slcan_bin_decode_stats_request(bad_magic, 2U),
+    check_i32(slcan_bin_decode_stats_request(bad_magic, 2U,
+                                             SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_MAGIC, "stats query bad magic rejected");
-    check_i32(slcan_bin_decode_stats_request(bad_type, 2U),
+    check_i32(slcan_bin_decode_stats_request(bad_type, 2U,
+                                             SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_TYPE, "stats query bad type rejected");
 }
 
@@ -546,13 +802,14 @@ static void test_tx_done(void)
     uint8_t buf[16];
     uint8_t guard[16];
 
-    printf("case: TX done record (0x82)\n");
+    printf("case: TX done record (0x82, v1 + v2)\n");
 
     done.completed = 0x01020304U;
     done.dropped = 0xA0B0C0D0U;
 
-    int32_t len = slcan_bin_encode_tx_done(buf, sizeof(buf), &done);
-    check_i32(len, 10, "tx_done length == 10");
+    int32_t len = slcan_bin_encode_tx_done(buf, sizeof(buf), &done,
+                                           SLCAN_BIN_PROTO_V1);
+    check_i32(len, 10, "v1 tx_done length == 10");
     check(buf[0] == SLCAN_BIN_MAGIC, "tx_done magic");
     check(buf[1] == SLCAN_BIN_TYPE_TX_DONE, "tx_done type");
     check(buf[2] == 0x04U && buf[3] == 0x03U && buf[4] == 0x02U &&
@@ -562,34 +819,49 @@ static void test_tx_done(void)
               buf[9] == 0xA0U,
           "tx_done dropped LE");
 
-    check_i32(slcan_bin_decode_tx_done(buf, (size_t)len, &decoded),
-              SLCAN_BIN_OK, "tx_done decode OK");
+    check_i32(slcan_bin_decode_tx_done(buf, (size_t)len, &decoded,
+                                       SLCAN_BIN_PROTO_V1),
+              SLCAN_BIN_OK, "v1 tx_done decode OK");
     check(decoded.completed == done.completed, "tx_done completed round-trip");
     check(decoded.dropped == done.dropped, "tx_done dropped round-trip");
 
+    uint8_t v2[16];
+    int32_t len2 = slcan_bin_encode_tx_done(v2, sizeof(v2), &done,
+                                            SLCAN_BIN_PROTO_V2);
+    check_i32(len2, 12, "v2 tx_done length == 12");
+    check_crc_tail(v2, (size_t)len2);
+    check_i32(slcan_bin_decode_tx_done(v2, (size_t)len2, &decoded,
+                                       SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_OK, "v2 tx_done decode OK");
+    v2[4] ^= 0x01U;
+    check_i32(slcan_bin_decode_tx_done(v2, (size_t)len2, &decoded,
+                                       SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_ERR_CRC, "v2 tx_done corruption rejected");
+
     memset(guard, 0xA5, sizeof(guard));
-    check_i32(slcan_bin_encode_tx_done(guard, 9U, &done),
+    check_i32(slcan_bin_encode_tx_done(guard, 9U, &done, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_CAPACITY, "tx_done short buffer rejected");
     check(guard[9] == 0xA5U, "tx_done leaves tail untouched");
-    check_i32(slcan_bin_decode_tx_done(buf, 9U, &decoded),
+    check_i32(slcan_bin_decode_tx_done(buf, 9U, &decoded, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_TRUNCATED, "tx_done truncated rejected");
-    check_i32(slcan_bin_decode_tx_done(buf, 11U, &decoded),
+    check_i32(slcan_bin_decode_tx_done(buf, 11U, &decoded, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_TRAILING, "tx_done trailing rejected");
-    check_i32(slcan_bin_decode_tx_done(NULL, 10U, &decoded),
+    check_i32(slcan_bin_decode_tx_done(NULL, 10U, &decoded,
+                                       SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_ARG, "tx_done NULL input rejected");
-    check_i32(slcan_bin_decode_tx_done(buf, 10U, NULL),
+    check_i32(slcan_bin_decode_tx_done(buf, 10U, NULL, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_ARG, "tx_done NULL output rejected");
-    check_i32(slcan_bin_encode_tx_done(NULL, 10U, &done),
+    check_i32(slcan_bin_encode_tx_done(NULL, 10U, &done, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_ARG, "tx_done NULL buffer rejected");
-    check_i32(slcan_bin_encode_tx_done(buf, 10U, NULL),
+    check_i32(slcan_bin_encode_tx_done(buf, 10U, NULL, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_ARG, "tx_done NULL value rejected");
 
     buf[0] = 0x00U;
-    check_i32(slcan_bin_decode_tx_done(buf, 10U, &decoded),
+    check_i32(slcan_bin_decode_tx_done(buf, 10U, &decoded, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_MAGIC, "tx_done bad magic rejected");
     buf[0] = SLCAN_BIN_MAGIC;
     buf[1] = SLCAN_BIN_TYPE_STATS_RESPONSE;
-    check_i32(slcan_bin_decode_tx_done(buf, 10U, &decoded),
+    check_i32(slcan_bin_decode_tx_done(buf, 10U, &decoded, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_TYPE, "tx_done wrong type rejected");
 }
 
@@ -599,38 +871,297 @@ static void test_error_record(void)
     uint8_t code = 0;
     uint8_t guard[8];
 
-    printf("case: error record (0x84)\n");
+    printf("case: error record (0x84, v1 + v2)\n");
 
-    int32_t len = slcan_bin_encode_error(buf, sizeof(buf), SLCAN_BIN_ERRC_FLAGS);
-    check_i32(len, 3, "error record length == 3");
+    int32_t len = slcan_bin_encode_error(buf, sizeof(buf),
+                                         SLCAN_BIN_ERRC_FLAGS,
+                                         SLCAN_BIN_PROTO_V1);
+    check_i32(len, 3, "v1 error record length == 3");
     check(buf[0] == SLCAN_BIN_MAGIC, "error magic");
     check(buf[1] == SLCAN_BIN_TYPE_ERROR, "error type");
     check(buf[2] == SLCAN_BIN_ERRC_FLAGS, "error code");
 
-    check_i32(slcan_bin_decode_error(buf, (size_t)len, &code), SLCAN_BIN_OK,
-              "error decode OK");
+    check_i32(slcan_bin_decode_error(buf, (size_t)len, &code,
+                                     SLCAN_BIN_PROTO_V1),
+              SLCAN_BIN_OK, "v1 error decode OK");
     check(code == SLCAN_BIN_ERRC_FLAGS, "error code round-trip");
 
+    int32_t len2 = slcan_bin_encode_error(buf, sizeof(buf),
+                                          SLCAN_BIN_ERRC_CRC,
+                                          SLCAN_BIN_PROTO_V2);
+    check_i32(len2, 5, "v2 error record length == 5");
+    check_crc_tail(buf, (size_t)len2);
+    check_i32(slcan_bin_decode_error(buf, (size_t)len2, &code,
+                                     SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_OK, "v2 error decode OK");
+    check(code == SLCAN_BIN_ERRC_CRC, "v2 CRC error code round-trip");
+    buf[2] = SLCAN_BIN_ERRC_SYNC;
+    check_i32(slcan_bin_decode_error(buf, (size_t)len2, &code,
+                                     SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_ERR_CRC, "v2 error corruption rejected");
+
     memset(guard, 0xA5, sizeof(guard));
-    check_i32(slcan_bin_encode_error(guard, 2U, 1U),
+    check_i32(slcan_bin_encode_error(guard, 2U, 1U, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_CAPACITY, "error short buffer rejected");
     check(guard[2] == 0xA5U, "error leaves tail untouched");
-    check_i32(slcan_bin_decode_error(buf, 2U, &code),
+    check_i32(slcan_bin_decode_error(buf, 2U, &code, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_TRUNCATED, "error truncated rejected");
-    check_i32(slcan_bin_decode_error(buf, 4U, &code),
+    check_i32(slcan_bin_decode_error(buf, 4U, &code, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_TRAILING, "error trailing rejected");
-    check_i32(slcan_bin_decode_error(NULL, 3U, &code),
+    check_i32(slcan_bin_decode_error(NULL, 3U, &code, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_ARG, "error NULL input rejected");
-    check_i32(slcan_bin_decode_error(buf, 3U, NULL),
+    check_i32(slcan_bin_decode_error(buf, 3U, NULL, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_ARG, "error NULL output rejected");
 
     buf[0] = 0x00U;
-    check_i32(slcan_bin_decode_error(buf, 3U, &code),
+    check_i32(slcan_bin_decode_error(buf, 3U, &code, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_MAGIC, "error bad magic rejected");
     buf[0] = SLCAN_BIN_MAGIC;
     buf[1] = SLCAN_BIN_TYPE_TX_DONE;
-    check_i32(slcan_bin_decode_error(buf, 3U, &code),
+    check_i32(slcan_bin_decode_error(buf, 3U, &code, SLCAN_BIN_PROTO_V1),
               SLCAN_BIN_ERR_TYPE, "error wrong type rejected");
+}
+
+/* --- enter / exit ------------------------------------------------------ */
+
+static void test_enter_exit(void)
+{
+    uint8_t buf[16];
+    uint8_t proto = 0;
+    uint8_t flags = 0xFFU;
+
+    printf("case: enter/exit records (legacy v1, explicit v1, v2)\n");
+
+    /* legacy v1：2 字节 */
+    const uint8_t legacy[2] = {SLCAN_BIN_MAGIC, SLCAN_BIN_TYPE_ENTER};
+    check_i32(slcan_bin_decode_enter(legacy, 2U, &proto, &flags),
+              SLCAN_BIN_OK, "legacy v1 enter accepted");
+    check(proto == SLCAN_BIN_PROTO_V1 && flags == 0U, "legacy v1 proto/flags");
+
+    /* 显式 v1：3 字节 */
+    const uint8_t explicit_v1[3] = {SLCAN_BIN_MAGIC, SLCAN_BIN_TYPE_ENTER,
+                                    SLCAN_BIN_PROTO_V1};
+    check_i32(slcan_bin_decode_enter(explicit_v1, 3U, &proto, &flags),
+              SLCAN_BIN_OK, "explicit v1 enter accepted");
+    check(proto == SLCAN_BIN_PROTO_V1, "explicit v1 proto");
+
+    /* v2：6 字节，CRC 覆盖 55 00 02 flags */
+    int32_t len = slcan_bin_encode_enter(buf, sizeof(buf),
+                                         SLCAN_BIN_PROTO_V2, 0U);
+    check_i32(len, 6, "v2 enter length == 6");
+    check(buf[0] == SLCAN_BIN_MAGIC && buf[1] == SLCAN_BIN_TYPE_ENTER &&
+              buf[2] == SLCAN_BIN_PROTO_V2 && buf[3] == 0U,
+          "v2 enter header");
+    check_crc_tail(buf, (size_t)len);
+    check_i32(slcan_bin_decode_enter(buf, (size_t)len, &proto, &flags),
+              SLCAN_BIN_OK, "v2 enter accepted");
+    check(proto == SLCAN_BIN_PROTO_V2 && flags == 0U, "v2 enter proto/flags");
+
+    buf[len - 1] ^= 0x01U;
+    check_i32(slcan_bin_decode_enter(buf, (size_t)len, &proto, &flags),
+              SLCAN_BIN_ERR_CRC, "v2 enter CRC corruption rejected");
+
+    /* flags 非 0 必须拒绝（先重算 CRC） */
+    uint8_t flagged[6] = {SLCAN_BIN_MAGIC, SLCAN_BIN_TYPE_ENTER,
+                          SLCAN_BIN_PROTO_V2, 1U, 0U, 0U};
+    uint16_t crc = slcan_bin_crc16_ccitt_false(flagged, 4U);
+    flagged[4] = (uint8_t)(crc & 0xFFU);
+    flagged[5] = (uint8_t)(crc >> 8);
+    check_i32(slcan_bin_decode_enter(flagged, 6U, &proto, &flags),
+              SLCAN_BIN_ERR_FLAGS, "v2 enter nonzero flags rejected");
+
+    /* 非法版本 */
+    uint8_t bad_ver[3] = {SLCAN_BIN_MAGIC, SLCAN_BIN_TYPE_ENTER, 3U};
+    check_i32(slcan_bin_decode_enter(bad_ver, 3U, &proto, &flags),
+              SLCAN_BIN_ERR_PROTO, "unknown enter version rejected");
+
+    check_i32(slcan_bin_decode_enter(legacy, 1U, &proto, &flags),
+              SLCAN_BIN_ERR_TRUNCATED, "short enter rejected");
+    check_i32(slcan_bin_decode_enter(explicit_v1, 2U, &proto, &flags),
+              SLCAN_BIN_OK, "2-byte prefix is legacy v1");
+    check_i32(slcan_bin_decode_enter(explicit_v1, 4U, &proto, &flags),
+              SLCAN_BIN_ERR_TRAILING, "v1 enter trailing rejected");
+    check_i32(slcan_bin_decode_enter(NULL, 2U, &proto, &flags),
+              SLCAN_BIN_ERR_ARG, "enter NULL rejected");
+
+    /* exit */
+    len = slcan_bin_encode_exit(buf, sizeof(buf), SLCAN_BIN_PROTO_V1);
+    check_i32(len, 2, "v1 exit length == 2");
+    check_i32(slcan_bin_decode_exit(buf, (size_t)len, SLCAN_BIN_PROTO_V1),
+              SLCAN_BIN_OK, "v1 exit accepted");
+    len = slcan_bin_encode_exit(buf, sizeof(buf), SLCAN_BIN_PROTO_V2);
+    check_i32(len, 4, "v2 exit length == 4");
+    check_crc_tail(buf, (size_t)len);
+    check_i32(slcan_bin_decode_exit(buf, (size_t)len, SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_OK, "v2 exit accepted");
+    buf[3] ^= 0x01U;
+    check_i32(slcan_bin_decode_exit(buf, (size_t)len, SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_ERR_CRC, "v2 exit corruption rejected");
+}
+
+/* --- autobaud / filter ------------------------------------------------- */
+
+static void test_autobaud(void)
+{
+    slcan_bin_autobaud_request_t request = {100U};
+    slcan_bin_autobaud_request_t req_out;
+    slcan_bin_autobaud_response_t response = {6U, 10U, 900U};
+    slcan_bin_autobaud_response_t resp_out;
+    uint8_t buf[32];
+    uint8_t guard[32];
+
+    printf("case: autobaud records and candidate selection\n");
+
+    check(slcan_bin_autobaud_rates[0] == 10000U, "rate[0] == 10k");
+    check(slcan_bin_autobaud_rates[6] == 500000U, "rate[6] == 500k");
+    check(slcan_bin_autobaud_rates[8] == 1000000U, "rate[8] == 1M");
+
+    int32_t len = slcan_bin_encode_autobaud_request(
+        buf, sizeof(buf), &request, SLCAN_BIN_PROTO_V1);
+    check_i32(len, 4, "v1 autobaud request length == 4");
+    check_i32(slcan_bin_decode_autobaud_request(buf, (size_t)len, &req_out,
+                                                SLCAN_BIN_PROTO_V1),
+              SLCAN_BIN_OK, "v1 autobaud request decode");
+    check(req_out.timeout_ms == 100U, "v1 autobaud timeout round-trip");
+
+    len = slcan_bin_encode_autobaud_request(buf, sizeof(buf), &request,
+                                            SLCAN_BIN_PROTO_V2);
+    check_i32(len, 6, "v2 autobaud request length == 6");
+    check_crc_tail(buf, (size_t)len);
+    check_i32(slcan_bin_decode_autobaud_request(buf, (size_t)len, &req_out,
+                                                SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_OK, "v2 autobaud request decode");
+    buf[2] ^= 0x01U;
+    check_i32(slcan_bin_decode_autobaud_request(buf, (size_t)len, &req_out,
+                                                SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_ERR_CRC, "v2 autobaud request corruption rejected");
+
+    len = slcan_bin_encode_autobaud_response(buf, sizeof(buf), &response,
+                                             SLCAN_BIN_PROTO_V1);
+    check_i32(len, 7, "v1 autobaud response length == 7");
+    check(buf[2] == 6U, "autobaud rate code");
+    check_i32(slcan_bin_decode_autobaud_response(buf, (size_t)len, &resp_out,
+                                                 SLCAN_BIN_PROTO_V1),
+              SLCAN_BIN_OK, "v1 autobaud response decode");
+    check(resp_out.rate_code == 6U && resp_out.detected == 10U &&
+              resp_out.elapsed_ms == 900U,
+          "v1 autobaud response values");
+
+    len = slcan_bin_encode_autobaud_response(buf, sizeof(buf), &response,
+                                             SLCAN_BIN_PROTO_V2);
+    check_i32(len, 9, "v2 autobaud response length == 9");
+    check_crc_tail(buf, (size_t)len);
+    check_i32(slcan_bin_decode_autobaud_response(buf, (size_t)len, &resp_out,
+                                                 SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_OK, "v2 autobaud response decode");
+    buf[7] ^= 0x01U;
+    check_i32(slcan_bin_decode_autobaud_response(buf, (size_t)len, &resp_out,
+                                                 SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_ERR_CRC, "v2 autobaud response corruption rejected");
+
+    /* 未检测到速率 */
+    response.rate_code = SLCAN_BIN_AUTOBAUD_RATE_NONE;
+    response.detected = 0U;
+    len = slcan_bin_encode_autobaud_response(buf, sizeof(buf), &response,
+                                             SLCAN_BIN_PROTO_V1);
+    check_i32(len, 7, "no-rate response encodes");
+    check_i32(slcan_bin_decode_autobaud_response(buf, (size_t)len, &resp_out,
+                                                 SLCAN_BIN_PROTO_V1),
+              SLCAN_BIN_OK, "no-rate response decodes");
+    check(resp_out.rate_code == SLCAN_BIN_AUTOBAUD_RATE_NONE,
+          "no-rate response code");
+
+    /* 非法 rate_code */
+    response.rate_code = 9U;
+    check_i32(slcan_bin_encode_autobaud_response(buf, sizeof(buf), &response,
+                                                 SLCAN_BIN_PROTO_V1),
+              SLCAN_BIN_ERR_ARG, "invalid rate code rejected on encode");
+    response.rate_code = 6U;
+
+    memset(guard, 0xA5, sizeof(guard));
+    check_i32(slcan_bin_encode_autobaud_request(guard, 3U, &request,
+                                                SLCAN_BIN_PROTO_V1),
+              SLCAN_BIN_ERR_CAPACITY, "autobaud short buffer rejected");
+    check(guard[3] == 0xA5U, "autobaud leaves tail untouched");
+
+    const uint16_t counts[9] = {0, 0, 5, 0, 0, 0, 0, 0, 0};
+    check_i32(slcan_bin_autobaud_choose(counts, 9U), 2,
+              "choose first nonzero candidate");
+    const uint16_t zeros[9] = {0};
+    check_i32(slcan_bin_autobaud_choose(zeros, 9U), -1,
+              "choose none -> -1");
+    check_i32(slcan_bin_autobaud_choose(NULL, 9U), -1, "choose NULL -> -1");
+    check_i32(slcan_bin_autobaud_choose(counts, 0U), -1, "choose count 0 -> -1");
+    check_i32(slcan_bin_autobaud_choose(counts, 10U), -1,
+              "choose count > table -> -1");
+}
+
+static void test_filter(void)
+{
+    slcan_bin_filter_t filter = {0x123U, 0x7FFU, 0x1ABCDE00U, 0x1FFFFFFFU};
+    slcan_bin_filter_t out;
+    uint8_t buf[32];
+    uint8_t guard[32];
+
+    printf("case: filter request/ack (v1 + v2)\n");
+
+    int32_t len = slcan_bin_encode_filter_request(buf, sizeof(buf), &filter,
+                                                  SLCAN_BIN_PROTO_V1);
+    check_i32(len, 14, "v1 filter request length == 14");
+    check(buf[2] == 0x23U && buf[3] == 0x01U, "std id LE");
+    check(buf[4] == 0xFFU && buf[5] == 0x07U, "std mask LE");
+    check_i32(slcan_bin_decode_filter_request(buf, (size_t)len, &out,
+                                              SLCAN_BIN_PROTO_V1),
+              SLCAN_BIN_OK, "v1 filter request decode");
+    check(out.std_id == filter.std_id && out.std_mask == filter.std_mask,
+          "std filter round-trip");
+    check(out.ext_id == filter.ext_id && out.ext_mask == filter.ext_mask,
+          "ext filter round-trip");
+
+    len = slcan_bin_encode_filter_request(buf, sizeof(buf), &filter,
+                                          SLCAN_BIN_PROTO_V2);
+    check_i32(len, 16, "v2 filter request length == 16");
+    check_crc_tail(buf, (size_t)len);
+    check_i32(slcan_bin_decode_filter_request(buf, (size_t)len, &out,
+                                              SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_OK, "v2 filter request decode");
+    buf[6] ^= 0x01U;
+    check_i32(slcan_bin_decode_filter_request(buf, (size_t)len, &out,
+                                              SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_ERR_CRC, "v2 filter request corruption rejected");
+
+    len = slcan_bin_encode_filter_ack(buf, sizeof(buf), &filter,
+                                      SLCAN_BIN_PROTO_V2);
+    check_i32(len, 16, "v2 filter ack length == 16");
+    check(buf[1] == SLCAN_BIN_TYPE_FILTER_ACK, "filter ack type");
+    check_i32(slcan_bin_decode_filter_ack(buf, (size_t)len, &out,
+                                          SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_OK, "v2 filter ack decode");
+    check_i32(slcan_bin_decode_filter_request(buf, (size_t)len, &out,
+                                              SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_ERR_TYPE, "filter ack is not a request");
+
+    /* 越界 ID / mask */
+    slcan_bin_filter_t bad = {0x800U, 0U, 0U, 0U};
+    check_i32(slcan_bin_encode_filter_request(buf, sizeof(buf), &bad,
+                                              SLCAN_BIN_PROTO_V1),
+              SLCAN_BIN_ERR_ID, "std id > 0x7FF rejected");
+    bad.std_id = 0U;
+    bad.ext_id = 0x20000000U;
+    check_i32(slcan_bin_encode_filter_request(buf, sizeof(buf), &bad,
+                                              SLCAN_BIN_PROTO_V1),
+              SLCAN_BIN_ERR_ID, "ext id > 0x1FFFFFFF rejected");
+    bad.ext_id = 0U;
+    bad.std_mask = 0x800U;
+    check_i32(slcan_bin_encode_filter_request(buf, sizeof(buf), &bad,
+                                              SLCAN_BIN_PROTO_V1),
+              SLCAN_BIN_ERR_ID, "std mask > 0x7FF rejected");
+
+    memset(guard, 0xA5, sizeof(guard));
+    check_i32(slcan_bin_encode_filter_request(guard, 13U, &filter,
+                                              SLCAN_BIN_PROTO_V1),
+              SLCAN_BIN_ERR_CAPACITY, "filter short buffer rejected");
+    check(guard[13] == 0xA5U, "filter leaves tail untouched");
 }
 
 static void test_error_code_mapping(void)
@@ -660,6 +1191,10 @@ static void test_error_code_mapping(void)
     check(slcan_bin_error_code(SLCAN_BIN_ERR_TRAILING) ==
               SLCAN_BIN_ERRC_TRAILING,
           "ERR_TRAILING -> 10");
+    check(slcan_bin_error_code(SLCAN_BIN_ERR_CRC) == SLCAN_BIN_ERRC_CRC,
+          "ERR_CRC -> 12");
+    check(slcan_bin_error_code(SLCAN_BIN_ERR_PROTO) == SLCAN_BIN_ERRC_PROTO,
+          "ERR_PROTO -> 14");
     check(slcan_bin_error_code(0) == SLCAN_BIN_ERRC_NONE, "OK -> 0");
     check(slcan_bin_error_code(-99) == SLCAN_BIN_ERRC_NONE,
           "unknown negative -> 0");
@@ -698,10 +1233,10 @@ static void test_timestamp_extend(void)
 static void test_fuzz_decode(void)
 {
     slcan_bin_frame_t frames[16];
-    uint8_t buf[300];
+    uint8_t buf[320];
     const int iterations = 100000;
 
-    printf("case: decoder fuzz %d iterations\n", iterations);
+    printf("case: v1/v2 decoder fuzz %d iterations\n", iterations);
     rng_state = 0xC0FFEE01U;
 
     for (int iter = 0; iter < iterations; iter++)
@@ -723,27 +1258,46 @@ static void test_fuzz_decode(void)
                 buf[2] = (uint8_t)(rng_next() % 20U);
         }
 
-        int32_t rc = slcan_bin_decode_tx_batch(buf, len, frames, 16);
-        if (rc > 0 && rc > (int32_t)SLCAN_BIN_MAX_BATCH)
+        for (uint8_t proto = SLCAN_BIN_PROTO_V1;
+             proto <= SLCAN_BIN_PROTO_V2; proto++)
         {
-            failures++;
-            printf("FAIL: decoder fuzz returned %d records at iteration %d\n",
-                   (int)rc, iter);
-            return;
-        }
+            int32_t rc = slcan_bin_decode_tx_batch(buf, len, frames, 16, proto);
+            if (rc > 0 && rc > (int32_t)SLCAN_BIN_MAX_BATCH)
+            {
+                failures++;
+                printf("FAIL: decoder fuzz returned %d at iteration %d\n",
+                       (int)rc, iter);
+                return;
+            }
 
-        rc = slcan_bin_decode_rx_report(buf, len, frames, 16);
-        if (rc > 0 && rc > (int32_t)SLCAN_BIN_MAX_BATCH)
-        {
-            failures++;
-            printf("FAIL: RX decoder fuzz returned %d at iteration %d\n",
-                   (int)rc, iter);
-            return;
-        }
+            rc = slcan_bin_decode_rx_report(buf, len, frames, 16, proto);
+            if (rc > 0 && rc > (int32_t)SLCAN_BIN_MAX_BATCH)
+            {
+                failures++;
+                printf("FAIL: RX decoder fuzz returned %d at iteration %d\n",
+                       (int)rc, iter);
+                return;
+            }
 
-        slcan_bin_stats_t stats;
-        (void)slcan_bin_decode_stats_response(buf, len, &stats);
-        (void)slcan_bin_decode_stats_request(buf, len);
+            slcan_bin_stats_t stats;
+            (void)slcan_bin_decode_stats_response(buf, len, &stats, proto);
+            (void)slcan_bin_decode_stats_request(buf, len, proto);
+            uint8_t code;
+            (void)slcan_bin_decode_error(buf, len, &code, proto);
+            slcan_bin_tx_done_t done;
+            (void)slcan_bin_decode_tx_done(buf, len, &done, proto);
+            slcan_bin_autobaud_request_t req;
+            (void)slcan_bin_decode_autobaud_request(buf, len, &req, proto);
+            slcan_bin_autobaud_response_t resp;
+            (void)slcan_bin_decode_autobaud_response(buf, len, &resp, proto);
+            slcan_bin_filter_t filter;
+            (void)slcan_bin_decode_filter_request(buf, len, &filter, proto);
+            (void)slcan_bin_decode_filter_ack(buf, len, &filter, proto);
+            uint8_t p;
+            uint8_t f;
+            (void)slcan_bin_decode_enter(buf, len, &p, &f);
+            (void)slcan_bin_decode_exit(buf, len, proto);
+        }
     }
 
     check(1, "decoder fuzz completed");
@@ -789,7 +1343,7 @@ static void test_fuzz_roundtrip(void)
 {
     const int iterations = 100000;
 
-    printf("case: round-trip fuzz %d iterations\n", iterations);
+    printf("case: v1/v2 round-trip fuzz %d iterations\n", iterations);
     rng_state = 0xDEADBEEFU;
 
     for (int iter = 0; iter < iterations; iter++)
@@ -798,13 +1352,16 @@ static void test_fuzz_roundtrip(void)
         slcan_bin_frame_t decoded[4];
         uint8_t buf[512];
         uint8_t count = (uint8_t)(1U + rng_next() % 4U);
+        uint8_t proto = (rng_next() & 1U) ? SLCAN_BIN_PROTO_V1
+                                          : SLCAN_BIN_PROTO_V2;
 
         for (uint8_t i = 0; i < count; i++)
         {
             make_random_frame(&frames[i]);
         }
 
-        int32_t len = slcan_bin_encode_tx_batch(buf, sizeof(buf), frames, count);
+        int32_t len = slcan_bin_encode_tx_batch(buf, sizeof(buf), frames,
+                                                count, proto);
         if (len <= 0)
         {
             failures++;
@@ -813,7 +1370,8 @@ static void test_fuzz_roundtrip(void)
             return;
         }
 
-        int32_t got = slcan_bin_decode_tx_batch(buf, (size_t)len, decoded, 4);
+        int32_t got = slcan_bin_decode_tx_batch(buf, (size_t)len, decoded, 4,
+                                                proto);
         if (got != (int32_t)count)
         {
             failures++;
@@ -841,15 +1399,20 @@ static void test_fuzz_roundtrip(void)
 
 int main(void)
 {
-    printf("slcan_bin codec test\n");
+    printf("slcan_bin codec test (Phase 3)\n");
 
+    test_crc16();
     test_tx_roundtrip();
+    test_tx_v2();
     test_tx_encode_capacity();
     test_tx_decode_malformed();
     test_rx_record();
     test_stats();
     test_tx_done();
     test_error_record();
+    test_enter_exit();
+    test_autobaud();
+    test_filter();
     test_error_code_mapping();
     test_timestamp_extend();
     test_fuzz_decode();

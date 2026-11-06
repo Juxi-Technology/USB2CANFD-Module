@@ -2,6 +2,7 @@
 // slcan_bin: 紧凑二进制批量协议编解码（纯逻辑，无硬件依赖）
 //
 // 线格式与 flags 定义见 slcan_bin.h 顶部注释。
+// v2 在每条记录末尾追加 CRC-16/CCITT-FALSE（LE），覆盖 magic..payload。
 //
 
 #include "slcan_bin.h"
@@ -11,6 +12,82 @@
 // FDCAN DLC 码 -> 数据字节数
 static const uint8_t slcan_bin_dlc_bytes[16] = {
     0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64};
+
+// CRC-16/CCITT-FALSE 半字节查表（poly 0x1021，init 0xFFFF，不反射）
+static const uint16_t slcan_bin_crc16_nibble[16] = {
+    0x0000U, 0x1021U, 0x2042U, 0x3063U, 0x4084U, 0x50A5U, 0x60C6U, 0x70E7U,
+    0x8108U, 0x9129U, 0xA14AU, 0xB16BU, 0xC18CU, 0xD1ADU, 0xE1CEU, 0xF1EFU};
+
+// 自动波特率候选表：索引与 SLCAN S 索引一致
+const uint32_t slcan_bin_autobaud_rates[SLCAN_BIN_AUTOBAUD_RATE_COUNT] = {
+    10000U, 20000U, 50000U, 100000U, 125000U, 250000U, 500000U, 800000U,
+    1000000U};
+
+static uint16_t slcan_bin_crc16_update(uint16_t crc, uint8_t byte)
+{
+    crc ^= (uint16_t)byte << 8;
+    crc = (uint16_t)((crc << 4) ^
+                     slcan_bin_crc16_nibble[(crc >> 12) & 0x0FU]);
+    crc = (uint16_t)((crc << 4) ^
+                     slcan_bin_crc16_nibble[(crc >> 12) & 0x0FU]);
+    return crc;
+}
+
+uint16_t slcan_bin_crc16_ccitt_false(const uint8_t *data, size_t len)
+{
+    uint16_t crc = 0xFFFFU;
+
+    if (data == NULL)
+        return crc;
+
+    for (size_t i = 0; i < len; i++)
+        crc = slcan_bin_crc16_update(crc, data[i]);
+
+    return crc;
+}
+
+static int slcan_bin_proto_valid(uint8_t proto)
+{
+    return (proto == SLCAN_BIN_PROTO_V1) || (proto == SLCAN_BIN_PROTO_V2);
+}
+
+static size_t slcan_bin_proto_crc_len(uint8_t proto)
+{
+    return (proto == SLCAN_BIN_PROTO_V2) ? SLCAN_BIN_CRC_LEN : 0U;
+}
+
+// 追加 CRC（v2）并返回新长度；v1 原样返回。调用方已预留 crc_len。
+static int32_t slcan_bin_append_crc(uint8_t *out, size_t out_cap,
+                                    size_t offset, uint8_t proto)
+{
+    if (proto == SLCAN_BIN_PROTO_V1)
+        return (int32_t)offset;
+
+    if (offset + SLCAN_BIN_CRC_LEN > out_cap)
+        return SLCAN_BIN_ERR_CAPACITY;
+
+    uint16_t crc = slcan_bin_crc16_ccitt_false(out, offset);
+    out[offset++] = (uint8_t)(crc & 0xFFU);
+    out[offset++] = (uint8_t)(crc >> 8);
+
+    return (int32_t)offset;
+}
+
+static int32_t slcan_bin_verify_crc(const uint8_t *in, size_t in_len,
+                                    uint8_t proto)
+{
+    if (proto == SLCAN_BIN_PROTO_V1)
+        return SLCAN_BIN_OK;
+
+    if (in_len < SLCAN_BIN_CRC_LEN)
+        return SLCAN_BIN_ERR_TRUNCATED;
+
+    uint16_t expected = (uint16_t)in[in_len - 2U] |
+                        ((uint16_t)in[in_len - 1U] << 8);
+    uint16_t actual = slcan_bin_crc16_ccitt_false(in, in_len - 2U);
+
+    return (expected == actual) ? SLCAN_BIN_OK : SLCAN_BIN_ERR_CRC;
+}
 
 static void slcan_bin_put_u32_le(uint8_t *out, uint32_t value)
 {
@@ -26,6 +103,17 @@ static uint32_t slcan_bin_get_u32_le(const uint8_t *in)
            ((uint32_t)in[1] << 8) |
            ((uint32_t)in[2] << 16) |
            ((uint32_t)in[3] << 24);
+}
+
+static void slcan_bin_put_u16_le(uint8_t *out, uint16_t value)
+{
+    out[0] = (uint8_t)(value & 0xFFU);
+    out[1] = (uint8_t)(value >> 8);
+}
+
+static uint16_t slcan_bin_get_u16_le(const uint8_t *in)
+{
+    return (uint16_t)((uint16_t)in[0] | ((uint16_t)in[1] << 8));
 }
 
 // 只校验 flags 与 dlc，不校验 ID
@@ -108,11 +196,149 @@ static int32_t slcan_bin_record_len(const slcan_bin_frame_t *frame,
     return len;
 }
 
+// ---------------------------------------------------------------------------
+// 进入 / 退出
+// ---------------------------------------------------------------------------
+
+int32_t slcan_bin_encode_enter(uint8_t *out, size_t out_cap, uint8_t proto,
+                               uint8_t flags)
+{
+    if (out == NULL)
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (proto == SLCAN_BIN_PROTO_V1)
+    {
+        if (out_cap < 2U)
+            return SLCAN_BIN_ERR_CAPACITY;
+
+        out[0] = SLCAN_BIN_MAGIC;
+        out[1] = SLCAN_BIN_TYPE_ENTER;
+        return 2;
+    }
+
+    if (out_cap < 2U + 1U + 1U + SLCAN_BIN_CRC_LEN)
+        return SLCAN_BIN_ERR_CAPACITY;
+
+    out[0] = SLCAN_BIN_MAGIC;
+    out[1] = SLCAN_BIN_TYPE_ENTER;
+    out[2] = SLCAN_BIN_PROTO_V2;
+    out[3] = flags;
+
+    return slcan_bin_append_crc(out, out_cap, 4U, proto);
+}
+
+int32_t slcan_bin_decode_enter(const uint8_t *in, size_t in_len,
+                               uint8_t *proto, uint8_t *flags)
+{
+    if ((in == NULL) || (proto == NULL) || (flags == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (in_len < 2U)
+        return SLCAN_BIN_ERR_TRUNCATED;
+
+    if (in[0] != SLCAN_BIN_MAGIC)
+        return SLCAN_BIN_ERR_MAGIC;
+
+    if (in[1] != SLCAN_BIN_TYPE_ENTER)
+        return SLCAN_BIN_ERR_TYPE;
+
+    // 未带版本字节：legacy v1
+    if (in_len == 2U)
+    {
+        *proto = SLCAN_BIN_PROTO_V1;
+        *flags = 0U;
+        return SLCAN_BIN_OK;
+    }
+
+    if (in[2] == SLCAN_BIN_PROTO_V1)
+    {
+        if (in_len != 3U)
+            return (in_len < 3U) ? SLCAN_BIN_ERR_TRUNCATED
+                                 : SLCAN_BIN_ERR_TRAILING;
+
+        *proto = SLCAN_BIN_PROTO_V1;
+        *flags = 0U;
+        return SLCAN_BIN_OK;
+    }
+
+    if (in[2] == SLCAN_BIN_PROTO_V2)
+    {
+        if (in_len < 6U)
+            return SLCAN_BIN_ERR_TRUNCATED;
+        if (in_len > 6U)
+            return SLCAN_BIN_ERR_TRAILING;
+
+        int32_t rc = slcan_bin_verify_crc(in, in_len, SLCAN_BIN_PROTO_V2);
+        if (rc < 0)
+            return rc;
+
+        if (in[3] != 0U)
+            return SLCAN_BIN_ERR_FLAGS;
+
+        *proto = SLCAN_BIN_PROTO_V2;
+        *flags = in[3];
+        return SLCAN_BIN_OK;
+    }
+
+    return SLCAN_BIN_ERR_PROTO;
+}
+
+int32_t slcan_bin_encode_exit(uint8_t *out, size_t out_cap, uint8_t proto)
+{
+    if (out == NULL)
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (out_cap < 2U + slcan_bin_proto_crc_len(proto))
+        return SLCAN_BIN_ERR_CAPACITY;
+
+    out[0] = SLCAN_BIN_MAGIC;
+    out[1] = SLCAN_BIN_TYPE_EXIT;
+
+    return slcan_bin_append_crc(out, out_cap, 2U, proto);
+}
+
+int32_t slcan_bin_decode_exit(const uint8_t *in, size_t in_len, uint8_t proto)
+{
+    if (in == NULL)
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    size_t expected = 2U + slcan_bin_proto_crc_len(proto);
+
+    if (in_len < expected)
+        return SLCAN_BIN_ERR_TRUNCATED;
+    if (in_len > expected)
+        return SLCAN_BIN_ERR_TRAILING;
+
+    if (in[0] != SLCAN_BIN_MAGIC)
+        return SLCAN_BIN_ERR_MAGIC;
+
+    if (in[1] != SLCAN_BIN_TYPE_EXIT)
+        return SLCAN_BIN_ERR_TYPE;
+
+    return slcan_bin_verify_crc(in, in_len, proto);
+}
+
+// ---------------------------------------------------------------------------
+// TX / RX 批次
+// ---------------------------------------------------------------------------
+
 int32_t slcan_bin_encode_tx_batch(uint8_t *out, size_t out_cap,
                                   const slcan_bin_frame_t *frames,
-                                  uint8_t count)
+                                  uint8_t count, uint8_t proto)
 {
     if ((out == NULL) || (frames == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
         return SLCAN_BIN_ERR_ARG;
 
     if ((count == 0U) || (count > SLCAN_BIN_MAX_BATCH))
@@ -134,7 +360,7 @@ int32_t slcan_bin_encode_tx_batch(uint8_t *out, size_t out_cap,
         total += (size_t)record_len;
     }
 
-    if (total > out_cap)
+    if (total + slcan_bin_proto_crc_len(proto) > out_cap)
         return SLCAN_BIN_ERR_CAPACITY;
 
     size_t offset = 0;
@@ -165,18 +391,24 @@ int32_t slcan_bin_encode_tx_batch(uint8_t *out, size_t out_cap,
         }
     }
 
-    return (int32_t)offset;
+    return slcan_bin_append_crc(out, out_cap, offset, proto);
 }
 
 static int32_t slcan_bin_decode_batch(const uint8_t *in, size_t in_len,
                                       slcan_bin_frame_t *frames,
                                       size_t max_frames,
-                                      uint8_t expected_type, int is_rx)
+                                      uint8_t expected_type, int is_rx,
+                                      uint8_t proto)
 {
     if ((in == NULL) || (frames == NULL))
         return SLCAN_BIN_ERR_ARG;
 
-    if (in_len < 3U)
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    size_t crc_len = slcan_bin_proto_crc_len(proto);
+
+    if (in_len < 3U + crc_len)
         return SLCAN_BIN_ERR_TRUNCATED;
 
     if (in[0] != SLCAN_BIN_MAGIC)
@@ -192,10 +424,11 @@ static int32_t slcan_bin_decode_batch(const uint8_t *in, size_t in_len,
     if ((size_t)count > max_frames)
         return SLCAN_BIN_ERR_CAPACITY;
 
+    size_t payload_end = in_len - crc_len;
     size_t offset = 3U;
     for (uint8_t i = 0; i < count; i++)
     {
-        if ((offset > in_len) || ((in_len - offset) < 6U))
+        if ((offset > payload_end) || ((payload_end - offset) < 6U))
             return SLCAN_BIN_ERR_TRUNCATED;
 
         uint8_t flags = in[offset];
@@ -210,7 +443,7 @@ static int32_t slcan_bin_decode_batch(const uint8_t *in, size_t in_len,
         uint32_t timestamp = 0U;
         if (is_rx || ((flags & SLCAN_BIN_FLAG_TS) != 0U))
         {
-            if ((offset > in_len) || ((in_len - offset) < 4U))
+            if ((offset > payload_end) || ((payload_end - offset) < 4U))
                 return SLCAN_BIN_ERR_TRUNCATED;
 
             timestamp = slcan_bin_get_u32_le(&in[offset]);
@@ -221,7 +454,7 @@ static int32_t slcan_bin_decode_batch(const uint8_t *in, size_t in_len,
         if (payload < 0)
             return payload;
 
-        if ((offset > in_len) || ((in_len - offset) < (size_t)payload))
+        if ((offset > payload_end) || ((payload_end - offset) < (size_t)payload))
             return SLCAN_BIN_ERR_TRUNCATED;
 
         // 清零以保证 RTR / 短帧的尾部数据可预测
@@ -238,24 +471,32 @@ static int32_t slcan_bin_decode_batch(const uint8_t *in, size_t in_len,
         }
     }
 
-    if (offset != in_len)
-        return SLCAN_BIN_ERR_TRAILING;
+    if (offset != payload_end)
+        return (offset < payload_end) ? SLCAN_BIN_ERR_TRAILING
+                                      : SLCAN_BIN_ERR_TRUNCATED;
 
-    return (int32_t)count;
+    // 结构合法后再校验 CRC：截断/尾随字节优先报告为长度错误
+    return (slcan_bin_verify_crc(in, in_len, proto) < 0)
+               ? SLCAN_BIN_ERR_CRC
+               : (int32_t)count;
 }
 
 int32_t slcan_bin_decode_tx_batch(const uint8_t *in, size_t in_len,
                                   slcan_bin_frame_t *frames,
-                                  size_t max_frames)
+                                  size_t max_frames, uint8_t proto)
 {
     return slcan_bin_decode_batch(in, in_len, frames, max_frames,
-                                  SLCAN_BIN_TYPE_TX_BATCH, 0);
+                                  SLCAN_BIN_TYPE_TX_BATCH, 0, proto);
 }
 
 int32_t slcan_bin_encode_rx_record(uint8_t *out, size_t out_cap,
-                                   const slcan_bin_frame_t *frame)
+                                   const slcan_bin_frame_t *frame,
+                                   uint8_t proto)
 {
     if ((out == NULL) || (frame == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
         return SLCAN_BIN_ERR_ARG;
 
     int32_t rc = slcan_bin_validate_frame(frame->flags, frame->dlc,
@@ -268,7 +509,7 @@ int32_t slcan_bin_encode_rx_record(uint8_t *out, size_t out_cap,
         return record_len;
 
     size_t total = 3U + (size_t)record_len;
-    if (total > out_cap)
+    if (total + slcan_bin_proto_crc_len(proto) > out_cap)
         return SLCAN_BIN_ERR_CAPACITY;
 
     int32_t payload = slcan_bin_payload_len(frame->flags, frame->dlc);
@@ -291,24 +532,31 @@ int32_t slcan_bin_encode_rx_record(uint8_t *out, size_t out_cap,
         offset += (size_t)payload;
     }
 
-    return (int32_t)offset;
+    return slcan_bin_append_crc(out, out_cap, offset, proto);
 }
 
 int32_t slcan_bin_decode_rx_report(const uint8_t *in, size_t in_len,
                                    slcan_bin_frame_t *frames,
-                                   size_t max_frames)
+                                   size_t max_frames, uint8_t proto)
 {
     return slcan_bin_decode_batch(in, in_len, frames, max_frames,
-                                  SLCAN_BIN_TYPE_RX_REPORT, 1);
+                                  SLCAN_BIN_TYPE_RX_REPORT, 1, proto);
 }
 
+// ---------------------------------------------------------------------------
+// 统计 / TX 完成 / 错误
+// ---------------------------------------------------------------------------
+
 int32_t slcan_bin_encode_stats(uint8_t *out, size_t out_cap,
-                               const slcan_bin_stats_t *stats)
+                               const slcan_bin_stats_t *stats, uint8_t proto)
 {
     if ((out == NULL) || (stats == NULL))
         return SLCAN_BIN_ERR_ARG;
 
-    if (out_cap < 26U)
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (26U + slcan_bin_proto_crc_len(proto) > out_cap)
         return SLCAN_BIN_ERR_CAPACITY;
 
     size_t offset = 0;
@@ -328,17 +576,25 @@ int32_t slcan_bin_encode_stats(uint8_t *out, size_t out_cap,
     slcan_bin_put_u32_le(&out[offset], stats->bus_off_count);
     offset += 4;
 
-    return (int32_t)offset;
+    return slcan_bin_append_crc(out, out_cap, offset, proto);
 }
 
 int32_t slcan_bin_decode_stats_response(const uint8_t *in, size_t in_len,
-                                        slcan_bin_stats_t *stats)
+                                        slcan_bin_stats_t *stats,
+                                        uint8_t proto)
 {
     if ((in == NULL) || (stats == NULL))
         return SLCAN_BIN_ERR_ARG;
 
-    if (in_len < 26U)
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    size_t expected = 26U + slcan_bin_proto_crc_len(proto);
+
+    if (in_len < expected)
         return SLCAN_BIN_ERR_TRUNCATED;
+    if (in_len > expected)
+        return SLCAN_BIN_ERR_TRAILING;
 
     if (in[0] != SLCAN_BIN_MAGIC)
         return SLCAN_BIN_ERR_MAGIC;
@@ -346,8 +602,9 @@ int32_t slcan_bin_decode_stats_response(const uint8_t *in, size_t in_len,
     if (in[1] != SLCAN_BIN_TYPE_STATS_RESPONSE)
         return SLCAN_BIN_ERR_TYPE;
 
-    if (in_len != 26U)
-        return SLCAN_BIN_ERR_TRAILING;
+    int32_t rc = slcan_bin_verify_crc(in, in_len, proto);
+    if (rc < 0)
+        return rc;
 
     size_t offset = 2U;
     stats->tx_frames = slcan_bin_get_u32_le(&in[offset]);
@@ -365,13 +622,39 @@ int32_t slcan_bin_decode_stats_response(const uint8_t *in, size_t in_len,
     return SLCAN_BIN_OK;
 }
 
-int32_t slcan_bin_decode_stats_request(const uint8_t *in, size_t in_len)
+int32_t slcan_bin_encode_stats_request(uint8_t *out, size_t out_cap,
+                                       uint8_t proto)
+{
+    if (out == NULL)
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (2U + slcan_bin_proto_crc_len(proto) > out_cap)
+        return SLCAN_BIN_ERR_CAPACITY;
+
+    out[0] = SLCAN_BIN_MAGIC;
+    out[1] = SLCAN_BIN_TYPE_STATS_QUERY;
+
+    return slcan_bin_append_crc(out, out_cap, 2U, proto);
+}
+
+int32_t slcan_bin_decode_stats_request(const uint8_t *in, size_t in_len,
+                                       uint8_t proto)
 {
     if (in == NULL)
         return SLCAN_BIN_ERR_ARG;
 
-    if (in_len < 2U)
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    size_t expected = 2U + slcan_bin_proto_crc_len(proto);
+
+    if (in_len < expected)
         return SLCAN_BIN_ERR_TRUNCATED;
+    if (in_len > expected)
+        return SLCAN_BIN_ERR_TRAILING;
 
     if (in[0] != SLCAN_BIN_MAGIC)
         return SLCAN_BIN_ERR_MAGIC;
@@ -379,19 +662,20 @@ int32_t slcan_bin_decode_stats_request(const uint8_t *in, size_t in_len)
     if (in[1] != SLCAN_BIN_TYPE_STATS_QUERY)
         return SLCAN_BIN_ERR_TYPE;
 
-    if (in_len != 2U)
-        return SLCAN_BIN_ERR_TRAILING;
-
-    return SLCAN_BIN_OK;
+    return slcan_bin_verify_crc(in, in_len, proto);
 }
 
 int32_t slcan_bin_encode_tx_done(uint8_t *out, size_t out_cap,
-                                 const slcan_bin_tx_done_t *done)
+                                 const slcan_bin_tx_done_t *done,
+                                 uint8_t proto)
 {
     if ((out == NULL) || (done == NULL))
         return SLCAN_BIN_ERR_ARG;
 
-    if (out_cap < 10U)
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (10U + slcan_bin_proto_crc_len(proto) > out_cap)
         return SLCAN_BIN_ERR_CAPACITY;
 
     out[0] = SLCAN_BIN_MAGIC;
@@ -399,17 +683,24 @@ int32_t slcan_bin_encode_tx_done(uint8_t *out, size_t out_cap,
     slcan_bin_put_u32_le(&out[2], done->completed);
     slcan_bin_put_u32_le(&out[6], done->dropped);
 
-    return 10;
+    return slcan_bin_append_crc(out, out_cap, 10U, proto);
 }
 
 int32_t slcan_bin_decode_tx_done(const uint8_t *in, size_t in_len,
-                                 slcan_bin_tx_done_t *done)
+                                 slcan_bin_tx_done_t *done, uint8_t proto)
 {
     if ((in == NULL) || (done == NULL))
         return SLCAN_BIN_ERR_ARG;
 
-    if (in_len < 10U)
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    size_t expected = 10U + slcan_bin_proto_crc_len(proto);
+
+    if (in_len < expected)
         return SLCAN_BIN_ERR_TRUNCATED;
+    if (in_len > expected)
+        return SLCAN_BIN_ERR_TRAILING;
 
     if (in[0] != SLCAN_BIN_MAGIC)
         return SLCAN_BIN_ERR_MAGIC;
@@ -417,8 +708,9 @@ int32_t slcan_bin_decode_tx_done(const uint8_t *in, size_t in_len,
     if (in[1] != SLCAN_BIN_TYPE_TX_DONE)
         return SLCAN_BIN_ERR_TYPE;
 
-    if (in_len != 10U)
-        return SLCAN_BIN_ERR_TRAILING;
+    int32_t rc = slcan_bin_verify_crc(in, in_len, proto);
+    if (rc < 0)
+        return rc;
 
     done->completed = slcan_bin_get_u32_le(&in[2]);
     done->dropped = slcan_bin_get_u32_le(&in[6]);
@@ -426,29 +718,40 @@ int32_t slcan_bin_decode_tx_done(const uint8_t *in, size_t in_len,
     return SLCAN_BIN_OK;
 }
 
-int32_t slcan_bin_encode_error(uint8_t *out, size_t out_cap, uint8_t code)
+int32_t slcan_bin_encode_error(uint8_t *out, size_t out_cap, uint8_t code,
+                               uint8_t proto)
 {
     if (out == NULL)
         return SLCAN_BIN_ERR_ARG;
 
-    if (out_cap < 3U)
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (3U + slcan_bin_proto_crc_len(proto) > out_cap)
         return SLCAN_BIN_ERR_CAPACITY;
 
     out[0] = SLCAN_BIN_MAGIC;
     out[1] = SLCAN_BIN_TYPE_ERROR;
     out[2] = code;
 
-    return 3;
+    return slcan_bin_append_crc(out, out_cap, 3U, proto);
 }
 
 int32_t slcan_bin_decode_error(const uint8_t *in, size_t in_len,
-                               uint8_t *code)
+                               uint8_t *code, uint8_t proto)
 {
     if ((in == NULL) || (code == NULL))
         return SLCAN_BIN_ERR_ARG;
 
-    if (in_len < 3U)
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    size_t expected = 3U + slcan_bin_proto_crc_len(proto);
+
+    if (in_len < expected)
         return SLCAN_BIN_ERR_TRUNCATED;
+    if (in_len > expected)
+        return SLCAN_BIN_ERR_TRAILING;
 
     if (in[0] != SLCAN_BIN_MAGIC)
         return SLCAN_BIN_ERR_MAGIC;
@@ -456,16 +759,271 @@ int32_t slcan_bin_decode_error(const uint8_t *in, size_t in_len,
     if (in[1] != SLCAN_BIN_TYPE_ERROR)
         return SLCAN_BIN_ERR_TYPE;
 
-    if (in_len != 3U)
-        return SLCAN_BIN_ERR_TRAILING;
+    int32_t rc = slcan_bin_verify_crc(in, in_len, proto);
+    if (rc < 0)
+        return rc;
 
     *code = in[2];
 
     return SLCAN_BIN_OK;
 }
 
+// ---------------------------------------------------------------------------
+// 自动波特率
+// ---------------------------------------------------------------------------
+
+int32_t slcan_bin_encode_autobaud_request(
+    uint8_t *out, size_t out_cap, const slcan_bin_autobaud_request_t *request,
+    uint8_t proto)
+{
+    if ((out == NULL) || (request == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (4U + slcan_bin_proto_crc_len(proto) > out_cap)
+        return SLCAN_BIN_ERR_CAPACITY;
+
+    out[0] = SLCAN_BIN_MAGIC;
+    out[1] = SLCAN_BIN_TYPE_AUTOBAUD;
+    slcan_bin_put_u16_le(&out[2], request->timeout_ms);
+
+    return slcan_bin_append_crc(out, out_cap, 4U, proto);
+}
+
+int32_t slcan_bin_decode_autobaud_request(
+    const uint8_t *in, size_t in_len, slcan_bin_autobaud_request_t *request,
+    uint8_t proto)
+{
+    if ((in == NULL) || (request == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    size_t expected = 4U + slcan_bin_proto_crc_len(proto);
+
+    if (in_len < expected)
+        return SLCAN_BIN_ERR_TRUNCATED;
+    if (in_len > expected)
+        return SLCAN_BIN_ERR_TRAILING;
+
+    if (in[0] != SLCAN_BIN_MAGIC)
+        return SLCAN_BIN_ERR_MAGIC;
+
+    if (in[1] != SLCAN_BIN_TYPE_AUTOBAUD)
+        return SLCAN_BIN_ERR_TYPE;
+
+    int32_t rc = slcan_bin_verify_crc(in, in_len, proto);
+    if (rc < 0)
+        return rc;
+
+    request->timeout_ms = slcan_bin_get_u16_le(&in[2]);
+
+    return SLCAN_BIN_OK;
+}
+
+int32_t slcan_bin_encode_autobaud_response(
+    uint8_t *out, size_t out_cap, const slcan_bin_autobaud_response_t *response,
+    uint8_t proto)
+{
+    if ((out == NULL) || (response == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    if ((response->rate_code != SLCAN_BIN_AUTOBAUD_RATE_NONE) &&
+        (response->rate_code >= SLCAN_BIN_AUTOBAUD_RATE_COUNT))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (7U + slcan_bin_proto_crc_len(proto) > out_cap)
+        return SLCAN_BIN_ERR_CAPACITY;
+
+    out[0] = SLCAN_BIN_MAGIC;
+    out[1] = SLCAN_BIN_TYPE_AUTOBAUD_RESPONSE;
+    out[2] = response->rate_code;
+    slcan_bin_put_u16_le(&out[3], response->detected);
+    slcan_bin_put_u16_le(&out[5], response->elapsed_ms);
+
+    return slcan_bin_append_crc(out, out_cap, 7U, proto);
+}
+
+int32_t slcan_bin_decode_autobaud_response(
+    const uint8_t *in, size_t in_len, slcan_bin_autobaud_response_t *response,
+    uint8_t proto)
+{
+    if ((in == NULL) || (response == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    size_t expected = 7U + slcan_bin_proto_crc_len(proto);
+
+    if (in_len < expected)
+        return SLCAN_BIN_ERR_TRUNCATED;
+    if (in_len > expected)
+        return SLCAN_BIN_ERR_TRAILING;
+
+    if (in[0] != SLCAN_BIN_MAGIC)
+        return SLCAN_BIN_ERR_MAGIC;
+
+    if (in[1] != SLCAN_BIN_TYPE_AUTOBAUD_RESPONSE)
+        return SLCAN_BIN_ERR_TYPE;
+
+    int32_t rc = slcan_bin_verify_crc(in, in_len, proto);
+    if (rc < 0)
+        return rc;
+
+    uint8_t rate_code = in[2];
+    if ((rate_code != SLCAN_BIN_AUTOBAUD_RATE_NONE) &&
+        (rate_code >= SLCAN_BIN_AUTOBAUD_RATE_COUNT))
+        return SLCAN_BIN_ERR_ARG;
+
+    response->rate_code = rate_code;
+    response->detected = slcan_bin_get_u16_le(&in[3]);
+    response->elapsed_ms = slcan_bin_get_u16_le(&in[5]);
+
+    return SLCAN_BIN_OK;
+}
+
+int32_t slcan_bin_autobaud_choose(const uint16_t *detected, size_t count)
+{
+    if ((detected == NULL) || (count == 0U) ||
+        (count > SLCAN_BIN_AUTOBAUD_RATE_COUNT))
+        return -1;
+
+    for (size_t i = 0; i < count; i++)
+    {
+        if (detected[i] != 0U)
+            return (int32_t)i;
+    }
+
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
+// 过滤器
+// ---------------------------------------------------------------------------
+
+static int32_t slcan_bin_validate_filter(const slcan_bin_filter_t *filter)
+{
+    if ((filter->std_id > 0x7FFU) || (filter->std_mask > 0x7FFU))
+        return SLCAN_BIN_ERR_ID;
+
+    if ((filter->ext_id > 0x1FFFFFFFU) || (filter->ext_mask > 0x1FFFFFFFU))
+        return SLCAN_BIN_ERR_ID;
+
+    return SLCAN_BIN_OK;
+}
+
+static int32_t slcan_bin_encode_filter(uint8_t *out, size_t out_cap,
+                                       const slcan_bin_filter_t *filter,
+                                       uint8_t type, uint8_t proto)
+{
+    if ((out == NULL) || (filter == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    int32_t rc = slcan_bin_validate_filter(filter);
+    if (rc < 0)
+        return rc;
+
+    if (14U + slcan_bin_proto_crc_len(proto) > out_cap)
+        return SLCAN_BIN_ERR_CAPACITY;
+
+    out[0] = SLCAN_BIN_MAGIC;
+    out[1] = type;
+    slcan_bin_put_u16_le(&out[2], filter->std_id);
+    slcan_bin_put_u16_le(&out[4], filter->std_mask);
+    slcan_bin_put_u32_le(&out[6], filter->ext_id);
+    slcan_bin_put_u32_le(&out[10], filter->ext_mask);
+
+    return slcan_bin_append_crc(out, out_cap, 14U, proto);
+}
+
+static int32_t slcan_bin_decode_filter(const uint8_t *in, size_t in_len,
+                                       slcan_bin_filter_t *filter,
+                                       uint8_t type, uint8_t proto)
+{
+    if ((in == NULL) || (filter == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    size_t expected = 14U + slcan_bin_proto_crc_len(proto);
+
+    if (in_len < expected)
+        return SLCAN_BIN_ERR_TRUNCATED;
+    if (in_len > expected)
+        return SLCAN_BIN_ERR_TRAILING;
+
+    if (in[0] != SLCAN_BIN_MAGIC)
+        return SLCAN_BIN_ERR_MAGIC;
+
+    if (in[1] != type)
+        return SLCAN_BIN_ERR_TYPE;
+
+    int32_t rc = slcan_bin_verify_crc(in, in_len, proto);
+    if (rc < 0)
+        return rc;
+
+    filter->std_id = slcan_bin_get_u16_le(&in[2]);
+    filter->std_mask = slcan_bin_get_u16_le(&in[4]);
+    filter->ext_id = slcan_bin_get_u32_le(&in[6]);
+    filter->ext_mask = slcan_bin_get_u32_le(&in[10]);
+
+    return slcan_bin_validate_filter(filter);
+}
+
+int32_t slcan_bin_encode_filter_request(uint8_t *out, size_t out_cap,
+                                        const slcan_bin_filter_t *filter,
+                                        uint8_t proto)
+{
+    return slcan_bin_encode_filter(out, out_cap, filter,
+                                   SLCAN_BIN_TYPE_FILTER, proto);
+}
+
+int32_t slcan_bin_decode_filter_request(const uint8_t *in, size_t in_len,
+                                        slcan_bin_filter_t *filter,
+                                        uint8_t proto)
+{
+    return slcan_bin_decode_filter(in, in_len, filter,
+                                   SLCAN_BIN_TYPE_FILTER, proto);
+}
+
+int32_t slcan_bin_encode_filter_ack(uint8_t *out, size_t out_cap,
+                                    const slcan_bin_filter_t *filter,
+                                    uint8_t proto)
+{
+    return slcan_bin_encode_filter(out, out_cap, filter,
+                                   SLCAN_BIN_TYPE_FILTER_ACK, proto);
+}
+
+int32_t slcan_bin_decode_filter_ack(const uint8_t *in, size_t in_len,
+                                    slcan_bin_filter_t *filter, uint8_t proto)
+{
+    return slcan_bin_decode_filter(in, in_len, filter,
+                                   SLCAN_BIN_TYPE_FILTER_ACK, proto);
+}
+
+// ---------------------------------------------------------------------------
+// 错误码映射 / 时间戳
+// ---------------------------------------------------------------------------
+
 uint8_t slcan_bin_error_code(int32_t rc)
 {
+    if (rc == SLCAN_BIN_ERR_PROTO)
+        return SLCAN_BIN_ERRC_PROTO;
+
+    if (rc == SLCAN_BIN_ERR_CRC)
+        return SLCAN_BIN_ERRC_CRC;
+
     if ((rc < 0) && (rc >= SLCAN_BIN_ERR_TRAILING))
         return (uint8_t)(-rc);
 

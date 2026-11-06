@@ -41,6 +41,9 @@ volatile uint32_t can_bus_off_count = 0;
 // Cortex-M4 上对齐 32 位读写是原子的，用“累计值 - 已上报值”取增量，
 // 读写之间新增的计数会留到下一次上报，不会丢。
 static volatile uint8_t can_bulk_mode = 0;
+static uint8_t can_bulk_proto = SLCAN_BIN_PROTO_V1;
+// 自动波特率扫描期间丢弃 RX 上报，避免把候选速率的垃圾帧发给主机
+static volatile uint8_t can_rx_suppress = 0;
 static volatile uint32_t can_bulk_tx_done_total = 0;
 static volatile uint32_t can_bulk_tx_drop_total = 0;
 static uint32_t can_bulk_tx_done_reported = 0;
@@ -54,10 +57,12 @@ static uint32_t can_bulk_tx_done_last_ms = 0;
 static volatile uint32_t can_rx_ts_epoch = 0;
 
 // [Phase 2] 批量 RX 编码缓冲放静态存储，避免占用 512 B 的 canrxTask 栈。
-#define CAN_RX_BIN_BUF_SIZE (3U + 10U + SLCAN_BIN_MAX_DATA)
+// [Phase 3] v2 记录末尾多 2 字节 CRC。
+#define CAN_RX_BIN_BUF_SIZE \
+    (3U + 10U + SLCAN_BIN_MAX_DATA + SLCAN_BIN_CRC_LEN)
 static slcan_bin_frame_t can_rx_bin_frame;
 static uint8_t can_rx_bin_buf[CAN_RX_BIN_BUF_SIZE];
-static uint8_t can_tx_done_buf[10];
+static uint8_t can_tx_done_buf[10U + SLCAN_BIN_CRC_LEN];
 
 // Structure for CAN/FD bitrate configuration
 typedef struct can_bitrate_cfg_
@@ -230,39 +235,106 @@ void can_enable(void)
     }
 }
 
+// [Phase 3] 暂停/恢复 TX 任务；调用者必须保证不在 cantxTask 自身上调用。
+static int can_pause_tx_task(void)
+{
+    if (cantxTaskHandle == NULL)
+        return 0;
+    if (osThreadGetId() == cantxTaskHandle)
+        return 0;
+    if (osThreadSuspend(cantxTaskHandle) != osOK)
+        return 0;
+    return 1;
+}
+
+static void can_resume_tx_task(int paused)
+{
+    if (paused)
+        (void)osThreadResume(cantxTaskHandle);
+}
+
+// 清空 TX 软件队列并释放消息块。必须在 cantxTask 暂停后调用。
+static void can_drain_tx_queue(void)
+{
+    can_tx_msg_t *tx_msg;
+
+    if (can_tx_Queue == NULL)
+        return;
+
+    while (xQueueReceive(can_tx_Queue, &tx_msg, 0) == pdPASS)
+    {
+        if (can_tx_msg_MemPool != NULL)
+            osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
+        can_note_tx_drop();
+    }
+}
+
+// 清空 RX 软件队列并释放消息块。canrxTask 可能并发取走消息，但每条
+// 消息只会被一个消费者取到，不会重复释放。
+static void can_drain_rx_queue(void)
+{
+    can_rx_msg_t *rx_msg;
+
+    if (can_rx_Queue == NULL)
+        return;
+
+    while (xQueueReceive(can_rx_Queue, &rx_msg, 0) == pdPASS)
+    {
+        if (can_rx_msg_MemPool != NULL)
+            osMemoryPoolFree(can_rx_msg_MemPool, rx_msg);
+        can_rx_enqueue_drop_count++;
+    }
+}
+
 // Disable the CAN peripheral and go off-bus
 void can_disable(void)
 {
-    if (bus_state == ON_BUS)
-    {
-        HAL_FDCAN_Stop(&can_handle);
-        HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_RX_FIFO0_NEW_MESSAGE | FDCAN_IT_RX_FIFO0_MESSAGE_LOST);
-        HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_DATA_PROTOCOL_ERROR | FDCAN_IT_ARB_PROTOCOL_ERROR | FDCAN_IT_ERROR_WARNING | FDCAN_IT_BUS_OFF);
-        HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_TX_COMPLETE);
-        HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_TIMESTAMP_WRAPAROUND);
-        HAL_FDCAN_DeInit(&can_handle);
-        bus_state = OFF_BUS;
+    int tx_paused;
+    uint8_t saved_suppress;
 
-        // [Phase 2] 关闭通道：退出批量模式并复位累积状态，避免下一次
-        // 开通道时把旧的完成/丢帧计数或半截时间戳 epoch 带进来。
-        can_set_bulk_mode(0);
-        can_rx_ts_epoch = 0;
-        can_bulk_tx_done_total = 0;
-        can_bulk_tx_drop_total = 0;
-        can_bulk_tx_done_reported = 0;
-        can_bulk_tx_drop_reported = 0;
-        can_bulk_tx_done_last_ms = HAL_GetTick();
+    if (bus_state != ON_BUS)
+        return;
 
-        xQueueReset(can_tx_Queue);
-        osMemoryPoolDelete(can_tx_msg_MemPool);
-        can_tx_msg_MemPool = osMemoryPoolNew(16, sizeof(can_tx_msg_t), NULL);
+    // [Phase 3] 先置 OFF_BUS：此后 RX ISR 只把帧读走丢弃，不再入队；
+    // 也避免 can_disable() 与 ISR 竞争软件队列。
+    bus_state = OFF_BUS;
 
-        xQueueReset(can_rx_Queue);
-        osMemoryPoolDelete(can_rx_msg_MemPool);
-        can_rx_msg_MemPool = osMemoryPoolNew(16, sizeof(can_rx_msg_t), NULL);
+    // [Phase 3] 消息池只在 can_init() 创建一次，这里不再 delete/new。
+    // 旧实现会在运行时重建池，若 cantxTask / RX ISR 仍持有旧池指针就会
+    // 释放到错误的池。现在：暂停 TX 任务 -> 停止/反初始化外设 -> 清空
+    // TX/RX 队列 -> 恢复任务。canrxTask 不暂停，但队列的并发消费是安全的。
+    saved_suppress = can_rx_suppress;
+    can_rx_suppress = 1U;
+    tx_paused = can_pause_tx_task();
 
-        osThreadFlagsSet(ledrdyTaskHandle, LED_STATE_ON);
-    }
+    // 关中断线后再 DeInit，避免 FDCAN ISR 与外设反初始化并发访问寄存器。
+    // HAL_FDCAN_MspInit() 会在下一次 can_enable() 时重新使能。
+    HAL_NVIC_DisableIRQ(FDCAN1_IT0_IRQn);
+    HAL_NVIC_DisableIRQ(FDCAN1_IT1_IRQn);
+
+    HAL_FDCAN_Stop(&can_handle);
+    HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_RX_FIFO0_NEW_MESSAGE | FDCAN_IT_RX_FIFO0_MESSAGE_LOST);
+    HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_DATA_PROTOCOL_ERROR | FDCAN_IT_ARB_PROTOCOL_ERROR | FDCAN_IT_ERROR_WARNING | FDCAN_IT_BUS_OFF);
+    HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_TX_COMPLETE);
+    HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_TIMESTAMP_WRAPAROUND);
+    HAL_FDCAN_DeInit(&can_handle);
+
+    // [Phase 2] 关闭通道：退出批量模式并复位累积状态，避免下一次
+    // 开通道时把旧的完成/丢帧计数或半截时间戳 epoch 带进来。
+    can_set_bulk_mode(0);
+    can_rx_ts_epoch = 0;
+    can_bulk_tx_done_total = 0;
+    can_bulk_tx_drop_total = 0;
+    can_bulk_tx_done_reported = 0;
+    can_bulk_tx_drop_reported = 0;
+    can_bulk_tx_done_last_ms = HAL_GetTick();
+
+    can_drain_tx_queue();
+    can_drain_rx_queue();
+    can_resume_tx_task(tx_paused);
+    can_rx_suppress = saved_suppress;
+
+    osThreadFlagsSet(ledrdyTaskHandle, LED_STATE_ON);
 }
 
 enum can_bus_state can_is_enable(void)
@@ -296,6 +368,13 @@ uint8_t can_is_bulk_mode(void)
     return can_bulk_mode;
 }
 
+// [Phase 3] 进入协商得到的协议版本；只影响批量记录的编解码。
+void can_set_bulk_proto(uint8_t proto)
+{
+    if ((proto == SLCAN_BIN_PROTO_V1) || (proto == SLCAN_BIN_PROTO_V2))
+        can_bulk_proto = proto;
+}
+
 void can_note_tx_drop(void)
 {
     can_bulk_tx_drop_total++;
@@ -312,6 +391,123 @@ void can_get_stats(slcan_bin_stats_t *stats)
     stats->rx_enqueue_drop = can_rx_enqueue_drop_count;
     stats->rx_fifo_lost = can_rx_fifo_lost_count;
     stats->bus_off_count = can_bus_off_count;
+}
+
+// [Phase 3] 自动波特率扫描。
+//
+// 候选表与 SLCAN S 索引一致（0=10k .. 8=1M），见
+// slcan_bin_autobaud_rates[]。每个候选：
+//   1. 设置标称波特率；
+//   2. 进入 FDCAN_MODE_BUS_MONITORING（只听、不发 ACK，避免干扰总线）；
+//   3. can_enable() 后等待 timeout_ms；
+//   4. 读取本次开通道以来的 rx_frames；
+//   5. can_disable()。
+// 选中第一个 rx_frames > 0 的候选。错误计数未直接参与选择：错误波特率
+// 通常只能得到协议错误而不是可交付的 RX 帧；HAL 监听模式可用，因此不需要
+// 用正常模式+错误计数兜底。该假设和局限见 docs/06。
+//
+// 必须在任务上下文调用（内部使用 osDelay），且总线必须已关闭。
+int32_t can_autobaud(uint16_t timeout_ms, uint8_t *rate_code,
+                     uint16_t *detected, uint16_t *elapsed_ms)
+{
+    can_bitrate_cfg_t saved_nominal;
+    can_bitrate_cfg_t saved_data;
+    uint32_t saved_mode;
+    uint8_t saved_bulk;
+    uint16_t saved_std_id;
+    uint16_t saved_std_mask;
+    uint32_t saved_ext_id;
+    uint32_t saved_ext_mask;
+    uint16_t counts[SLCAN_BIN_AUTOBAUD_RATE_COUNT];
+    uint32_t start_ms;
+    uint32_t elapsed;
+    int32_t choice;
+    uint32_t i;
+
+    if ((rate_code == NULL) || (detected == NULL) || (elapsed_ms == NULL))
+        return -1;
+
+    if (bus_state == ON_BUS)
+        return -1;
+
+    if (timeout_ms < 20U)
+        timeout_ms = 20U;
+    if (timeout_ms > 500U)
+        timeout_ms = 500U;
+
+    // 候选索引必须与 SLCAN S 索引一一对应（CAN_BITRATE_10K == 0 .. 1000K == 8）
+    _Static_assert(CAN_BITRATE_10K == 0, "autobaud rate table starts at 10k");
+    _Static_assert(CAN_BITRATE_1000K == 8, "autobaud rate table ends at 1M");
+
+    saved_nominal = bitrate_nominal;
+    saved_data = bitrate_data;
+    saved_mode = can_mode;
+    saved_bulk = can_bulk_mode;
+    saved_std_id = can_std_filter_id;
+    saved_std_mask = can_std_filter_mask;
+    saved_ext_id = can_ext_filter_id;
+    saved_ext_mask = can_ext_filter_mask;
+
+    // 扫描时临时接受所有帧：用户预设的过滤器可能把目标流量全部挡掉。
+    can_std_filter_id = 0U;
+    can_std_filter_mask = 0U;
+    can_ext_filter_id = 0U;
+    can_ext_filter_mask = 0U;
+
+    start_ms = HAL_GetTick();
+    can_rx_suppress = 1U;
+
+    for (i = 0; i < SLCAN_BIN_AUTOBAUD_RATE_COUNT; i++)
+    {
+        slcan_bin_stats_t stats;
+
+        can_set_bitrate((enum can_bitrate)i);
+        can_set_silent(1U); // FDCAN_MODE_BUS_MONITORING
+        can_enable();
+
+        // can_enable() 会重置统计；can_disable() 会把 bulk 标志清零。
+        // 恢复原批量状态仅为保持计数语义，can_rx_suppress 保证不上报。
+        can_set_bulk_mode(saved_bulk);
+
+        osDelay(timeout_ms);
+
+        can_get_stats(&stats);
+        counts[i] = (stats.rx_frames > 0xFFFFU)
+                        ? 0xFFFFU
+                        : (uint16_t)stats.rx_frames;
+
+        can_disable();
+    }
+
+    can_rx_suppress = 0U;
+
+    choice = slcan_bin_autobaud_choose(counts, SLCAN_BIN_AUTOBAUD_RATE_COUNT);
+
+    // 恢复原设置与模式；函数返回后总线仍保持 OFF_BUS。
+    bitrate_nominal = saved_nominal;
+    bitrate_data = saved_data;
+    can_mode = saved_mode;
+    can_std_filter_id = saved_std_id;
+    can_std_filter_mask = saved_std_mask;
+    can_ext_filter_id = saved_ext_id;
+    can_ext_filter_mask = saved_ext_mask;
+    can_set_bulk_mode(saved_bulk);
+
+    if (choice < 0)
+    {
+        *rate_code = SLCAN_BIN_AUTOBAUD_RATE_NONE;
+        *detected = 0U;
+    }
+    else
+    {
+        *rate_code = (uint8_t)choice;
+        *detected = counts[choice];
+    }
+
+    elapsed = HAL_GetTick() - start_ms;
+    *elapsed_ms = (elapsed > 0xFFFFU) ? 0xFFFFU : (uint16_t)elapsed;
+
+    return 0;
 }
 
 void can_set_data_bitrate(enum can_data_bitrate bitrate)
@@ -619,15 +815,32 @@ void can_set_ext_filter(uint32_t id, uint32_t mask)
 }
 
 // Send a message on the CAN bus.
+//
+// [Phase 3] 所有权约定：can_tx() 接管 tx_msg。
+//   - 成功入队：消息块由 cantxTask 在发送完成/失败后释放；
+//   - 任一路径失败：can_tx() 自己释放 tx_msg 并返回 SLCAN_ERROR。
+// 调用方（ASCII 与二进制路径）不得在 can_tx() 返回后再释放 tx_msg。
 int32_t can_tx(can_tx_msg_t *tx_msg)
 {
+    if (tx_msg == NULL)
+        return SLCAN_ERROR;
+
+    // [Phase 3] 通道未打开时拒绝入队：批量路径无法再发 ASCII 'O'，
+    // 必须在这里兜底，否则消息会永久积压到下一次开通道。
+    if (bus_state != ON_BUS)
+    {
+        can_note_tx_drop();
+        osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
+        return SLCAN_ERROR;
+    }
+
     // If when we increment the head we're going to hit the tail
     // (if we're filling the last spot in the queue)
     if (uxQueueSpacesAvailable(can_tx_Queue) == 0)
     {
         error_assert(ERR_FULLBUF_CANTX);
         can_note_tx_drop(); // [Phase 2] 批量 0x82 统计
-        //osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
+        osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
         return SLCAN_ERROR;
     }
     else
@@ -652,6 +865,7 @@ int32_t can_tx(can_tx_msg_t *tx_msg)
         // 检查空间后仍可能被其他生产者抢占，入队失败按原逻辑报错
         error_assert(ERR_FULLBUF_CANTX);
         can_note_tx_drop(); // [Phase 2] 批量 0x82 统计
+        osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
         return SLCAN_ERROR;
     }
 }
@@ -684,6 +898,15 @@ void can_tx_process_once(void)
         {
             BOARD_LEDTX_OFF();
             return;
+        }
+
+        // [Phase 3] can_disable() 置 OFF_BUS 并清空队列后，若本任务被暂停
+        // 时手上已取走一条消息，恢复后在这里丢弃，避免带进下一次会话。
+        if (bus_state != ON_BUS)
+        {
+            osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
+            can_note_tx_drop();
+            continue;
         }
 
         HAL_FDCAN_GetProtocolStatus(&can_handle, &ProtocolStatus);
@@ -780,7 +1003,7 @@ static void can_rx_encode_bin(can_rx_msg_t *rx_msg)
         memcpy(can_rx_bin_frame.data, rx_msg->data, (size_t)payload);
 
     len = slcan_bin_encode_rx_record(can_rx_bin_buf, sizeof(can_rx_bin_buf),
-                                     &can_rx_bin_frame);
+                                     &can_rx_bin_frame, can_bulk_proto);
     if (len > 0)
         cdc_transmit(can_rx_bin_buf, (uint16_t)len);
 }
@@ -803,7 +1026,7 @@ static void can_bulk_send_tx_done(void)
     report.completed = d_done;
     report.dropped = d_drop;
     len = slcan_bin_encode_tx_done(can_tx_done_buf, sizeof(can_tx_done_buf),
-                                   &report);
+                                   &report, can_bulk_proto);
     if (len > 0)
     {
         // 只有真正入队成功才推进“已上报”快照；USB 队列满时保留增量，
@@ -825,6 +1048,14 @@ void can_rx_process(void)
     {
         if (xQueueReceive(can_rx_Queue, &rx_msg, 50) == pdPASS)
         {
+            // [Phase 3] 自动波特率扫描期间只计数，不向主机上报候选速率的帧。
+            if (can_rx_suppress)
+            {
+                osMemoryPoolFree(can_rx_msg_MemPool, rx_msg);
+                BOARD_LEDRX_ON();
+                continue;
+            }
+
             if (can_bulk_mode)
             {
                 can_rx_encode_bin(rx_msg);
@@ -904,6 +1135,17 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
     if ((RxFifo0ITs & FDCAN_IT_RX_FIFO0_NEW_MESSAGE) == FDCAN_IT_RX_FIFO0_NEW_MESSAGE)
     {
         can_rx_msg_t *rx_msg;
+
+        // [Phase 3] 通道已关闭：把 FIFO 中的帧读走丢弃，防止中断持续触发
+        // 或残留到下一次会话。计数并入 rx_enqueue_drop（未交付软件队列）。
+        if (bus_state == OFF_BUS)
+        {
+            can_rx_msg_t rx;
+            HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &rx.header, rx.data);
+            can_rx_enqueue_drop_count++;
+            return;
+        }
+
         rx_msg = (can_rx_msg_t *)osMemoryPoolAlloc(can_rx_msg_MemPool, 0U);
         if(rx_msg == NULL)
         {

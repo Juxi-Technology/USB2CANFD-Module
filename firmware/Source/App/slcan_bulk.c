@@ -13,9 +13,13 @@ typedef enum
     BULK_ST_WAIT_MAGIC = 0,
     BULK_ST_TYPE,
     BULK_ST_COUNT,
+    BULK_ST_FIXED,     // 0x05 / 0x06 的固定负载
+    BULK_ST_ENTER_VER, // v2 进入记录：version 字节
+    BULK_ST_ENTER_FLAGS,
     BULK_ST_REC_HDR,
     BULK_ST_REC_TS,
-    BULK_ST_REC_DATA
+    BULK_ST_REC_DATA,
+    BULK_ST_CRC        // v2 记录末尾 2 字节 CRC
 } bulk_state_t;
 
 static uint8_t bulk_buf[SLCAN_BULK_BUF_SIZE];
@@ -29,7 +33,12 @@ static uint8_t bulk_hdr_index;
 static uint8_t bulk_records_left;
 static uint8_t bulk_ts_left;
 static int32_t bulk_payload_left;
+static uint8_t bulk_fixed_left;
+static uint8_t bulk_crc_left;
+static slcan_bulk_event_t bulk_crc_event;
 static uint8_t bulk_last_error;
+static uint8_t bulk_proto = SLCAN_BIN_PROTO_V1;
+static uint32_t bulk_crc_errors;
 
 static void bulk_reset_state(void)
 {
@@ -43,12 +52,38 @@ static void bulk_reset_state(void)
     bulk_records_left = 0U;
     bulk_ts_left = 0U;
     bulk_payload_left = 0;
+    bulk_fixed_left = 0U;
+    bulk_crc_left = 0U;
+    bulk_crc_event = SLCAN_BULK_EVT_NONE;
 }
 
 void slcan_bulk_init(void)
 {
     bulk_reset_state();
     bulk_last_error = SLCAN_BIN_ERRC_NONE;
+}
+
+void slcan_bulk_set_proto(uint8_t proto)
+{
+    if ((proto == SLCAN_BIN_PROTO_V1) || (proto == SLCAN_BIN_PROTO_V2))
+        bulk_proto = proto;
+
+    bulk_reset_state();
+}
+
+uint8_t slcan_bulk_get_proto(void)
+{
+    return bulk_proto;
+}
+
+uint32_t slcan_bulk_crc_error_count(void)
+{
+    return bulk_crc_errors;
+}
+
+void slcan_bulk_note_crc_error(void)
+{
+    bulk_crc_errors++;
 }
 
 void slcan_bulk_reset(void)
@@ -128,17 +163,44 @@ static slcan_bulk_event_t bulk_fail(uint8_t code, uint8_t b)
     return SLCAN_BULK_EVT_ERROR;
 }
 
+static slcan_bulk_event_t bulk_begin_crc(slcan_bulk_event_t evt)
+{
+    if (bulk_proto == SLCAN_BIN_PROTO_V1)
+        return bulk_complete(evt);
+
+    bulk_crc_event = evt;
+    bulk_crc_left = SLCAN_BIN_CRC_LEN;
+    bulk_state = BULK_ST_CRC;
+    return SLCAN_BULK_EVT_NONE;
+}
+
+// 记录内容完整：v1 直接完成，v2 进入 2 字节 CRC 收集状态。
 static slcan_bulk_event_t bulk_record_done(void)
 {
     if (bulk_records_left > 0U)
         bulk_records_left--;
 
     if (bulk_records_left == 0U)
-        return bulk_complete(SLCAN_BULK_EVT_RECORD_READY);
+        return bulk_begin_crc(SLCAN_BULK_EVT_RECORD_READY);
 
     bulk_state = BULK_ST_REC_HDR;
     bulk_hdr_index = 0U;
     return SLCAN_BULK_EVT_NONE;
+}
+
+static slcan_bulk_event_t bulk_crc_done(void)
+{
+    uint16_t expected = (uint16_t)bulk_buf[bulk_len - 2U] |
+                        ((uint16_t)bulk_buf[bulk_len - 1U] << 8);
+    uint16_t actual = slcan_bin_crc16_ccitt_false(bulk_buf, bulk_len - 2U);
+
+    if (expected != actual)
+    {
+        bulk_crc_errors++;
+        return bulk_fail(SLCAN_BIN_ERRC_CRC, bulk_buf[bulk_len - 1U]);
+    }
+
+    return bulk_complete(bulk_crc_event);
 }
 
 static slcan_bulk_event_t bulk_header_done(void)
@@ -182,19 +244,43 @@ slcan_bulk_event_t slcan_bulk_feed(uint8_t b)
         {
             if (!bulk_append(b))
                 return bulk_fail(SLCAN_BIN_ERRC_CAPACITY, b);
-            return bulk_complete(SLCAN_BULK_EVT_ENTER);
+
+            if (bulk_proto == SLCAN_BIN_PROTO_V1)
+                return bulk_complete(SLCAN_BULK_EVT_ENTER);
+
+            // v2：继续收集 version + flags，然后校验 CRC
+            bulk_state = BULK_ST_ENTER_VER;
+            return SLCAN_BULK_EVT_NONE;
         }
         if (b == SLCAN_BIN_TYPE_EXIT)
         {
             if (!bulk_append(b))
                 return bulk_fail(SLCAN_BIN_ERRC_CAPACITY, b);
-            return bulk_complete(SLCAN_BULK_EVT_EXIT);
+            return bulk_begin_crc(SLCAN_BULK_EVT_EXIT);
         }
         if (b == SLCAN_BIN_TYPE_STATS_QUERY)
         {
             if (!bulk_append(b))
                 return bulk_fail(SLCAN_BIN_ERRC_CAPACITY, b);
-            return bulk_complete(SLCAN_BULK_EVT_RECORD_READY);
+            return bulk_begin_crc(SLCAN_BULK_EVT_RECORD_READY);
+        }
+        if (b == SLCAN_BIN_TYPE_AUTOBAUD)
+        {
+            if (!bulk_append(b))
+                return bulk_fail(SLCAN_BIN_ERRC_CAPACITY, b);
+            bulk_type = b;
+            bulk_fixed_left = 2U; // timeout_ms
+            bulk_state = BULK_ST_FIXED;
+            return SLCAN_BULK_EVT_NONE;
+        }
+        if (b == SLCAN_BIN_TYPE_FILTER)
+        {
+            if (!bulk_append(b))
+                return bulk_fail(SLCAN_BIN_ERRC_CAPACITY, b);
+            bulk_type = b;
+            bulk_fixed_left = 12U; // std id/mask + ext id/mask
+            bulk_state = BULK_ST_FIXED;
+            return SLCAN_BULK_EVT_NONE;
         }
         if ((b == SLCAN_BIN_TYPE_TX_BATCH) ||
             (b == SLCAN_BIN_TYPE_RX_REPORT))
@@ -217,6 +303,37 @@ slcan_bulk_event_t slcan_bulk_feed(uint8_t b)
         bulk_hdr_index = 0U;
         bulk_state = BULK_ST_REC_HDR;
         return SLCAN_BULK_EVT_NONE;
+
+    case BULK_ST_FIXED:
+        if (!bulk_append(b))
+            return bulk_fail(SLCAN_BIN_ERRC_CAPACITY, b);
+
+        if (bulk_fixed_left > 0U)
+            bulk_fixed_left--;
+
+        if (bulk_fixed_left == 0U)
+            return bulk_begin_crc(SLCAN_BULK_EVT_RECORD_READY);
+
+        return SLCAN_BULK_EVT_NONE;
+
+    case BULK_ST_ENTER_VER:
+        if (!bulk_append(b))
+            return bulk_fail(SLCAN_BIN_ERRC_CAPACITY, b);
+
+        if (b != SLCAN_BIN_PROTO_V2)
+            return bulk_fail(SLCAN_BIN_ERRC_PROTO, b);
+
+        bulk_state = BULK_ST_ENTER_FLAGS;
+        return SLCAN_BULK_EVT_NONE;
+
+    case BULK_ST_ENTER_FLAGS:
+        if (!bulk_append(b))
+            return bulk_fail(SLCAN_BIN_ERRC_CAPACITY, b);
+
+        if (b != 0U)
+            return bulk_fail(SLCAN_BIN_ERRC_FLAGS, b);
+
+        return bulk_begin_crc(SLCAN_BULK_EVT_ENTER);
 
     case BULK_ST_REC_HDR:
         if (!bulk_append(b))
@@ -280,6 +397,18 @@ slcan_bulk_event_t slcan_bulk_feed(uint8_t b)
 
         if (bulk_payload_left == 0)
             return bulk_record_done();
+
+        return SLCAN_BULK_EVT_NONE;
+
+    case BULK_ST_CRC:
+        if (!bulk_append(b))
+            return bulk_fail(SLCAN_BIN_ERRC_CAPACITY, b);
+
+        if (bulk_crc_left > 0U)
+            bulk_crc_left--;
+
+        if (bulk_crc_left == 0U)
+            return bulk_crc_done();
 
         return SLCAN_BULK_EVT_NONE;
 

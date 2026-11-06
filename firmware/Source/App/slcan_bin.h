@@ -10,21 +10,34 @@ extern "C"
 #include <stdint.h>
 
 /*
- * slcan_bin: 紧凑二进制批量协议（Phase 2）
+ * slcan_bin: 紧凑二进制批量协议编解码（Phase 2 / Phase 3）
  *
  * 本模块只做编解码，不依赖 STM32 HAL / FreeRTOS，可在 host 上编译测试。
  * 所有多字节整数均为小端序（LE）。
+ *
+ * 协议版本：
+ *   v1  旧线格式，无 CRC。进入记录为 0x55 0x00（2 字节）。
+ *   v2  每条记录末尾追加 2 字节 CRC16（LE）；进入记录带版本与 flags：
+ *       0x55 0x00 0x02 <flags> <crc16 LE>，共 6 字节。
+ *       显式 v1 进入记录为 0x55 0x00 0x01（3 字节）。
+ *       未带版本字节的 0x55 0x00 按 v1 处理（设备侧等待 50 ms 后进入）。
+ *
+ * CRC：CRC-16/CCITT-FALSE，poly 0x1021，init 0xFFFF，不反射，xorout 0。
+ * 覆盖范围：从 magic 到 payload 末尾，不含 CRC 本身。
+ * 已知向量："123456789" -> 0x29B1。
  *
  * 通用帧头：
  *   [0] magic = 0x55
  *   [1] type
  *   [2] count          （仅 0x01 / 0x02 批次类型有）
  *
- * 0x00 进入批量模式（主机 -> 设备）：0x55 0x00，共 2 字节，无负载。
- *      仅在增强模式 (H1) 下被识别；设备回显同一记录表示模式已切换。
- *      允许 ON_BUS 进入（进入后 ASCII 命令不可用，典型顺序是先 O 再进入）。
- * 0x7F 退出批量模式（主机 -> 设备）：0x55 0x7F，共 2 字节，无负载。
- *      设备回显后回到 ASCII SLCAN。
+ * 0x00 进入批量模式（主机 -> 设备）：
+ *   v1: 0x55 0x00；显式 0x55 0x00 0x01
+ *   v2: 0x55 0x00 0x02 flags crc_lo crc_hi（flags 当前必须为 0）
+ *   设备回显同一条进入记录表示模式已切换。
+ *   允许 ON_BUS 进入（进入后 ASCII 命令不可用，典型顺序是先 O 再进入）。
+ * 0x7F 退出批量模式（主机 -> 设备）：0x55 0x7F [+crc16]。
+ *   设备回显后回到 ASCII SLCAN。
  *
  * 0x01 批量 TX 请求（主机 -> 设备）：
  *   count 取值 1..SLCAN_BIN_MAX_BATCH
@@ -44,43 +57,60 @@ extern "C"
  *     timestamp u32 LE  —— 无条件存在，由调用方提供（见 docs/06 §6）
  *     data      N 字节
  *
- * 0x03 统计查询（主机 -> 设备）：0x55 0x03，无负载。
- * 0x83 统计响应（设备 -> 主机）：0x55 0x83 后接 6 个 u32 LE：
+ * 0x03 统计查询（主机 -> 设备）：0x55 0x03 [+crc16]，无负载。
+ * 0x83 统计响应（设备 -> 主机）：0x55 0x83 后接 6 个 u32 LE [+crc16]：
  *   tx_frames, rx_frames, rx_pool_drop, rx_enqueue_drop, rx_fifo_lost,
  *   bus_off_count。
- * 0x82 TX 完成统计（设备 -> 主机）：0x55 0x82 后接 2 个 u32 LE：
+ * 0x82 TX 完成统计（设备 -> 主机）：0x55 0x82 后接 2 个 u32 LE [+crc16]：
  *   completed（自上次上报以来 TX 完成帧数）、dropped（自上次上报以来丢帧数）。
- *   批量模式下由 canrxTask 每 ≤50 ms 汇总发送一次（50 ms 空转分支，或持续
- *   RX 时每帧检查），无增量时不发送。
- * 0x84 错误记录（设备 -> 主机）：0x55 0x84 + u8 code，共 3 字节。
- *   code 取 SLCAN_BIN_ERRC_*（等于对应负错误码取反）。
+ * 0x84 错误记录（设备 -> 主机）：0x55 0x84 + u8 code [+crc16]。
+ *   code 取 SLCAN_BIN_ERRC_*（1..10 等于对应负错误码取反；12=CRC，
+ *   13=BUS_ON，14=协议版本错误）。
+ *
+ * 0x05 自动波特率请求（主机 -> 设备）：0x55 0x05 + u16 timeout_ms [+crc16]。
+ * 0x85 自动波特率响应（设备 -> 主机）：
+ *   0x55 0x85 + u8 rate_code + u16 detected + u16 elapsed_ms [+crc16]。
+ *   rate_code 等于 SLCAN S 索引（0=10k .. 8=1M），0xFF 表示未检测到。
+ *
+ * 0x06 过滤器设置（主机 -> 设备）：0x55 0x06 +
+ *   u16 std_id + u16 std_mask + u32 ext_id + u32 ext_mask [+crc16]。
+ *   仅在 OFF_BUS 下接受；下次 can_enable() 时生效。
+ * 0x86 过滤器确认（设备 -> 主机）：与 0x06 相同的 12 字节负载 [+crc16]。
  *
  * flags 位定义：
  *   bit0 EXT   扩展 29 位 ID；0 表示标准 11 位 ID
  *   bit1 FD    CAN FD 帧
  *   bit2 BRS   数据段波特率切换（必须同时置 FD）
  *   bit3 RTR   远程帧（经典 CAN 专用；与 FD 互斥）
- *   bit4 ESI   错误状态指示（FD 专用；普通帧能携带的 "error" 状态。
- *              真正的 CAN 错误帧不通过 FDCAN RX FIFO 交付，本版本不编码）
+ *   bit4 ESI   错误状态指示（FD 专用）
  *   bit5 TS    TX 记录携带 timestamp（仅 0x01 批次有效）
  *   bit6..7    保留，必须为 0
  *
  * 设计约束：
  *   - RTR 帧只保留 dlc，不携带数据字节。
- *   - 本阶段不定义 CRC；USB/CDC 链路层已有 CRC，重传与完整性由上层策略
- *     在 Phase 2 评估。
+ *   - v1 不定义 CRC；v2 每条记录独立校验。USB/CDC 链路层 CRC 仍然存在，
+ *     但 v2 把完整性检查提升到应用层。
  */
 
 #define SLCAN_BIN_MAGIC 0x55U
+
+#define SLCAN_BIN_PROTO_V1 1U
+#define SLCAN_BIN_PROTO_V2 2U
+
+#define SLCAN_BIN_CRC_LEN 2U
 
 #define SLCAN_BIN_TYPE_ENTER 0x00U
 #define SLCAN_BIN_TYPE_TX_BATCH 0x01U
 #define SLCAN_BIN_TYPE_RX_REPORT 0x02U
 #define SLCAN_BIN_TYPE_STATS_QUERY 0x03U
+#define SLCAN_BIN_TYPE_AUTOBAUD 0x05U
+#define SLCAN_BIN_TYPE_FILTER 0x06U
 #define SLCAN_BIN_TYPE_EXIT 0x7FU
 #define SLCAN_BIN_TYPE_TX_DONE 0x82U
 #define SLCAN_BIN_TYPE_STATS_RESPONSE 0x83U
 #define SLCAN_BIN_TYPE_ERROR 0x84U
+#define SLCAN_BIN_TYPE_AUTOBAUD_RESPONSE 0x85U
+#define SLCAN_BIN_TYPE_FILTER_ACK 0x86U
 
 #define SLCAN_BIN_FLAG_EXT 0x01U
 #define SLCAN_BIN_FLAG_FD 0x02U
@@ -93,9 +123,9 @@ extern "C"
 #define SLCAN_BIN_MAX_DATA 64U
 
 /*
- * 单批最多 4 条：最坏线长 3 + 4*(6+4+64) = 299 B，可用一块 299 B 的静态
- * 缓冲承接（见 slcan_bulk）。更大的写入由主机拆成多批。编解码数组本身
- * 约 4*76 B，集成时不要放在 512 B 的 USB 任务栈上。
+ * 单批最多 4 条：v1 最坏线长 3 + 4*(6+4+64) = 299 B；v2 再加 2 B CRC。
+ * 更大的写入由主机拆成多批。编解码数组本身约 4*76 B，集成时不要放在
+ * 512 B 的 USB 任务栈上。
  */
 #define SLCAN_BIN_MAX_BATCH 4U
 
@@ -111,10 +141,13 @@ extern "C"
 #define SLCAN_BIN_ERR_DLC (-8)
 #define SLCAN_BIN_ERR_CAPACITY (-9)
 #define SLCAN_BIN_ERR_TRAILING (-10)
+#define SLCAN_BIN_ERR_CRC (-11)
+#define SLCAN_BIN_ERR_PROTO (-12)
 
 /*
  * 0x84 错误记录中的 u8 错误码。1..10 与上面的负错误码一一对应
- * （code = -rc）；11 是批量通路自身产生的错误，不对应编解码器返回值。
+ * （code = -rc）；11 是批量通路失步，12 是 v2 CRC 失败，14 是协议版本
+ * 错误；13（BUS_ON）不对应编解码器返回值。
  */
 #define SLCAN_BIN_ERRC_NONE 0U
 #define SLCAN_BIN_ERRC_ARG 1U
@@ -128,6 +161,15 @@ extern "C"
 #define SLCAN_BIN_ERRC_CAPACITY 9U
 #define SLCAN_BIN_ERRC_TRAILING 10U
 #define SLCAN_BIN_ERRC_SYNC 11U   /* 批量状态机失步或半帧超时 */
+#define SLCAN_BIN_ERRC_CRC 12U    /* v2 CRC 校验失败 */
+#define SLCAN_BIN_ERRC_BUS_ON 13U /* 需要 OFF_BUS 的操作在 ON_BUS 下发 */
+#define SLCAN_BIN_ERRC_PROTO 14U  /* 协议版本/版本化进入记录非法 */
+
+/* 自动波特率候选表：索引与 SLCAN S 索引一致（0=10k .. 8=1M） */
+#define SLCAN_BIN_AUTOBAUD_RATE_COUNT 9U
+#define SLCAN_BIN_AUTOBAUD_RATE_NONE 0xFFU
+
+extern const uint32_t slcan_bin_autobaud_rates[SLCAN_BIN_AUTOBAUD_RATE_COUNT];
 
 typedef struct
 {
@@ -155,22 +197,61 @@ typedef struct
     uint32_t dropped;
 } slcan_bin_tx_done_t;
 
+/* 0x05 / 0x85 自动波特率 */
+typedef struct
+{
+    uint16_t timeout_ms;
+} slcan_bin_autobaud_request_t;
+
+typedef struct
+{
+    uint8_t rate_code;   /* 0..8，或 SLCAN_BIN_AUTOBAUD_RATE_NONE */
+    uint16_t detected;   /* 选中速率上观察到的有效帧数（饱和到 u16） */
+    uint16_t elapsed_ms; /* 整个扫描耗时 */
+} slcan_bin_autobaud_response_t;
+
+/* 0x06 / 0x86 过滤器 */
+typedef struct
+{
+    uint16_t std_id;
+    uint16_t std_mask;
+    uint32_t ext_id;
+    uint32_t ext_mask;
+} slcan_bin_filter_t;
+
+/* CRC-16/CCITT-FALSE；data 为 NULL 或 len 为 0 时返回 init 值 0xFFFF。 */
+uint16_t slcan_bin_crc16_ccitt_false(const uint8_t *data, size_t len);
+
 /*
- * 编码一个完整的 TX 批次（0x55 0x01 count + N 条记录）。
+ * 进入/退出记录。proto 只接受 V1/V2；其它值返回 SLCAN_BIN_ERR_ARG。
+ * encode_enter：v1 输出 0x55 0x00；v2 输出 6 字节（flags 当前保留）。
+ * decode_enter：接受 legacy v1（2 B）、显式 v1（3 B）、v2（6 B），
+ *              输出解析出的 proto 与 flags；v2 校验 CRC。
+ */
+int32_t slcan_bin_encode_enter(uint8_t *out, size_t out_cap, uint8_t proto,
+                               uint8_t flags);
+int32_t slcan_bin_decode_enter(const uint8_t *in, size_t in_len,
+                               uint8_t *proto, uint8_t *flags);
+int32_t slcan_bin_encode_exit(uint8_t *out, size_t out_cap, uint8_t proto);
+int32_t slcan_bin_decode_exit(const uint8_t *in, size_t in_len, uint8_t proto);
+
+/*
+ * 编码一个完整的 TX 批次（0x55 0x01 count + N 条记录 [+crc16]）。
  * frames[i].data 只读取 payload 长度字节；RTR 帧不读取 data。
  * 返回编码总长度，容量不足返回 SLCAN_BIN_ERR_CAPACITY。
  */
 int32_t slcan_bin_encode_tx_batch(uint8_t *out, size_t out_cap,
                                   const slcan_bin_frame_t *frames,
-                                  uint8_t count);
+                                  uint8_t count, uint8_t proto);
 
 /*
  * 解码一个 TX 批次。frames 由调用方提供，最多写入 max_frames 条。
- * 返回记录数；格式错误返回负错误码。会校验输入长度必须恰好等于记录总长。
+ * 返回记录数；格式错误返回负错误码。输入长度必须恰好等于记录总长
+ * （v2 包含末尾 2 字节 CRC）。v2 在结构校验通过后校验 CRC。
  */
 int32_t slcan_bin_decode_tx_batch(const uint8_t *in, size_t in_len,
                                   slcan_bin_frame_t *frames,
-                                  size_t max_frames);
+                                  size_t max_frames, uint8_t proto);
 
 /*
  * 编码一个完整的 RX 上报（count = 1）。timestamp 无条件写入。
@@ -178,7 +259,8 @@ int32_t slcan_bin_decode_tx_batch(const uint8_t *in, size_t in_len,
  * 返回编码总长度，容量不足返回 SLCAN_BIN_ERR_CAPACITY。
  */
 int32_t slcan_bin_encode_rx_record(uint8_t *out, size_t out_cap,
-                                   const slcan_bin_frame_t *frame);
+                                   const slcan_bin_frame_t *frame,
+                                   uint8_t proto);
 
 /*
  * 解码一个 RX 上报（支持 count > 1，便于未来批量上报）。
@@ -186,33 +268,73 @@ int32_t slcan_bin_encode_rx_record(uint8_t *out, size_t out_cap,
  */
 int32_t slcan_bin_decode_rx_report(const uint8_t *in, size_t in_len,
                                    slcan_bin_frame_t *frames,
-                                   size_t max_frames);
+                                   size_t max_frames, uint8_t proto);
 
-/* 编码统计响应（0x55 0x83 + 6 个 u32 LE）。返回总长度或负错误码。 */
+/* 编码统计响应（0x55 0x83 + 6 个 u32 LE [+crc16]）。返回总长度或负错误码。 */
 int32_t slcan_bin_encode_stats(uint8_t *out, size_t out_cap,
-                               const slcan_bin_stats_t *stats);
+                               const slcan_bin_stats_t *stats, uint8_t proto);
 
-/* 解码统计响应，要求输入长度恰好为 26 字节。成功返回 SLCAN_BIN_OK。 */
+/* 解码统计响应，要求输入长度恰好为 26（v1）/ 28（v2）字节。 */
 int32_t slcan_bin_decode_stats_response(const uint8_t *in, size_t in_len,
-                                        slcan_bin_stats_t *stats);
+                                        slcan_bin_stats_t *stats,
+                                        uint8_t proto);
 
-/* 校验统计查询（0x55 0x03）。成功返回 SLCAN_BIN_OK。 */
-int32_t slcan_bin_decode_stats_request(const uint8_t *in, size_t in_len);
+/* 编码/校验统计查询（0x55 0x03 [+crc16]）。 */
+int32_t slcan_bin_encode_stats_request(uint8_t *out, size_t out_cap,
+                                       uint8_t proto);
+int32_t slcan_bin_decode_stats_request(const uint8_t *in, size_t in_len,
+                                       uint8_t proto);
 
-/* 编码 TX 完成统计（0x55 0x82 + 2 个 u32 LE，共 10 字节）。 */
+/* 编码 TX 完成统计（0x55 0x82 + 2 个 u32 LE [+crc16]）。 */
 int32_t slcan_bin_encode_tx_done(uint8_t *out, size_t out_cap,
-                                 const slcan_bin_tx_done_t *done);
+                                 const slcan_bin_tx_done_t *done,
+                                 uint8_t proto);
 
-/* 解码 TX 完成统计，要求输入长度恰好为 10 字节。成功返回 SLCAN_BIN_OK。 */
+/* 解码 TX 完成统计，要求长度恰好为 10（v1）/ 12（v2）字节。 */
 int32_t slcan_bin_decode_tx_done(const uint8_t *in, size_t in_len,
-                                 slcan_bin_tx_done_t *done);
+                                 slcan_bin_tx_done_t *done, uint8_t proto);
 
-/* 编码错误记录（0x55 0x84 code，共 3 字节）。code 取 SLCAN_BIN_ERRC_*。 */
-int32_t slcan_bin_encode_error(uint8_t *out, size_t out_cap, uint8_t code);
+/* 编码错误记录（0x55 0x84 code [+crc16]）。code 取 SLCAN_BIN_ERRC_*。 */
+int32_t slcan_bin_encode_error(uint8_t *out, size_t out_cap, uint8_t code,
+                               uint8_t proto);
 
-/* 解码错误记录，要求输入长度恰好为 3 字节。成功返回 SLCAN_BIN_OK。 */
+/* 解码错误记录，要求长度恰好为 3（v1）/ 5（v2）字节。 */
 int32_t slcan_bin_decode_error(const uint8_t *in, size_t in_len,
-                               uint8_t *code);
+                               uint8_t *code, uint8_t proto);
+
+/* 0x05 / 0x85 自动波特率记录的编解码。 */
+int32_t slcan_bin_encode_autobaud_request(
+    uint8_t *out, size_t out_cap, const slcan_bin_autobaud_request_t *request,
+    uint8_t proto);
+int32_t slcan_bin_decode_autobaud_request(
+    const uint8_t *in, size_t in_len, slcan_bin_autobaud_request_t *request,
+    uint8_t proto);
+int32_t slcan_bin_encode_autobaud_response(
+    uint8_t *out, size_t out_cap, const slcan_bin_autobaud_response_t *response,
+    uint8_t proto);
+int32_t slcan_bin_decode_autobaud_response(
+    const uint8_t *in, size_t in_len, slcan_bin_autobaud_response_t *response,
+    uint8_t proto);
+
+/* 0x06 / 0x86 过滤器记录的编解码。 */
+int32_t slcan_bin_encode_filter_request(uint8_t *out, size_t out_cap,
+                                        const slcan_bin_filter_t *filter,
+                                        uint8_t proto);
+int32_t slcan_bin_decode_filter_request(const uint8_t *in, size_t in_len,
+                                        slcan_bin_filter_t *filter,
+                                        uint8_t proto);
+int32_t slcan_bin_encode_filter_ack(uint8_t *out, size_t out_cap,
+                                    const slcan_bin_filter_t *filter,
+                                    uint8_t proto);
+int32_t slcan_bin_decode_filter_ack(const uint8_t *in, size_t in_len,
+                                    slcan_bin_filter_t *filter, uint8_t proto);
+
+/*
+ * 自动波特率候选选择：返回第一个 detected[i] != 0 的索引；
+ * 全部为 0 返回 -1；参数非法（NULL / count 为 0 / count 超过候选表）
+ * 也返回 -1。该函数是纯逻辑，host 可测。
+ */
+int32_t slcan_bin_autobaud_choose(const uint16_t *detected, size_t count);
 
 /* 把编解码器负错误码转换为 0x84 记录中的 u8 错误码；无法映射返回 0。 */
 uint8_t slcan_bin_error_code(int32_t rc);

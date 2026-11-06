@@ -94,6 +94,19 @@ extern "C"
     void can_set_bulk_mode(uint8_t on);
     uint8_t can_is_bulk_mode(void);
 
+    /* 批量协议版本（SLCAN_BIN_PROTO_V1 / V2），由进入协商设置。 */
+    void can_set_bulk_proto(uint8_t proto);
+
+    /*
+     * 自动波特率扫描（Phase 3）。必须在 OFF_BUS 下调用。
+     * 依次尝试 10k..1M，每个候选监听 timeout_ms（内部钳制 20..500 ms），
+     * 选中第一个收到有效帧的速率；扫描期间 RX 不向主机上报。
+     * 返回 0 成功（rate_code 可能为 0xFF 表示未检测到），
+     * 返回 -1 表示总线已打开或参数非法。
+     */
+    int32_t can_autobaud(uint16_t timeout_ms, uint8_t *rate_code,
+                         uint16_t *detected, uint16_t *elapsed_ms);
+
     /* 统计快照：字段语义见 slcan_bin.h / docs/06 §3.4。 */
     void can_get_stats(slcan_bin_stats_t *stats);
 

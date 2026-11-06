@@ -78,6 +78,13 @@ void usbrxTask(void *argument);
 static volatile uint8_t bulk_mode_active = 0;
 static uint32_t bulk_last_activity_ms = 0;
 
+/* [Phase 3] 进入协商：55 00 之后等待版本字节；v2 再收集 flags + CRC。 */
+static uint8_t bulk_proto = SLCAN_BIN_PROTO_V1;
+static uint8_t bulk_enter_v2[3];
+static uint8_t bulk_enter_v2_len = 0;
+static uint32_t bulk_enter_pending_ms = 0;
+#define SLCAN_BULK_ENTER_TIMEOUT_MS 50U
+
 /*
  * TX 批次解码数组放静态存储：4 * sizeof(slcan_bin_frame_t) ≈ 304 B，
  * 而 usbrxTask 栈只有 512 B。该数组只由 usbrxTask 使用。
@@ -86,6 +93,21 @@ static slcan_bin_frame_t bulk_tx_frames[SLCAN_BIN_MAX_BATCH];
 
 /* 半帧停滞多久后丢弃并回 0x84（仅在半帧未完成时生效） */
 #define SLCAN_BULK_TIMEOUT_MS 100U
+
+/* [Phase 3] ASCII/二进制解析状态。放在文件作用域，CDC_DeInit_FS() 可以
+ * 在断链时把它复位；usbrxTask 不再使用局部 state 变量。 */
+typedef enum {
+    PARSE_IDLE,
+    PARSE_SLCAN,
+    PARSE_RAW_LENGTH,
+    PARSE_RAW,
+    PARSE_DISCARD,
+    PARSE_BULK_MAGIC,      // [Phase 2] 已收到 0x55，等待 0x00
+    PARSE_BULK_ENTER_VER,  // [Phase 3] 已收到 55 00，等待版本字节
+    PARSE_BULK_ENTER_V2    // [Phase 3] 已收到 55 00 02，收集 flags+CRC
+} ParseState;
+
+static ParseState usbrx_parse_state = PARSE_IDLE;
 /* USER CODE END PV */
 
 /** @addtogroup STM32_USB_OTG_DEVICE_LIBRARY
@@ -247,6 +269,12 @@ static int8_t CDC_DeInit_FS(void)
   // 串口时仍停留在二进制解析路径或带着半帧。
   bulk_mode_active = 0U;
   can_set_bulk_mode(0U);
+  can_set_bulk_proto(SLCAN_BIN_PROTO_V1);
+  bulk_proto = SLCAN_BIN_PROTO_V1;
+  bulk_enter_v2_len = 0U;
+  bulk_enter_pending_ms = 0U;
+  usbrx_parse_state = PARSE_IDLE;
+  slcan_bulk_set_proto(SLCAN_BIN_PROTO_V1);
   slcan_bulk_init();
 
   osMemoryPoolFree(usb_rx_msg_MemPool, hcdc->RxBuffer);
@@ -517,36 +545,32 @@ void usbtxTask(void *argument)
 }
 #endif
 
-typedef enum {
-    PARSE_IDLE,
-    PARSE_SLCAN,
-    PARSE_RAW_LENGTH,
-    PARSE_RAW,
-    PARSE_DISCARD,
-    PARSE_BULK_MAGIC   // [Phase 2] 已收到 0x55，等待 0x00 进入批量模式
-
-} ParseState;
-
 /* USER CODE BEGIN BULK_HELPERS */
-// [Phase 2] 二进制批量模式辅助函数。仅在 usbrxTask 上下文调用。
+// [Phase 2/3] 二进制批量模式辅助函数。仅在 usbrxTask 上下文调用
+// （can_autobaud 内部使用 osDelay，不能从 ISR 调用）。
 
-static void bulk_send_error(uint8_t code)
+static void bulk_send_error_proto(uint8_t code, uint8_t proto)
 {
-    uint8_t buf[3];
-    int32_t len = slcan_bin_encode_error(buf, sizeof(buf), code);
+    uint8_t buf[3 + SLCAN_BIN_CRC_LEN];
+    int32_t len = slcan_bin_encode_error(buf, sizeof(buf), code, proto);
 
     if (len > 0)
         cdc_transmit(buf, (uint16_t)len);
 }
 
+static void bulk_send_error(uint8_t code)
+{
+    bulk_send_error_proto(code, bulk_proto);
+}
+
 static void bulk_handle_stats(void)
 {
     slcan_bin_stats_t stats;
-    uint8_t buf[26];
+    uint8_t buf[26 + SLCAN_BIN_CRC_LEN];
     int32_t len;
 
     can_get_stats(&stats);
-    len = slcan_bin_encode_stats(buf, sizeof(buf), &stats);
+    len = slcan_bin_encode_stats(buf, sizeof(buf), &stats, bulk_proto);
     if (len > 0)
         cdc_transmit(buf, (uint16_t)len);
 }
@@ -559,7 +583,7 @@ static void bulk_handle_tx_batch(void)
     int32_t i;
 
     count = slcan_bin_decode_tx_batch(record, record_len, bulk_tx_frames,
-                                      SLCAN_BIN_MAX_BATCH);
+                                      SLCAN_BIN_MAX_BATCH, bulk_proto);
     if (count < 0)
     {
         bulk_send_error(slcan_bin_error_code(count));
@@ -614,38 +638,117 @@ static void bulk_handle_tx_batch(void)
         if (payload > 0)
             memcpy(tx_msg->data, frame->data, (size_t)payload);
 
-        if (can_tx(tx_msg) != SLCAN_OK_NOT_RESPONSE)
-        {
-            // can_tx() 的失败路径已计数 can_note_tx_drop()
-            osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
-        }
+        // [Phase 3] can_tx() 接管 tx_msg：成功入队由 cantxTask 释放，
+        // 失败由 can_tx() 内部释放并计入 0x82 dropped。这里不再释放。
+        (void)can_tx(tx_msg);
     }
 }
 
-static void bulk_enter(void)
+static void bulk_handle_autobaud(void)
 {
-    uint8_t ack[2] = {SLCAN_BIN_MAGIC, SLCAN_BIN_TYPE_ENTER};
+    slcan_bin_autobaud_request_t request;
+    slcan_bin_autobaud_response_t response;
+    const uint8_t *record = slcan_bulk_record_ptr();
+    size_t record_len = slcan_bulk_record_length();
+    uint8_t buf[7 + SLCAN_BIN_CRC_LEN];
+    int32_t rc;
+    int32_t len;
+
+    rc = slcan_bin_decode_autobaud_request(record, record_len, &request,
+                                           bulk_proto);
+    if (rc < 0)
+    {
+        bulk_send_error(slcan_bin_error_code(rc));
+        return;
+    }
+
+    // 扫描期间总线必须已关闭；失败路径只可能是 BUS_ON（参数已由解码校验）。
+    rc = can_autobaud(request.timeout_ms, &response.rate_code,
+                      &response.detected, &response.elapsed_ms);
+    if (rc < 0)
+    {
+        bulk_send_error(SLCAN_BIN_ERRC_BUS_ON);
+        return;
+    }
+
+    len = slcan_bin_encode_autobaud_response(buf, sizeof(buf), &response,
+                                             bulk_proto);
+    if (len > 0)
+        cdc_transmit(buf, (uint16_t)len);
+}
+
+static void bulk_handle_filter(void)
+{
+    slcan_bin_filter_t filter;
+    const uint8_t *record = slcan_bulk_record_ptr();
+    size_t record_len = slcan_bulk_record_length();
+    uint8_t buf[14 + SLCAN_BIN_CRC_LEN];
+    int32_t rc;
+    int32_t len;
+
+    rc = slcan_bin_decode_filter_request(record, record_len, &filter,
+                                         bulk_proto);
+    if (rc < 0)
+    {
+        bulk_send_error(slcan_bin_error_code(rc));
+        return;
+    }
+
+    // can_set_std_filter()/can_set_ext_filter() 只在 OFF_BUS 下保存配置；
+    // 批量模式下主机无法再发 ASCII 'O'，所以明确回 BUS_ON 而不是静默丢弃。
+    if (can_is_enable() != OFF_BUS)
+    {
+        bulk_send_error(SLCAN_BIN_ERRC_BUS_ON);
+        return;
+    }
+
+    can_set_std_filter(filter.std_id, filter.std_mask);
+    can_set_ext_filter(filter.ext_id, filter.ext_mask);
+
+    // 回显实际生效的配置；下一次 can_enable() 才会写入 FDCAN 硬件。
+    len = slcan_bin_encode_filter_ack(buf, sizeof(buf), &filter, bulk_proto);
+    if (len > 0)
+        cdc_transmit(buf, (uint16_t)len);
+}
+
+static void bulk_enter(uint8_t proto)
+{
+    uint8_t ack[2 + 1 + 1 + SLCAN_BIN_CRC_LEN];
+    int32_t len;
 
     // 允许在 ON_BUS 时进入：进入后本任务只解析二进制，主机无法再用
     // ASCII 'O' 开通道，所以实际使用顺序是“配置 -> O -> H1 -> 进入”。
     // 切换窗口内可能已排队少量 ASCII RX 帧，主机应按“忽略非 0x55 字节”
     // 的方式越过它们（Python 工具的流解码器就是这么做的）。
+    bulk_proto = proto;
+    slcan_bulk_set_proto(proto);
     slcan_bulk_init();
     bulk_last_activity_ms = HAL_GetTick();
+    can_set_bulk_proto(proto);
     can_set_bulk_mode(1U);
     bulk_mode_active = 1U;
-    cdc_transmit(ack, (uint16_t)sizeof(ack));
+
+    len = slcan_bin_encode_enter(ack, sizeof(ack), proto, 0U);
+    if (len > 0)
+        cdc_transmit(ack, (uint16_t)len);
 }
 
 static void bulk_exit(void)
 {
-    uint8_t ack[2] = {SLCAN_BIN_MAGIC, SLCAN_BIN_TYPE_EXIT};
+    uint8_t ack[2 + SLCAN_BIN_CRC_LEN];
+    int32_t len;
 
     // 先入队 ACK 再切换编码路径；主机以 0x55 0x7F 作为批量流结束标志。
-    cdc_transmit(ack, (uint16_t)sizeof(ack));
+    len = slcan_bin_encode_exit(ack, sizeof(ack), bulk_proto);
+    if (len > 0)
+        cdc_transmit(ack, (uint16_t)len);
+
     bulk_mode_active = 0U;
     can_set_bulk_mode(0U);
+    can_set_bulk_proto(SLCAN_BIN_PROTO_V1);
+    slcan_bulk_set_proto(SLCAN_BIN_PROTO_V1);
     slcan_bulk_init();
+    bulk_proto = SLCAN_BIN_PROTO_V1;
 }
 
 static void bulk_handle_event(slcan_bulk_event_t evt)
@@ -653,12 +756,24 @@ static void bulk_handle_event(slcan_bulk_event_t evt)
     switch (evt)
     {
     case SLCAN_BULK_EVT_RECORD_READY:
-        if (slcan_bulk_record_type() == SLCAN_BIN_TYPE_TX_BATCH)
+        switch (slcan_bulk_record_type())
+        {
+        case SLCAN_BIN_TYPE_TX_BATCH:
             bulk_handle_tx_batch();
-        else if (slcan_bulk_record_type() == SLCAN_BIN_TYPE_STATS_QUERY)
+            break;
+        case SLCAN_BIN_TYPE_STATS_QUERY:
             bulk_handle_stats();
-        else
+            break;
+        case SLCAN_BIN_TYPE_AUTOBAUD:
+            bulk_handle_autobaud();
+            break;
+        case SLCAN_BIN_TYPE_FILTER:
+            bulk_handle_filter();
+            break;
+        default:
             bulk_send_error(SLCAN_BIN_ERRC_TYPE);
+            break;
+        }
         break;
 
     case SLCAN_BULK_EVT_ERROR:
@@ -667,9 +782,12 @@ static void bulk_handle_event(slcan_bulk_event_t evt)
 
     case SLCAN_BULK_EVT_ENTER:
     {
-        // 已在批量模式中重复进入：幂等回显
-        uint8_t ack[2] = {SLCAN_BIN_MAGIC, SLCAN_BIN_TYPE_ENTER};
-        cdc_transmit(ack, (uint16_t)sizeof(ack));
+        // 已在批量模式中重复进入：幂等回显（v2 带 CRC）
+        uint8_t ack[2 + 1 + 1 + SLCAN_BIN_CRC_LEN];
+        int32_t len = slcan_bin_encode_enter(ack, sizeof(ack), bulk_proto, 0U);
+
+        if (len > 0)
+            cdc_transmit(ack, (uint16_t)len);
         break;
     }
 
@@ -689,7 +807,8 @@ void usbrxTask(void *argument)
   int32_t result = 0;
   osStatus_t status;
 
-  ParseState state = PARSE_IDLE;
+  // [Phase 3] 解析状态改为文件作用域（usbrx_parse_state），CDC_DeInit_FS()
+  // 可以在断链时复位它；这里不再有局部 state 变量。
   // [FIX-P0-OVF] 缓冲区 139 字节，uint8_t 计数在越界前就会回绕，改用 uint16_t
   uint16_t data_index = 0;
   uint16_t raw_length = 0;
@@ -711,7 +830,7 @@ void usbrxTask(void *argument)
         }
 
       reprocess:
-        if(state == PARSE_IDLE)
+        if(usbrx_parse_state == PARSE_IDLE)
         {
           data_index = 0;
           // [Phase 2] 增强模式 (H1) 下探测二进制进入记录 0x55 0x00。
@@ -719,40 +838,96 @@ void usbrxTask(void *argument)
           // 才切换到批量模式，其它情况仍按原 ASCII 路径处理。
           if (slcan_is_enhance_mode() && (byte == SLCAN_BIN_MAGIC))
           {
-            state = PARSE_BULK_MAGIC;
+            usbrx_parse_state = PARSE_BULK_MAGIC;
           }
           else
           {
             if (byte > SLCAN_EH_START)
             {
               if(slcan_is_enhance_mode())
-                state = PARSE_RAW_LENGTH;
+                usbrx_parse_state = PARSE_RAW_LENGTH;
             }
             else
             {
-              state = PARSE_SLCAN;
+              usbrx_parse_state = PARSE_SLCAN;
             }
             data[data_index++] = byte;
           }
         }
-        else if(state == PARSE_BULK_MAGIC)
+        else if(usbrx_parse_state == PARSE_BULK_MAGIC)
         {
           if (byte == SLCAN_BIN_TYPE_ENTER)
           {
-            state = PARSE_IDLE;
-            bulk_enter();
+            // [Phase 3] 55 00 后等待版本字节；50 ms 内没有第三个字节
+            // 则按 legacy v1 进入（空闲分支处理超时）。
+            bulk_enter_pending_ms = HAL_GetTick();
+            usbrx_parse_state = PARSE_BULK_ENTER_VER;
           }
           else
           {
             // 不是进入记录：0x55 作为普通 ASCII 行的行首，
             // 当前字节按 ASCII 流重新处理。
-            state = PARSE_SLCAN;
+            usbrx_parse_state = PARSE_SLCAN;
             data_index = 0;
             data[data_index++] = SLCAN_BIN_MAGIC;
             goto reprocess;
           }
         }
-        else if(state == PARSE_SLCAN)
+        else if(usbrx_parse_state == PARSE_BULK_ENTER_VER)
+        {
+          if (byte == SLCAN_BIN_PROTO_V1)
+          {
+            usbrx_parse_state = PARSE_IDLE;
+            bulk_enter(SLCAN_BIN_PROTO_V1);
+          }
+          else if (byte == SLCAN_BIN_PROTO_V2)
+          {
+            bulk_enter_v2_len = 0U;
+            usbrx_parse_state = PARSE_BULK_ENTER_V2;
+          }
+          else
+          {
+            // legacy v1 主机没有等待 ACK 就发了下一个字节：先进入 v1，
+            // 再把该字节交给批量状态机。
+            usbrx_parse_state = PARSE_IDLE;
+            bulk_enter(SLCAN_BIN_PROTO_V1);
+            bulk_handle_event(slcan_bulk_feed(byte));
+          }
+        }
+        else if(usbrx_parse_state == PARSE_BULK_ENTER_V2)
+        {
+          if (bulk_enter_v2_len < sizeof(bulk_enter_v2))
+            bulk_enter_v2[bulk_enter_v2_len++] = byte;
+
+          if (bulk_enter_v2_len >= sizeof(bulk_enter_v2))
+          {
+            uint8_t enter_record[6] = {
+                SLCAN_BIN_MAGIC, SLCAN_BIN_TYPE_ENTER, SLCAN_BIN_PROTO_V2,
+                bulk_enter_v2[0], bulk_enter_v2[1], bulk_enter_v2[2]};
+            uint8_t parsed_proto = 0U;
+            uint8_t parsed_flags = 0U;
+            int32_t rc = slcan_bin_decode_enter(enter_record,
+                                                sizeof(enter_record),
+                                                &parsed_proto, &parsed_flags);
+
+            usbrx_parse_state = PARSE_IDLE;
+            bulk_enter_v2_len = 0U;
+
+            if (rc == SLCAN_BIN_OK)
+            {
+              bulk_enter(parsed_proto);
+            }
+            else
+            {
+              if (rc == SLCAN_BIN_ERR_CRC)
+                slcan_bulk_note_crc_error();
+              // 主机已表明 v2 意图，错误记录用 v2 格式回复。
+              bulk_send_error_proto(slcan_bin_error_code(rc),
+                                    SLCAN_BIN_PROTO_V2);
+            }
+          }
+        }
+        else if(usbrx_parse_state == PARSE_SLCAN)
         {
           //  Process one whole buffer
           if (byte == '\r')
@@ -766,21 +941,21 @@ void usbrxTask(void *argument)
             {
               cdc_transmit(SLCAN_RET_ERR, SLCAN_RET_LEN);
             }
-            state = PARSE_IDLE;
+            usbrx_parse_state = PARSE_IDLE;
           }
           // [FIX-P0-OVF] 写 data[] 前检查容量。原实现先把 state 置 IDLE 仍执行
           // data[data_index++]，在 data_index == SLCAN_MTU 时多写 1 字节（UB）。
           // 超限后进入 DISCARD，丢弃到 '\r'，避免超长行尾部被当成新命令解析。
           else if (data_index >= SLCAN_MTU)
           {
-            state = PARSE_DISCARD;
+            usbrx_parse_state = PARSE_DISCARD;
           }
           else
           {
             data[data_index++] = byte;
           }
         }
-        else if(state == PARSE_RAW_LENGTH)
+        else if(usbrx_parse_state == PARSE_RAW_LENGTH)
         {
           // [FIX-P0-OVF] raw_length 用 uint16_t 计算：uint8_t 下 0xFE/0xFF + 2
           // 会回绕成 0/1，使 PARSE_RAW 无边界地持续写入 data[]。
@@ -788,20 +963,20 @@ void usbrxTask(void *argument)
           raw_length = (uint16_t)byte + 2U;
           if (raw_length > (SLCAN_MTU - 1))
           {
-            state = PARSE_IDLE;
+            usbrx_parse_state = PARSE_IDLE;
           }
           else
           {
             data[data_index++] = byte;
-            state = PARSE_RAW;
+            usbrx_parse_state = PARSE_RAW;
           }
         }
-        else if(state == PARSE_RAW)
+        else if(usbrx_parse_state == PARSE_RAW)
         {
           // [FIX-P0-OVF] 每次写入前检查容量；raw_length 已校验，这里是防御性检查
           if (data_index >= SLCAN_MTU)
           {
-            state = PARSE_IDLE;
+            usbrx_parse_state = PARSE_IDLE;
           }
           else
           {
@@ -813,16 +988,16 @@ void usbrxTask(void *argument)
               {
                 cdc_transmit(SLCAN_RET_ERR, SLCAN_RET_LEN);
               }
-              state = PARSE_IDLE;
+              usbrx_parse_state = PARSE_IDLE;
             }
           }
         }
-        else if(state == PARSE_DISCARD)
+        else if(usbrx_parse_state == PARSE_DISCARD)
         {
           // [FIX-P0-OVF] 丢弃整行直到 '\r'
           if (byte == '\r')
           {
-            state = PARSE_IDLE;
+            usbrx_parse_state = PARSE_IDLE;
           }
         }
       }
@@ -850,9 +1025,29 @@ void usbrxTask(void *argument)
           bulk_send_error(SLCAN_BIN_ERRC_SYNC);
         }
       }
+      else if (usbrx_parse_state == PARSE_BULK_ENTER_VER)
+      {
+        // [Phase 3] 未带版本字节的 legacy v1 进入：50 ms 无第三字节则进入。
+        if ((HAL_GetTick() - bulk_enter_pending_ms) >=
+            SLCAN_BULK_ENTER_TIMEOUT_MS)
+        {
+          usbrx_parse_state = PARSE_IDLE;
+          bulk_enter(SLCAN_BIN_PROTO_V1);
+        }
+      }
+      else if (usbrx_parse_state == PARSE_BULK_ENTER_V2)
+      {
+        // v2 进入记录只收到一半：超时后丢弃并按 v2 回 0x84 SYNC。
+        if ((HAL_GetTick() - bulk_enter_pending_ms) >= SLCAN_BULK_TIMEOUT_MS)
+        {
+          usbrx_parse_state = PARSE_IDLE;
+          bulk_enter_v2_len = 0U;
+          bulk_send_error_proto(SLCAN_BIN_ERRC_SYNC, SLCAN_BIN_PROTO_V2);
+        }
+      }
       else
       {
-        state = PARSE_IDLE;
+        usbrx_parse_state = PARSE_IDLE;
       }
     }
   }

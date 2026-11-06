@@ -187,7 +187,8 @@ static void test_stats_query(void)
     check(slcan_bulk_record_length() == 2U, "stats query length == 2");
     check(slcan_bulk_record_type() == SLCAN_BIN_TYPE_STATS_QUERY,
           "stats query type");
-    check(slcan_bin_decode_stats_request(slcan_bulk_record_ptr(), 2U) ==
+    check(slcan_bin_decode_stats_request(slcan_bulk_record_ptr(), 2U,
+                                         SLCAN_BIN_PROTO_V1) ==
               SLCAN_BIN_OK,
           "stats query decodes");
 }
@@ -198,7 +199,7 @@ static slcan_bin_frame_t tx_frames[4];
 static slcan_bin_frame_t rx_frame;
 static slcan_bin_frame_t decoded[4];
 
-static size_t build_tx_batch(uint8_t *buf, size_t cap)
+static size_t build_tx_batch(uint8_t *buf, size_t cap, uint8_t proto)
 {
     uint8_t seed = 0x10;
 
@@ -210,7 +211,7 @@ static size_t build_tx_batch(uint8_t *buf, size_t cap)
     make_frame(&tx_frames[3], SLCAN_BIN_FLAG_TS, 2, 0x001, 0xAABBCCDDU,
                seed++);
 
-    int32_t len = slcan_bin_encode_tx_batch(buf, cap, tx_frames, 4);
+    int32_t len = slcan_bin_encode_tx_batch(buf, cap, tx_frames, 4, proto);
     if (len < 0)
     {
         failures++;
@@ -230,7 +231,7 @@ static void test_tx_batch_byte_by_byte(void)
 
     printf("case: TX batch fed byte-by-byte\n");
 
-    wire_len = build_tx_batch(wire, sizeof(wire));
+    wire_len = build_tx_batch(wire, sizeof(wire), SLCAN_BIN_PROTO_V1);
     check(wire_len == 105U, "TX batch wire length == 105");
 
     slcan_bulk_init();
@@ -257,7 +258,8 @@ static void test_tx_batch_byte_by_byte(void)
     check_i32(events, (int32_t)wire_len, "TX batch get_record length");
     check(memcmp(copy, wire, wire_len) == 0, "TX batch record content");
 
-    int32_t count = slcan_bin_decode_tx_batch(copy, wire_len, decoded, 4);
+    int32_t count = slcan_bin_decode_tx_batch(copy, wire_len, decoded, 4,
+                                              SLCAN_BIN_PROTO_V1);
     check_i32(count, 4, "TX batch decodes 4 records");
     for (int i = 0; i < 4; i++)
     {
@@ -281,7 +283,8 @@ static void test_rx_record_byte_by_byte(void)
     make_frame(&rx_frame, SLCAN_BIN_FLAG_EXT | SLCAN_BIN_FLAG_FD |
                               SLCAN_BIN_FLAG_BRS,
                9, 0x1ABCDE, 0x12345678U, 0x77);
-    int32_t encoded = slcan_bin_encode_rx_record(wire, sizeof(wire), &rx_frame);
+    int32_t encoded = slcan_bin_encode_rx_record(wire, sizeof(wire), &rx_frame,
+                                                 SLCAN_BIN_PROTO_V1);
     check(encoded > 0, "RX record encodes");
     wire_len = (size_t)encoded;
 
@@ -301,7 +304,8 @@ static void test_rx_record_byte_by_byte(void)
           "RX record type");
 
     int32_t count = slcan_bin_decode_rx_report(
-        slcan_bulk_record_ptr(), slcan_bulk_record_length(), decoded, 4);
+        slcan_bulk_record_ptr(), slcan_bulk_record_length(), decoded, 4,
+        SLCAN_BIN_PROTO_V1);
     check_i32(count, 1, "RX record decodes");
     check(frame_equal(&rx_frame, &decoded[0], 1), "RX frame round-trip");
 
@@ -337,7 +341,8 @@ static void test_fragmented_and_multiple(void)
     stream[offset++] = SLCAN_BIN_MAGIC;
     stream[offset++] = SLCAN_BIN_TYPE_STATS_QUERY;
 
-    tx_len = build_tx_batch(&stream[offset], sizeof(stream) - offset);
+    tx_len = build_tx_batch(&stream[offset], sizeof(stream) - offset,
+                            SLCAN_BIN_PROTO_V1);
     check(tx_len > 0, "embedded TX batch encodes");
     offset += tx_len;
 
@@ -468,9 +473,11 @@ static void test_max_size_batch(void)
     slcan_bin_frame_t frames[4];
     uint8_t wire[400];
     size_t wire_len;
-    slcan_bulk_event_t evt = SLCAN_BULK_EVT_NONE;
+    slcan_bulk_event_t evt;
+    int32_t encoded;
+    int32_t count;
 
-    printf("case: maximum-size batch (4 x FD 64B + timestamp)\n");
+    printf("case: maximum-size batch v1/v2 (4 x FD 64B + timestamp)\n");
 
     for (int i = 0; i < 4; i++)
     {
@@ -479,11 +486,15 @@ static void test_max_size_batch(void)
                    (uint8_t)(0x20 + i));
     }
 
-    int32_t encoded = slcan_bin_encode_tx_batch(wire, sizeof(wire), frames, 4);
-    check_i32(encoded, (int32_t)SLCAN_BULK_BUF_SIZE,
-              "max batch length == SLCAN_BULK_BUF_SIZE");
+    /* v1：299 B = SLCAN_BULK_BUF_SIZE - 2 */
+    slcan_bulk_set_proto(SLCAN_BIN_PROTO_V1);
+    encoded = slcan_bin_encode_tx_batch(wire, sizeof(wire), frames, 4,
+                                        SLCAN_BIN_PROTO_V1);
+    check_i32(encoded, (int32_t)(SLCAN_BULK_BUF_SIZE - SLCAN_BIN_CRC_LEN),
+              "v1 max batch length == 299");
     wire_len = (size_t)encoded;
 
+    evt = SLCAN_BULK_EVT_NONE;
     slcan_bulk_init();
     for (size_t i = 0; i < wire_len; i++)
     {
@@ -491,17 +502,45 @@ static void test_max_size_batch(void)
         if (cur != SLCAN_BULK_EVT_NONE)
             evt = cur;
     }
-    check(evt == SLCAN_BULK_EVT_RECORD_READY, "max batch -> RECORD_READY");
-    check(slcan_bulk_record_length() == SLCAN_BULK_BUF_SIZE,
-          "max batch record length");
+    check(evt == SLCAN_BULK_EVT_RECORD_READY, "v1 max batch -> RECORD_READY");
+    check(slcan_bulk_record_length() == wire_len, "v1 max batch record length");
 
-    int32_t count = slcan_bin_decode_tx_batch(
-        slcan_bulk_record_ptr(), slcan_bulk_record_length(), decoded, 4);
-    check_i32(count, 4, "max batch decodes 4 frames");
-    check(frame_equal(&frames[0], &decoded[0], 1), "max batch frame 0");
-    check(frame_equal(&frames[3], &decoded[3], 1), "max batch frame 3");
+    count = slcan_bin_decode_tx_batch(slcan_bulk_record_ptr(),
+                                      slcan_bulk_record_length(), decoded, 4,
+                                      SLCAN_BIN_PROTO_V1);
+    check_i32(count, 4, "v1 max batch decodes 4 frames");
+    check(frame_equal(&frames[0], &decoded[0], 1), "v1 max batch frame 0");
+    check(frame_equal(&frames[3], &decoded[3], 1), "v1 max batch frame 3");
+
+    /* v2：301 B = SLCAN_BULK_BUF_SIZE */
+    slcan_bulk_set_proto(SLCAN_BIN_PROTO_V2);
+    encoded = slcan_bin_encode_tx_batch(wire, sizeof(wire), frames, 4,
+                                        SLCAN_BIN_PROTO_V2);
+    check_i32(encoded, (int32_t)SLCAN_BULK_BUF_SIZE,
+              "v2 max batch length == SLCAN_BULK_BUF_SIZE");
+    wire_len = (size_t)encoded;
+
+    evt = SLCAN_BULK_EVT_NONE;
+    slcan_bulk_init();
+    for (size_t i = 0; i < wire_len; i++)
+    {
+        slcan_bulk_event_t cur = slcan_bulk_feed(wire[i]);
+        if (cur != SLCAN_BULK_EVT_NONE)
+            evt = cur;
+    }
+    check(evt == SLCAN_BULK_EVT_RECORD_READY, "v2 max batch -> RECORD_READY");
+    check(slcan_bulk_record_length() == SLCAN_BULK_BUF_SIZE,
+          "v2 max batch record length");
+
+    count = slcan_bin_decode_tx_batch(slcan_bulk_record_ptr(),
+                                      slcan_bulk_record_length(), decoded, 4,
+                                      SLCAN_BIN_PROTO_V2);
+    check_i32(count, 4, "v2 max batch decodes 4 frames");
+    check(frame_equal(&frames[0], &decoded[0], 1), "v2 max batch frame 0");
+    check(frame_equal(&frames[3], &decoded[3], 1), "v2 max batch frame 3");
 
     /* count = MAX_BATCH + 1 必须被拒绝（缓冲不会溢出） */
+    slcan_bulk_set_proto(SLCAN_BIN_PROTO_V1);
     wire[2] = (uint8_t)(SLCAN_BIN_MAX_BATCH + 1U);
     slcan_bulk_init();
     evt = SLCAN_BULK_EVT_NONE;
@@ -516,6 +555,165 @@ static void test_max_size_batch(void)
           "count 5 error code");
 }
 
+/* --- protocol v2 ------------------------------------------------------- */
+
+static void test_v2_enter_exit_and_fixed_records(void)
+{
+    uint8_t wire[64];
+    int32_t len;
+    slcan_bulk_event_t evt;
+    uint8_t proto;
+    uint8_t flags;
+
+    printf("case: v2 enter/exit/stats/autobaud/filter framing\n");
+
+    /* v2 enter */
+    len = slcan_bin_encode_enter(wire, sizeof(wire), SLCAN_BIN_PROTO_V2, 0U);
+    check_i32(len, 6, "v2 enter encodes 6 bytes");
+    check(slcan_bin_decode_enter(wire, (size_t)len, &proto, &flags) ==
+              SLCAN_BIN_OK,
+          "v2 enter decodes");
+    check(proto == SLCAN_BIN_PROTO_V2, "v2 enter proto");
+
+    slcan_bulk_set_proto(SLCAN_BIN_PROTO_V2);
+    slcan_bulk_init();
+    evt = SLCAN_BULK_EVT_NONE;
+    for (int32_t i = 0; i < len; i++)
+        evt = slcan_bulk_feed(wire[i]);
+    check(evt == SLCAN_BULK_EVT_ENTER, "v2 enter -> ENTER");
+    check(slcan_bulk_record_length() == (size_t)len, "v2 enter record length");
+
+    /* v2 exit */
+    len = slcan_bin_encode_exit(wire, sizeof(wire), SLCAN_BIN_PROTO_V2);
+    check_i32(len, 4, "v2 exit encodes 4 bytes");
+    slcan_bulk_init();
+    evt = SLCAN_BULK_EVT_NONE;
+    for (int32_t i = 0; i < len; i++)
+        evt = slcan_bulk_feed(wire[i]);
+    check(evt == SLCAN_BULK_EVT_EXIT, "v2 exit -> EXIT");
+    check(slcan_bulk_record_length() == (size_t)len, "v2 exit record length");
+
+    /* v2 stats query */
+    len = slcan_bin_encode_stats_request(wire, sizeof(wire),
+                                         SLCAN_BIN_PROTO_V2);
+    slcan_bulk_init();
+    evt = SLCAN_BULK_EVT_NONE;
+    for (int32_t i = 0; i < len; i++)
+        evt = slcan_bulk_feed(wire[i]);
+    check(evt == SLCAN_BULK_EVT_RECORD_READY, "v2 stats -> RECORD_READY");
+    check(slcan_bulk_record_type() == SLCAN_BIN_TYPE_STATS_QUERY,
+          "v2 stats type");
+    check_i32(slcan_bin_decode_stats_request(
+                  slcan_bulk_record_ptr(), slcan_bulk_record_length(),
+                  SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_OK, "v2 stats query decodes");
+
+    /* v2 autobaud request（2 字节 timeout + CRC） */
+    slcan_bin_autobaud_request_t request = {100U};
+    len = slcan_bin_encode_autobaud_request(wire, sizeof(wire), &request,
+                                            SLCAN_BIN_PROTO_V2);
+    check_i32(len, 6, "v2 autobaud request length == 6");
+    slcan_bulk_init();
+    evt = SLCAN_BULK_EVT_NONE;
+    for (int32_t i = 0; i < len; i++)
+        evt = slcan_bulk_feed(wire[i]);
+    check(evt == SLCAN_BULK_EVT_RECORD_READY, "v2 autobaud -> RECORD_READY");
+    check(slcan_bulk_record_type() == SLCAN_BIN_TYPE_AUTOBAUD,
+          "v2 autobaud type");
+    check_i32(slcan_bin_decode_autobaud_request(
+                  slcan_bulk_record_ptr(), slcan_bulk_record_length(), &request,
+                  SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_OK, "v2 autobaud request decodes");
+
+    /* v2 filter request（12 字节负载 + CRC） */
+    slcan_bin_filter_t filter = {0x123U, 0x7FFU, 0x1ABCDE00U, 0x1FFFFFFFU};
+    len = slcan_bin_encode_filter_request(wire, sizeof(wire), &filter,
+                                          SLCAN_BIN_PROTO_V2);
+    check_i32(len, 16, "v2 filter request length == 16");
+    slcan_bulk_init();
+    evt = SLCAN_BULK_EVT_NONE;
+    for (int32_t i = 0; i < len; i++)
+        evt = slcan_bulk_feed(wire[i]);
+    check(evt == SLCAN_BULK_EVT_RECORD_READY, "v2 filter -> RECORD_READY");
+    check(slcan_bulk_record_type() == SLCAN_BIN_TYPE_FILTER,
+          "v2 filter type");
+    check_i32(slcan_bin_decode_filter_request(
+                  slcan_bulk_record_ptr(), slcan_bulk_record_length(), &filter,
+                  SLCAN_BIN_PROTO_V2),
+              SLCAN_BIN_OK, "v2 filter request decodes");
+
+    slcan_bulk_set_proto(SLCAN_BIN_PROTO_V1);
+}
+
+static void test_v2_crc_recovery(void)
+{
+    uint8_t wire[400];
+    uint8_t query[8];
+    size_t wire_len;
+    int32_t len;
+    slcan_bulk_event_t evt;
+    int32_t before;
+    int32_t after;
+
+    printf("case: v2 CRC failure counter and resync\n");
+
+    slcan_bulk_set_proto(SLCAN_BIN_PROTO_V2);
+    wire_len = build_tx_batch(wire, sizeof(wire), SLCAN_BIN_PROTO_V2);
+    check(wire_len == 107U, "v2 TX batch wire length == 107");
+
+    slcan_bulk_init();
+    evt = SLCAN_BULK_EVT_NONE;
+    for (size_t i = 0; i < wire_len; i++)
+    {
+        slcan_bulk_event_t cur = slcan_bulk_feed(wire[i]);
+        if (cur != SLCAN_BULK_EVT_NONE)
+            evt = cur;
+    }
+    check(evt == SLCAN_BULK_EVT_RECORD_READY, "v2 TX batch -> RECORD_READY");
+    check_i32(slcan_bin_decode_tx_batch(
+                  slcan_bulk_record_ptr(), slcan_bulk_record_length(), decoded,
+                  4, SLCAN_BIN_PROTO_V2),
+              4, "v2 TX batch decodes");
+
+    before = (int32_t)slcan_bulk_crc_error_count();
+    wire[9] ^= 0x01U; /* 第一帧数据区单比特错误 */
+    slcan_bulk_init();
+    evt = SLCAN_BULK_EVT_NONE;
+    for (size_t i = 0; i < wire_len; i++)
+    {
+        slcan_bulk_event_t cur = slcan_bulk_feed(wire[i]);
+        if (cur != SLCAN_BULK_EVT_NONE)
+            evt = cur;
+    }
+    check(evt == SLCAN_BULK_EVT_ERROR, "corrupt v2 batch -> ERROR");
+    check(slcan_bulk_last_error() == SLCAN_BIN_ERRC_CRC,
+          "corrupt v2 batch error code == CRC");
+    after = (int32_t)slcan_bulk_crc_error_count();
+    check(after == before + 1, "crc_error_count incremented");
+
+    /* 坏包之后紧密跟随的合法记录必须能被重新同步 */
+    len = slcan_bin_encode_stats_request(query, sizeof(query),
+                                         SLCAN_BIN_PROTO_V2);
+    evt = SLCAN_BULK_EVT_NONE;
+    for (int32_t i = 0; i < len; i++)
+    {
+        slcan_bulk_event_t cur = slcan_bulk_feed(query[i]);
+        if (cur != SLCAN_BULK_EVT_NONE)
+            evt = cur;
+    }
+    check(evt == SLCAN_BULK_EVT_RECORD_READY, "valid record after CRC error");
+    check(slcan_bulk_record_type() == SLCAN_BIN_TYPE_STATS_QUERY,
+          "post-CRC-error record type");
+
+    /* 显式 note 接口（进入协商失败时使用） */
+    before = (int32_t)slcan_bulk_crc_error_count();
+    slcan_bulk_note_crc_error();
+    check((int32_t)slcan_bulk_crc_error_count() == before + 1,
+          "note_crc_error increments counter");
+
+    slcan_bulk_set_proto(SLCAN_BIN_PROTO_V1);
+}
+
 /* --- fuzzing ----------------------------------------------------------- */
 
 static void test_fuzz_bytes(void)
@@ -523,11 +721,14 @@ static void test_fuzz_bytes(void)
     uint8_t chunk[320];
     const int iterations = 100000;
 
-    printf("case: byte-stream fuzz %d iterations\n", iterations);
+    printf("case: v1/v2 byte-stream fuzz %d iterations\n", iterations);
     rng_state = 0xBADC0DE1U;
 
     for (int iter = 0; iter < iterations; iter++)
     {
+        uint8_t proto = (rng_next() & 1U) ? SLCAN_BIN_PROTO_V1
+                                          : SLCAN_BIN_PROTO_V2;
+        slcan_bulk_set_proto(proto);
         slcan_bulk_init();
         unsigned chunks = 1U + rng_next() % 4U;
 
@@ -556,6 +757,18 @@ static void test_fuzz_bytes(void)
                     check(slcan_bulk_last_error() != SLCAN_BIN_ERRC_NONE,
                           "fuzz ERROR has code");
                 }
+                else if (evt == SLCAN_BULK_EVT_ENTER)
+                {
+                    size_t expect = (proto == SLCAN_BIN_PROTO_V2) ? 6U : 2U;
+                    check(slcan_bulk_record_length() == expect,
+                          "fuzz ENTER length");
+                }
+                else if (evt == SLCAN_BULK_EVT_EXIT)
+                {
+                    size_t expect = (proto == SLCAN_BIN_PROTO_V2) ? 4U : 2U;
+                    check(slcan_bulk_record_length() == expect,
+                          "fuzz EXIT length");
+                }
                 else if (evt == SLCAN_BULK_EVT_RECORD_READY)
                 {
                     uint8_t type = slcan_bulk_record_type();
@@ -564,21 +777,40 @@ static void test_fuzz_bytes(void)
                     check(len_rec >= 2U, "fuzz record length >= 2");
                     if (type == SLCAN_BIN_TYPE_STATS_QUERY)
                     {
-                        check(len_rec == 2U, "fuzz stats query length");
+                        check(len_rec == 2U + ((proto == SLCAN_BIN_PROTO_V2)
+                                                  ? SLCAN_BIN_CRC_LEN
+                                                  : 0U),
+                              "fuzz stats query length");
                     }
                     else if (type == SLCAN_BIN_TYPE_TX_BATCH)
                     {
                         int32_t rc = slcan_bin_decode_tx_batch(
-                            slcan_bulk_record_ptr(), len_rec, decoded, 4);
+                            slcan_bulk_record_ptr(), len_rec, decoded, 4, proto);
                         check(rc > 0 || rc == SLCAN_BIN_ERR_ID,
                               "fuzz TX record structurally decodable");
                     }
                     else if (type == SLCAN_BIN_TYPE_RX_REPORT)
                     {
                         int32_t rc = slcan_bin_decode_rx_report(
-                            slcan_bulk_record_ptr(), len_rec, decoded, 4);
+                            slcan_bulk_record_ptr(), len_rec, decoded, 4, proto);
                         check(rc > 0 || rc == SLCAN_BIN_ERR_ID,
                               "fuzz RX record structurally decodable");
+                    }
+                    else if (type == SLCAN_BIN_TYPE_AUTOBAUD)
+                    {
+                        slcan_bin_autobaud_request_t req;
+                        check_i32(slcan_bin_decode_autobaud_request(
+                                      slcan_bulk_record_ptr(), len_rec, &req,
+                                      proto),
+                                  SLCAN_BIN_OK, "fuzz autobaud decodable");
+                    }
+                    else if (type == SLCAN_BIN_TYPE_FILTER)
+                    {
+                        slcan_bin_filter_t filter;
+                        int32_t rc = slcan_bin_decode_filter_request(
+                            slcan_bulk_record_ptr(), len_rec, &filter, proto);
+                        check(rc == SLCAN_BIN_OK || rc == SLCAN_BIN_ERR_ID,
+                              "fuzz filter decodable");
                     }
                     else
                     {
@@ -591,6 +823,7 @@ static void test_fuzz_bytes(void)
                 if (failures != 0)
                 {
                     printf("FAIL: fuzz stopped at iteration %d\n", iter);
+                    slcan_bulk_set_proto(SLCAN_BIN_PROTO_V1);
                     return;
                 }
             }
@@ -602,6 +835,7 @@ static void test_fuzz_bytes(void)
         check(!slcan_bulk_has_partial(), "fuzz reset clears partial");
     }
 
+    slcan_bulk_set_proto(SLCAN_BIN_PROTO_V1);
     check(1, "byte-stream fuzz completed");
 }
 
@@ -609,12 +843,14 @@ static void test_fuzz_valid_streams(void)
 {
     const int streams = 2000;
 
-    printf("case: valid-stream fuzz %d streams\n", streams);
+    printf("case: v1/v2 valid-stream fuzz %d streams\n", streams);
     rng_state = 0x5EED1234U;
 
     for (int iter = 0; iter < streams; iter++)
     {
         uint8_t stream[4096];
+        uint8_t proto = (rng_next() & 1U) ? SLCAN_BIN_PROTO_V1
+                                          : SLCAN_BIN_PROTO_V2;
         size_t offset = 0;
         int expected = 0;
         unsigned records = 1U + rng_next() % 8U;
@@ -622,28 +858,44 @@ static void test_fuzz_valid_streams(void)
         for (unsigned r = 0; r < records; r++)
         {
             uint32_t kind = rng_next() % 4U;
-            uint8_t marker[2];
 
             if (kind == 0U)
             {
-                marker[0] = SLCAN_BIN_MAGIC;
-                marker[1] = SLCAN_BIN_TYPE_ENTER;
-                memcpy(&stream[offset], marker, 2);
-                offset += 2;
+                int32_t len = slcan_bin_encode_enter(
+                    &stream[offset], sizeof(stream) - offset, proto, 0U);
+                if (len < 0)
+                {
+                    failures++;
+                    printf("FAIL: valid-stream enter encode %d\n", (int)len);
+                    return;
+                }
+                offset += (size_t)len;
                 expected++;
             }
             else if (kind == 1U)
             {
-                marker[0] = SLCAN_BIN_MAGIC;
-                marker[1] = SLCAN_BIN_TYPE_EXIT;
-                memcpy(&stream[offset], marker, 2);
-                offset += 2;
+                int32_t len = slcan_bin_encode_exit(
+                    &stream[offset], sizeof(stream) - offset, proto);
+                if (len < 0)
+                {
+                    failures++;
+                    printf("FAIL: valid-stream exit encode %d\n", (int)len);
+                    return;
+                }
+                offset += (size_t)len;
                 expected++;
             }
             else if (kind == 2U)
             {
-                stream[offset++] = SLCAN_BIN_MAGIC;
-                stream[offset++] = SLCAN_BIN_TYPE_STATS_QUERY;
+                int32_t len = slcan_bin_encode_stats_request(
+                    &stream[offset], sizeof(stream) - offset, proto);
+                if (len < 0)
+                {
+                    failures++;
+                    printf("FAIL: valid-stream stats encode %d\n", (int)len);
+                    return;
+                }
+                offset += (size_t)len;
                 expected++;
             }
             else
@@ -681,7 +933,8 @@ static void test_fuzz_valid_streams(void)
                 }
 
                 int32_t len = slcan_bin_encode_tx_batch(
-                    &stream[offset], sizeof(stream) - offset, frames, count);
+                    &stream[offset], sizeof(stream) - offset, frames, count,
+                    proto);
                 if (len < 0)
                 {
                     failures++;
@@ -693,6 +946,7 @@ static void test_fuzz_valid_streams(void)
             }
         }
 
+        slcan_bulk_set_proto(proto);
         slcan_bulk_init();
         int got = 0;
         for (size_t i = 0; i < offset; i++)
@@ -701,8 +955,9 @@ static void test_fuzz_valid_streams(void)
             if (evt == SLCAN_BULK_EVT_ERROR)
             {
                 failures++;
-                printf("FAIL: valid stream %d produced ERROR code %u\n", iter,
-                       slcan_bulk_last_error());
+                printf("FAIL: valid stream %d (proto %u) ERROR code %u\n", iter,
+                       (unsigned)proto, slcan_bulk_last_error());
+                slcan_bulk_set_proto(SLCAN_BIN_PROTO_V1);
                 return;
             }
             if (evt != SLCAN_BULK_EVT_NONE)
@@ -714,11 +969,13 @@ static void test_fuzz_valid_streams(void)
             failures++;
             printf("FAIL: valid stream %d events %d != %d\n", iter, got,
                    expected);
+            slcan_bulk_set_proto(SLCAN_BIN_PROTO_V1);
             return;
         }
         check(!slcan_bulk_has_partial(), "valid stream ends clean");
     }
 
+    slcan_bulk_set_proto(SLCAN_BIN_PROTO_V1);
     check(1, "valid-stream fuzz completed");
 }
 
@@ -734,6 +991,8 @@ int main(void)
     test_fragmented_and_multiple();
     test_malformed_and_resync();
     test_max_size_batch();
+    test_v2_enter_exit_and_fixed_records();
+    test_v2_crc_recovery();
     test_fuzz_bytes();
     test_fuzz_valid_streams();
 

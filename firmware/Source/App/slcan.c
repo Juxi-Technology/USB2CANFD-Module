@@ -150,10 +150,10 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 
 	can_tx_msg_t *tx_msg;
 
-	// [FIX-P1-POOL] 'O'/'C' 会调用 can_enable()/can_disable()，而 can_disable()
-	// 会删除并重建 can_tx_msg_MemPool。若入口先分配 tx_msg，下面的 return_now
-	// 会把旧池的指针释放进新池（未定义行为）。这两条命令不使用 tx_msg，提前返回。
-	// 返回值与原 switch 分支一致：只有 len == 1 时成功。
+	// [FIX-P1-POOL] 'O'/'C' 会调用 can_enable()/can_disable()。can_disable()
+	// 现在只暂停 TX 任务并清空队列，不再删除/重建消息池；但这两条命令
+	// 不使用 tx_msg，提前返回仍然更简单。返回值与原 switch 分支一致：
+	// 只有 len == 1 时成功。
 	if (buf[0] == 'O' || buf[0] == 'C')
 	{
 		if (len != 1)
@@ -643,7 +643,9 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 		}
 	}
 
-	// Transmit the message
+	// Transmit the message.
+	// [Phase 3] can_tx() 接管 tx_msg：成功入队由 cantxTask 释放，失败由
+	// can_tx() 内部释放。这里不能再 osMemoryPoolFree()，否则双重释放。
 	return_value = can_tx(tx_msg);
 
 	return return_value;
@@ -860,7 +862,9 @@ int32_t slcan_eh_parse_str(uint8_t *buf)
 		}
 	}
 
-	// Transmit the message
+	// Transmit the message.
+	// [Phase 3] 所有权同 slcan_parse_str()：can_tx() 负责成功/失败两条
+	// 路径的最终释放，调用方不再释放 tx_msg。
 	return_value = can_tx(tx_msg);
 
 	return return_value;
