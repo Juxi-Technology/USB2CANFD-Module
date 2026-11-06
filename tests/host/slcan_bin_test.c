@@ -3,7 +3,8 @@
  *
  * Pure logic: no STM32 HAL / FreeRTOS dependencies. The test exercises
  * v1/v2 encode/decode round-trips, CRC16, capacity boundaries, malformed
- * input, autobaud/filter records and randomized fuzzing.
+ * input, autobaud/filter records, error-event/bus-stats/timesync records
+ * and randomized fuzzing.
  *
  * Build and run (from the repository root):
  *   clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
@@ -1164,6 +1165,248 @@ static void test_filter(void)
     check(guard[13] == 0xA5U, "filter leaves tail untouched");
 }
 
+static void test_phase4_records(void)
+{
+    static const uint8_t protos[2] = {SLCAN_BIN_PROTO_V1, SLCAN_BIN_PROTO_V2};
+    slcan_bin_error_event_t event = {
+        SLCAN_BIN_ERR_EVT_BUS_OFF, SLCAN_BIN_BUS_STATE_OFF, 255U, 0U,
+        0x12345678U};
+    slcan_bin_error_event_t event_out;
+    slcan_bin_bus_stats_t stats;
+    slcan_bin_bus_stats_t stats_out;
+    slcan_bin_timesync_request_t request = {0x11223344U};
+    slcan_bin_timesync_request_t request_out;
+    slcan_bin_timesync_response_t response = {0xDEADBEEFU, 5000U, 0x11223344U};
+    slcan_bin_timesync_response_t response_out;
+    uint8_t buf[80];
+    uint8_t guard[80];
+
+    printf("case: error event / bus stats / time sync records (v1 + v2)\n");
+
+    memset(&stats, 0, sizeof(stats));
+    stats.bus_state = SLCAN_BIN_BUS_STATE_PASSIVE;
+    stats.tec = 128U;
+    stats.rec = 64U;
+    stats.tx_frames = 1U;
+    stats.rx_frames = 2U;
+    stats.err_warning = 3U;
+    stats.err_passive = 4U;
+    stats.err_bus_off = 5U;
+    stats.err_proto_arb = 6U;
+    stats.err_proto_data = 7U;
+    stats.err_ack = 8U;
+    stats.err_crc = 9U;
+    stats.err_stuff = 10U;
+    stats.err_form = 11U;
+    stats.err_bit = 12U;
+    stats.err_other = 13U;
+    stats.err_drop = 14U;
+
+    for (unsigned p = 0; p < 2U; p++)
+    {
+        uint8_t proto = protos[p];
+        size_t crc = (proto == SLCAN_BIN_PROTO_V2) ? SLCAN_BIN_CRC_LEN : 0U;
+        int32_t len;
+
+        /* --- 0x07 / 0x87 错误事件 --- */
+        len = slcan_bin_encode_error_event(buf, sizeof(buf), &event, proto);
+        check_i32(len, (int32_t)(SLCAN_BIN_ERR_EVENT_WIRE_LEN + crc),
+                  "error event length");
+        check(buf[1] == SLCAN_BIN_TYPE_ERR_EVENT, "error event type");
+        check(buf[2] == event.event && buf[3] == event.bus_state &&
+                  buf[4] == event.tec && buf[5] == event.rec,
+              "error event fields in wire order");
+        check_i32(slcan_bin_decode_error_event(buf, (size_t)len, &event_out,
+                                               proto),
+                  SLCAN_BIN_OK, "error event decode");
+        check(event_out.event == event.event &&
+                  event_out.bus_state == event.bus_state &&
+                  event_out.tec == event.tec && event_out.rec == event.rec &&
+                  event_out.timestamp == event.timestamp,
+              "error event round-trip");
+
+        check_i32(slcan_bin_decode_error_event(buf, (size_t)len - 1U,
+                                               &event_out, proto),
+                  SLCAN_BIN_ERR_TRUNCATED, "error event truncated");
+        check_i32(slcan_bin_decode_error_event(buf, (size_t)len + 1U,
+                                               &event_out, proto),
+                  SLCAN_BIN_ERR_TRAILING, "error event trailing");
+
+        len = slcan_bin_encode_error_ack(buf, sizeof(buf), &event, proto);
+        check(buf[1] == SLCAN_BIN_TYPE_ERR_ACK, "error ack type");
+        check_i32(slcan_bin_decode_error_ack(buf, (size_t)len, &event_out,
+                                             proto),
+                  SLCAN_BIN_OK, "error ack decode");
+        check_i32(slcan_bin_decode_error_event(buf, (size_t)len, &event_out,
+                                               proto),
+                  SLCAN_BIN_ERR_TYPE, "error ack is not an event");
+
+        memset(guard, 0xA5, sizeof(guard));
+        check_i32(slcan_bin_encode_error_event(guard, 9U + crc, &event, proto),
+                  SLCAN_BIN_ERR_CAPACITY, "error event short buffer");
+
+        if (proto == SLCAN_BIN_PROTO_V2)
+        {
+            len = slcan_bin_encode_error_event(buf, sizeof(buf), &event, proto);
+            buf[6] ^= 0x01U;
+            check_i32(slcan_bin_decode_error_event(buf, (size_t)len,
+                                                   &event_out, proto),
+                      SLCAN_BIN_ERR_CRC, "error event CRC corruption");
+        }
+
+        /* --- 0x08 / 0x88 总线统计 --- */
+        len = slcan_bin_encode_bus_stats_request(buf, sizeof(buf), proto);
+        check_i32(len, 2 + (int32_t)crc, "bus stats query length");
+        check_i32(slcan_bin_decode_bus_stats_request(buf, (size_t)len, proto),
+                  SLCAN_BIN_OK, "bus stats query decode");
+        check_i32(slcan_bin_decode_stats_request(buf, (size_t)len, proto),
+                  SLCAN_BIN_ERR_TYPE, "bus stats query is not 0x03");
+
+        len = slcan_bin_encode_bus_stats(buf, sizeof(buf), &stats, proto);
+        check_i32(len, (int32_t)(SLCAN_BIN_BUS_STATS_WIRE_LEN + crc),
+                  "bus stats response length");
+        check(buf[1] == SLCAN_BIN_TYPE_BUS_STATS_RESPONSE, "bus stats type");
+        /* 编码器强制 reserved = 0，即使调用方结构体里是非 0 */
+        check(stats.reserved == 0U, "bus stats reserved starts zero");
+        stats.reserved = 0xAAU;
+        len = slcan_bin_encode_bus_stats(buf, sizeof(buf), &stats, proto);
+        check(buf[5] == 0U, "bus stats encode forces reserved zero");
+        stats.reserved = 0U;
+        check(buf[2] == stats.bus_state && buf[3] == stats.tec &&
+                  buf[4] == stats.rec && buf[5] == 0U,
+              "bus stats header fields");
+        check_i32(slcan_bin_decode_bus_stats(buf, (size_t)len, &stats_out,
+                                             proto),
+                  SLCAN_BIN_OK, "bus stats decode");
+        check(stats_out.bus_state == stats.bus_state &&
+                  stats_out.tec == stats.tec && stats_out.rec == stats.rec &&
+                  stats_out.tx_frames == stats.tx_frames &&
+                  stats_out.rx_frames == stats.rx_frames &&
+                  stats_out.err_warning == stats.err_warning &&
+                  stats_out.err_passive == stats.err_passive &&
+                  stats_out.err_bus_off == stats.err_bus_off &&
+                  stats_out.err_proto_arb == stats.err_proto_arb &&
+                  stats_out.err_proto_data == stats.err_proto_data &&
+                  stats_out.err_ack == stats.err_ack &&
+                  stats_out.err_crc == stats.err_crc &&
+                  stats_out.err_stuff == stats.err_stuff &&
+                  stats_out.err_form == stats.err_form &&
+                  stats_out.err_bit == stats.err_bit &&
+                  stats_out.err_other == stats.err_other &&
+                  stats_out.err_drop == stats.err_drop,
+              "bus stats round-trip");
+
+        check_i32(slcan_bin_decode_bus_stats(buf, (size_t)len - 1U,
+                                             &stats_out, proto),
+                  SLCAN_BIN_ERR_TRUNCATED, "bus stats truncated");
+        check_i32(slcan_bin_decode_bus_stats(buf, (size_t)len + 1U,
+                                             &stats_out, proto),
+                  SLCAN_BIN_ERR_TRAILING, "bus stats trailing");
+
+        /* reserved 非 0 必须拒绝；v2 需要先修正 CRC 才能测到该分支 */
+        buf[5] = 1U;
+        if (proto == SLCAN_BIN_PROTO_V2)
+        {
+            uint16_t crc_value = slcan_bin_crc16_ccitt_false(
+                buf, (size_t)len - SLCAN_BIN_CRC_LEN);
+            buf[(size_t)len - 2U] = (uint8_t)(crc_value & 0xFFU);
+            buf[(size_t)len - 1U] = (uint8_t)(crc_value >> 8);
+        }
+        check_i32(slcan_bin_decode_bus_stats(buf, (size_t)len, &stats_out,
+                                             proto),
+                  SLCAN_BIN_ERR_FLAGS, "bus stats reserved rejected");
+        buf[5] = 0U;
+
+        memset(guard, 0xA5, sizeof(guard));
+        check_i32(slcan_bin_encode_bus_stats(guard,
+                                             SLCAN_BIN_BUS_STATS_WIRE_LEN +
+                                                 crc - 1U,
+                                             &stats, proto),
+                  SLCAN_BIN_ERR_CAPACITY, "bus stats short buffer");
+
+        /* --- 0x09 / 0x89 时间同步 --- */
+        len = slcan_bin_encode_timesync_request(buf, sizeof(buf), &request,
+                                                proto);
+        check_i32(len, (int32_t)(SLCAN_BIN_TIMESYNC_REQUEST_WIRE_LEN + crc),
+                  "timesync request length");
+        check_i32(slcan_bin_decode_timesync_request(buf, (size_t)len,
+                                                    &request_out, proto),
+                  SLCAN_BIN_OK, "timesync request decode");
+        check(request_out.host_ms == request.host_ms,
+              "timesync request round-trip");
+        check_i32(slcan_bin_decode_timesync_request(buf, (size_t)len - 1U,
+                                                    &request_out, proto),
+                  SLCAN_BIN_ERR_TRUNCATED, "timesync request truncated");
+
+        len = slcan_bin_encode_timesync_response(buf, sizeof(buf), &response,
+                                                 proto);
+        check_i32(len, (int32_t)(SLCAN_BIN_TIMESYNC_RESPONSE_WIRE_LEN + crc),
+                  "timesync response length");
+        check_i32(slcan_bin_decode_timesync_response(buf, (size_t)len,
+                                                     &response_out, proto),
+                  SLCAN_BIN_OK, "timesync response decode");
+        check(response_out.device_tick == response.device_tick &&
+                  response_out.device_ms == response.device_ms &&
+                  response_out.host_ms_echo == response.host_ms_echo,
+              "timesync response round-trip");
+        check_i32(slcan_bin_decode_timesync_response(buf, (size_t)len - 1U,
+                                                     &response_out, proto),
+                  SLCAN_BIN_ERR_TRUNCATED, "timesync response truncated");
+        check_i32(slcan_bin_decode_timesync_response(buf, (size_t)len + 1U,
+                                                     &response_out, proto),
+                  SLCAN_BIN_ERR_TRAILING, "timesync response trailing");
+    }
+
+    /* 随机长度/内容 fuzz：只验证 ASan/UBSan 下不越界、不崩溃 */
+    rng_state = 0x4B1D4B1DU;
+    for (int iter = 0; iter < 20000; iter++)
+    {
+        uint8_t proto = (rng_next() & 1U) ? SLCAN_BIN_PROTO_V1
+                                          : SLCAN_BIN_PROTO_V2;
+        size_t len = rng_next() % sizeof(buf);
+        for (size_t i = 0; i < len; i++)
+            buf[i] = (uint8_t)rng_next();
+
+        switch (rng_next() % 6U)
+        {
+        case 0:
+            (void)slcan_bin_decode_error_event(buf, len, &event_out, proto);
+            break;
+        case 1:
+            (void)slcan_bin_decode_error_ack(buf, len, &event_out, proto);
+            break;
+        case 2:
+            (void)slcan_bin_decode_bus_stats_request(buf, len, proto);
+            break;
+        case 3:
+            (void)slcan_bin_decode_bus_stats(buf, len, &stats_out, proto);
+            break;
+        case 4:
+            (void)slcan_bin_decode_timesync_request(buf, len, &request_out,
+                                                    proto);
+            break;
+        default:
+            (void)slcan_bin_decode_timesync_response(buf, len, &response_out,
+                                                     proto);
+            break;
+        }
+    }
+    check(1, "phase 4 record fuzz completed");
+
+    /* 参数校验 */
+    check_i32(slcan_bin_encode_error_event(NULL, sizeof(buf), &event,
+                                           SLCAN_BIN_PROTO_V1),
+              SLCAN_BIN_ERR_ARG, "error event NULL out");
+    check_i32(slcan_bin_encode_error_event(buf, sizeof(buf), NULL,
+                                           SLCAN_BIN_PROTO_V1),
+              SLCAN_BIN_ERR_ARG, "error event NULL event");
+    check_i32(slcan_bin_encode_bus_stats(buf, sizeof(buf), &stats, 3U),
+              SLCAN_BIN_ERR_ARG, "bus stats bad proto");
+    check_i32(slcan_bin_decode_timesync_response(buf, 0U, &response_out,
+                                                 SLCAN_BIN_PROTO_V1),
+              SLCAN_BIN_ERR_TRUNCATED, "timesync zero length");
+}
+
 static void test_error_code_mapping(void)
 {
     printf("case: negative error code -> u8 mapping\n");
@@ -1399,7 +1642,7 @@ static void test_fuzz_roundtrip(void)
 
 int main(void)
 {
-    printf("slcan_bin codec test (Phase 3)\n");
+    printf("slcan_bin codec test (Phase 4)\n");
 
     test_crc16();
     test_tx_roundtrip();
@@ -1413,6 +1656,7 @@ int main(void)
     test_enter_exit();
     test_autobaud();
     test_filter();
+    test_phase4_records();
     test_error_code_mapping();
     test_timestamp_extend();
     test_fuzz_decode();

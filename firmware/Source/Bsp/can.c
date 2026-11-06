@@ -64,6 +64,181 @@ static slcan_bin_frame_t can_rx_bin_frame;
 static uint8_t can_rx_bin_buf[CAN_RX_BIN_BUF_SIZE];
 static uint8_t can_tx_done_buf[10U + SLCAN_BIN_CRC_LEN];
 
+// [Phase 4] 错误事件队列与分类计数。
+// ISR 只做计数 + 非阻塞入队；错误事件由 canrxTask 在批量模式下编码上报。
+#define CAN_ERR_QUEUE_LEN 16U
+static QueueHandle_t can_err_Queue;
+static volatile uint32_t can_err_drop_count = 0;
+// canrxTask 上报失败（USB TX 队列满/编码失败）单独计数，避免与 ISR 的
+// can_err_drop_count++ 形成非原子的读-改-写竞争。
+static volatile uint32_t can_err_report_drop_count = 0;
+static volatile uint32_t can_err_warning_count = 0;
+static volatile uint32_t can_err_passive_count = 0;
+static volatile uint32_t can_err_proto_arb_count = 0;
+static volatile uint32_t can_err_proto_data_count = 0;
+static volatile uint32_t can_err_ack_count = 0;
+static volatile uint32_t can_err_crc_count = 0;
+static volatile uint32_t can_err_stuff_count = 0;
+static volatile uint32_t can_err_form_count = 0;
+static volatile uint32_t can_err_bit_count = 0;
+static volatile uint32_t can_err_other_count = 0;
+
+// 错误事件编码缓冲：只由 canrxTask 使用，约 12 B
+static uint8_t can_err_bin_buf[10U + SLCAN_BIN_CRC_LEN];
+
+static void can_err_reset_counts(void)
+{
+    can_err_drop_count = 0;
+    can_err_report_drop_count = 0;
+    can_err_warning_count = 0;
+    can_err_passive_count = 0;
+    can_err_proto_arb_count = 0;
+    can_err_proto_data_count = 0;
+    can_err_ack_count = 0;
+    can_err_crc_count = 0;
+    can_err_stuff_count = 0;
+    can_err_form_count = 0;
+    can_err_bit_count = 0;
+    can_err_other_count = 0;
+}
+
+// 任务上下文或总线已关闭时清空队列。调用者负责保证没有 ISR 生产者。
+static void can_err_drain_queue(void)
+{
+    slcan_bin_error_event_t event;
+
+    if (can_err_Queue == NULL)
+        return;
+
+    while (xQueueReceive(can_err_Queue, &event, 0) == pdPASS)
+    {
+    }
+}
+
+static uint8_t can_bus_state_from_status(const FDCAN_ProtocolStatusTypeDef *status)
+{
+    if (status->BusOff != 0U)
+        return SLCAN_BIN_BUS_STATE_OFF;
+    if (status->ErrorPassive != 0U)
+        return SLCAN_BIN_BUS_STATE_PASSIVE;
+    if (status->Warning != 0U)
+        return SLCAN_BIN_BUS_STATE_WARNING;
+    return SLCAN_BIN_BUS_STATE_ACTIVE;
+}
+
+static uint8_t can_err_event_from_lec(uint32_t lec)
+{
+    switch (lec)
+    {
+    case FDCAN_PROTOCOL_ERROR_STUFF:
+        return SLCAN_BIN_ERR_EVT_STUFF;
+    case FDCAN_PROTOCOL_ERROR_FORM:
+        return SLCAN_BIN_ERR_EVT_FORM;
+    case FDCAN_PROTOCOL_ERROR_ACK:
+        return SLCAN_BIN_ERR_EVT_ACK;
+    case FDCAN_PROTOCOL_ERROR_BIT1:
+        return SLCAN_BIN_ERR_EVT_BIT1;
+    case FDCAN_PROTOCOL_ERROR_BIT0:
+        return SLCAN_BIN_ERR_EVT_BIT0;
+    case FDCAN_PROTOCOL_ERROR_CRC:
+        return SLCAN_BIN_ERR_EVT_CRC;
+    default:
+        return 0U;
+    }
+}
+
+// 优先用数据段 LEC/DLEC 细分；无法细分时退回 ARB/DATA。
+static uint8_t can_err_classify(uint32_t error_code,
+                                const FDCAN_ProtocolStatusTypeDef *status)
+{
+    uint8_t event = 0U;
+
+    if ((error_code & HAL_FDCAN_ERROR_PROTOCOL_DATA) != 0U)
+        event = can_err_event_from_lec(status->DataLastErrorCode);
+
+    if ((event == 0U) &&
+        ((error_code & HAL_FDCAN_ERROR_PROTOCOL_ARBT) != 0U))
+        event = can_err_event_from_lec(status->LastErrorCode);
+
+    if (event == 0U)
+    {
+        if ((error_code & HAL_FDCAN_ERROR_PROTOCOL_DATA) != 0U)
+            event = SLCAN_BIN_ERR_EVT_PROTO_DATA;
+        else if ((error_code & HAL_FDCAN_ERROR_PROTOCOL_ARBT) != 0U)
+            event = SLCAN_BIN_ERR_EVT_PROTO_ARB;
+        else
+            event = SLCAN_BIN_ERR_EVT_OTHER;
+    }
+
+    return event;
+}
+
+static void can_err_count_event(uint8_t event)
+{
+    switch (event)
+    {
+    case SLCAN_BIN_ERR_EVT_ERROR_WARNING:
+        can_err_warning_count++;
+        break;
+    case SLCAN_BIN_ERR_EVT_ERROR_PASSIVE:
+        can_err_passive_count++;
+        break;
+    case SLCAN_BIN_ERR_EVT_BUS_OFF:
+        can_bus_off_count++;
+        break;
+    case SLCAN_BIN_ERR_EVT_PROTO_ARB:
+        can_err_proto_arb_count++;
+        break;
+    case SLCAN_BIN_ERR_EVT_PROTO_DATA:
+        can_err_proto_data_count++;
+        break;
+    case SLCAN_BIN_ERR_EVT_ACK:
+        can_err_ack_count++;
+        break;
+    case SLCAN_BIN_ERR_EVT_CRC:
+        can_err_crc_count++;
+        break;
+    case SLCAN_BIN_ERR_EVT_STUFF:
+        can_err_stuff_count++;
+        break;
+    case SLCAN_BIN_ERR_EVT_FORM:
+        can_err_form_count++;
+        break;
+    case SLCAN_BIN_ERR_EVT_BIT1:
+    case SLCAN_BIN_ERR_EVT_BIT0:
+        can_err_bit_count++;
+        break;
+    default:
+        can_err_other_count++;
+        break;
+    }
+}
+
+// ISR 上下文：只计数（调用者已做）+ 非阻塞入队。ASCII 模式不排队。
+static void can_err_push_isr(uint8_t event, uint8_t bus_state,
+                             uint8_t tec, uint8_t rec)
+{
+    slcan_bin_error_event_t message;
+
+    if (can_bulk_mode == 0U)
+        return;
+
+    if (can_err_Queue == NULL)
+    {
+        can_err_drop_count++;
+        return;
+    }
+
+    message.event = event;
+    message.bus_state = bus_state;
+    message.tec = tec;
+    message.rec = rec;
+    message.timestamp = HAL_GetTick();
+
+    if (xQueueSendToBackFromISR(can_err_Queue, &message, NULL) != pdPASS)
+        can_err_drop_count++;
+}
+
 // Structure for CAN/FD bitrate configuration
 typedef struct can_bitrate_cfg_
 {
@@ -114,6 +289,11 @@ void can_init(void)
     can_tx_Queue = xQueueCreate(32, sizeof(uint32_t));
     can_rx_Queue = xQueueCreate(32, sizeof(uint32_t));
 
+    // [Phase 4] 错误事件队列：16 * 8 B = 128 B + 队列控制块。
+    // ISR 用 xQueueSendToBackFromISR()，队列满只增加 can_err_drop_count。
+    can_err_Queue = xQueueCreate(CAN_ERR_QUEUE_LEN,
+                                 sizeof(slcan_bin_error_event_t));
+
     // [FIX-P1-TXEVENT] 必须在创建 cantxTask 之前创建，否则任务首次
     // osSemaphoreAcquire(NULL) 会立即返回错误并空转。
     can_tx_event_Semaphore = osSemaphoreNew(1U, 0U, NULL);
@@ -130,6 +310,11 @@ void can_enable(void)
 {
     if (bus_state == OFF_BUS)
     {
+        // [Phase 4] 在启动外设前清错误计数与队列，避免把上一次会话的事件
+        // 带进本次统计；外设启动后再清零会丢掉最早发生的错误。
+        can_err_reset_counts();
+        can_err_drain_queue();
+
         can_handle.Init.ClockDivider = FDCAN_CLOCK_DIV1; // 60Mhz
         can_handle.Init.FrameFormat = FDCAN_FRAME_FD_BRS;
 
@@ -312,6 +497,9 @@ void can_disable(void)
     HAL_NVIC_DisableIRQ(FDCAN1_IT0_IRQn);
     HAL_NVIC_DisableIRQ(FDCAN1_IT1_IRQn);
 
+    // [Phase 4] NVIC 已关闭，不会再有新的错误事件入队；丢弃未上报的事件。
+    can_err_drain_queue();
+
     HAL_FDCAN_Stop(&can_handle);
     HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_RX_FIFO0_NEW_MESSAGE | FDCAN_IT_RX_FIFO0_MESSAGE_LOST);
     HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_DATA_PROTOCOL_ERROR | FDCAN_IT_ARB_PROTOCOL_ERROR | FDCAN_IT_ERROR_WARNING | FDCAN_IT_BUS_OFF);
@@ -348,6 +536,8 @@ void can_set_bulk_mode(uint8_t on)
 {
     if (on != 0U)
     {
+        // [Phase 4] 丢弃 ASCII 期间/上一次会话遗留的事件，再开始上报。
+        can_err_drain_queue();
         can_bulk_mode = 1U;
         can_bulk_tx_done_total = 0;
         can_bulk_tx_drop_total = 0;
@@ -358,6 +548,7 @@ void can_set_bulk_mode(uint8_t on)
     else
     {
         can_bulk_mode = 0U;
+        can_err_drain_queue();
         can_bulk_tx_done_reported = can_bulk_tx_done_total;
         can_bulk_tx_drop_reported = can_bulk_tx_drop_total;
     }
@@ -391,6 +582,82 @@ void can_get_stats(slcan_bin_stats_t *stats)
     stats->rx_enqueue_drop = can_rx_enqueue_drop_count;
     stats->rx_fifo_lost = can_rx_fifo_lost_count;
     stats->bus_off_count = can_bus_off_count;
+}
+
+// [Phase 4] 0x88 总线统计：累计计数 + 查询瞬间的 TEC/REC/bus_state。
+// 通道关闭时 HAL 寄存器不可靠，返回 UNKNOWN/0；累计计数仍有效。
+void can_get_bus_stats(slcan_bin_bus_stats_t *stats)
+{
+    if (stats == NULL)
+        return;
+
+    stats->bus_state = SLCAN_BIN_BUS_STATE_UNKNOWN;
+    stats->tec = 0U;
+    stats->rec = 0U;
+    stats->reserved = 0U;
+    stats->tx_frames = can_tx_frames_total;
+    stats->rx_frames = can_rx_frames_total;
+    stats->err_warning = can_err_warning_count;
+    stats->err_passive = can_err_passive_count;
+    stats->err_bus_off = can_bus_off_count;
+    stats->err_proto_arb = can_err_proto_arb_count;
+    stats->err_proto_data = can_err_proto_data_count;
+    stats->err_ack = can_err_ack_count;
+    stats->err_crc = can_err_crc_count;
+    stats->err_stuff = can_err_stuff_count;
+    stats->err_form = can_err_form_count;
+    stats->err_bit = can_err_bit_count;
+    stats->err_other = can_err_other_count;
+    stats->err_drop = can_err_drop_count + can_err_report_drop_count;
+
+    if (bus_state == ON_BUS)
+    {
+        FDCAN_ProtocolStatusTypeDef status = {0};
+        FDCAN_ErrorCountersTypeDef counters = {0};
+
+        if (HAL_FDCAN_GetProtocolStatus(&can_handle, &status) == HAL_OK)
+            stats->bus_state = can_bus_state_from_status(&status);
+
+        if (HAL_FDCAN_GetErrorCounters(&can_handle, &counters) == HAL_OK)
+        {
+            stats->tec = (uint8_t)counters.TxErrorCnt;
+            stats->rec = (uint8_t)counters.RxErrorCnt;
+        }
+    }
+}
+
+// [Phase 4] 当前扩展硬件时间戳。OFF_BUS 时计数器未运行，返回 0。
+// 读取 epoch/counter/TSW 时短暂关中断，避免与 TSW ISR 竞争导致少计一个回绕。
+uint32_t can_get_device_tick(void)
+{
+    uint32_t epoch;
+    uint16_t now;
+    uint32_t primask;
+
+    if (bus_state != ON_BUS)
+        return 0U;
+
+    primask = __get_PRIMASK();
+    __disable_irq();
+
+    epoch = can_rx_ts_epoch;
+    now = HAL_FDCAN_GetTimestampCounter(&can_handle);
+    if (__HAL_FDCAN_GET_FLAG(&can_handle,
+                             FDCAN_FLAG_TIMESTAMP_WRAPAROUND) != 0U)
+    {
+        // 回绕已发生但 TSW 中断尚未服务，当前时间属于下一个 epoch。
+        epoch++;
+    }
+
+    if (primask == 0U)
+        __enable_irq();
+
+    return (epoch << 16) | (uint32_t)now;
+}
+
+uint32_t can_get_device_ms(void)
+{
+    return HAL_GetTick();
 }
 
 // [Phase 3] 自动波特率扫描。
@@ -1039,6 +1306,31 @@ static void can_bulk_send_tx_done(void)
     }
 }
 
+// [Phase 4] 批量模式下按 FIFO 顺序发送所有待处理的错误事件。
+// 调用点：canrxTask 每轮循环开头 + 每处理完一帧 RX 之后。cdc_transmit()
+// 失败（USB TX 队列满）时事件被丢弃并计入 err_drop，不做重试，避免
+// 错误风暴反过来阻塞 RX 路径。
+static void can_bulk_send_error_events(void)
+{
+    slcan_bin_error_event_t event;
+    int32_t len;
+
+    if ((can_bulk_mode == 0U) || (can_err_Queue == NULL))
+        return;
+
+    while (xQueueReceive(can_err_Queue, &event, 0) == pdPASS)
+    {
+        len = slcan_bin_encode_error_event(can_err_bin_buf,
+                                           sizeof(can_err_bin_buf),
+                                           &event, can_bulk_proto);
+        if ((len <= 0) ||
+            (cdc_transmit(can_err_bin_buf, (uint16_t)len) == 0))
+        {
+            can_err_report_drop_count++;
+        }
+    }
+}
+
 void can_rx_process(void)
 {
     can_rx_msg_t *rx_msg;
@@ -1046,6 +1338,10 @@ void can_rx_process(void)
     int32_t msg_len;
     for (;;)
     {
+        // [Phase 4] 先上报上一轮累积的错误事件，再等待 RX；避免空闲总线上
+        // 错误事件被 50 ms 的 xQueueReceive() 超时拖延。
+        can_bulk_send_error_events();
+
         if (xQueueReceive(can_rx_Queue, &rx_msg, 50) == pdPASS)
         {
             // [Phase 3] 自动波特率扫描期间只计数，不向主机上报候选速率的帧。
@@ -1071,6 +1367,9 @@ void can_rx_process(void)
             }
             osMemoryPoolFree(can_rx_msg_MemPool, rx_msg);
 			BOARD_LEDRX_ON();
+
+            // [Phase 4] 处理 RX 期间可能又产生了错误事件，立即补发。
+            can_bulk_send_error_events();
 
             // [Phase 2] 持续 RX 时队列不会空 50 ms，超时分支可能永远不执行；
             // 每帧顺带检查一次，保证 0x82 的汇总周期不超过 50 ms。
@@ -1177,9 +1476,40 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 
 void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t ErrorStatusITs)
 {
+    FDCAN_ProtocolStatusTypeDef status = {0};
+    FDCAN_ErrorCountersTypeDef counters = {0};
+    uint8_t bus_state;
+    uint8_t tec;
+    uint8_t rec;
+
+    // ErrorStatusITs 已在 HAL 中断处理里按 IE 掩码过滤。读取 PSR/ECR
+    // 获取当前状态与计数；TEC 8 位、REC 7 位，正好放进 u8。
+    (void)HAL_FDCAN_GetProtocolStatus(hfdcan, &status);
+    (void)HAL_FDCAN_GetErrorCounters(hfdcan, &counters);
+
+    bus_state = can_bus_state_from_status(&status);
+    tec = (uint8_t)counters.TxErrorCnt;
+    rec = (uint8_t)counters.RxErrorCnt;
+
+    // 这些中断是状态变化中断（进入和离开都会触发）；计数按“变化次数”
+    // 语义累加，bus_state 字段反映回调执行瞬间的状态。
+    if ((ErrorStatusITs & FDCAN_IT_ERROR_WARNING) != 0U)
+    {
+        can_err_count_event(SLCAN_BIN_ERR_EVT_ERROR_WARNING);
+        can_err_push_isr(SLCAN_BIN_ERR_EVT_ERROR_WARNING, bus_state, tec, rec);
+    }
+
+    if ((ErrorStatusITs & FDCAN_IT_ERROR_PASSIVE) != 0U)
+    {
+        can_err_count_event(SLCAN_BIN_ERR_EVT_ERROR_PASSIVE);
+        can_err_push_isr(SLCAN_BIN_ERR_EVT_ERROR_PASSIVE, bus_state, tec, rec);
+    }
+
     if ((ErrorStatusITs & FDCAN_IT_BUS_OFF) != 0U)
     {
-        can_bus_off_count++; // [Phase 2] 统计响应 bus_off_count
+        can_err_count_event(SLCAN_BIN_ERR_EVT_BUS_OFF);
+        can_err_push_isr(SLCAN_BIN_ERR_EVT_BUS_OFF, bus_state, tec, rec);
+        // 保持原恢复逻辑：清 CCCR.INIT 让 FDCAN 按协议自动恢复。
         CLEAR_BIT(hfdcan->Instance->CCCR, FDCAN_CCCR_INIT);
     }
 }
@@ -1193,17 +1523,53 @@ void HAL_FDCAN_TimestampWraparoundCallback(FDCAN_HandleTypeDef *hfdcan)
 
 void HAL_FDCAN_ErrorCallback(FDCAN_HandleTypeDef *hfdcan)
 {
-    if (hfdcan->ErrorCode == HAL_FDCAN_ERROR_PROTOCOL_ARBT || hfdcan->ErrorCode == HAL_FDCAN_ERROR_PROTOCOL_DATA)
+    uint32_t error_code = hfdcan->ErrorCode;
+    const uint32_t proto_mask = HAL_FDCAN_ERROR_PROTOCOL_ARBT |
+                                HAL_FDCAN_ERROR_PROTOCOL_DATA;
+    FDCAN_ProtocolStatusTypeDef status = {0};
+    FDCAN_ErrorCountersTypeDef counters = {0};
+    uint8_t bus_state;
+    uint8_t tec;
+    uint8_t rec;
+    uint8_t event;
+
+    if (error_code == 0U)
+        return;
+
+    (void)HAL_FDCAN_GetProtocolStatus(hfdcan, &status);
+    (void)HAL_FDCAN_GetErrorCounters(hfdcan, &counters);
+    bus_state = can_bus_state_from_status(&status);
+    tec = (uint8_t)counters.TxErrorCnt;
+    rec = (uint8_t)counters.RxErrorCnt;
+
+    if ((error_code & proto_mask) != 0U)
     {
-        if(can_tx_frame_count)
+        // [Phase 4] 原实现用 == 比较，PEA/PED 同时置位时会漏判。
+        event = can_err_classify(error_code, &status);
+        can_err_count_event(event);
+        can_err_push_isr(event, bus_state, tec, rec);
+
+        // 保持 Phase 3 语义：一次协议错误回调只回一个 BEL / 计一次 dropped。
+        if (can_tx_frame_count)
         {
             can_tx_frame_count--;
             if (can_bulk_mode)
-                can_note_tx_drop(); // [Phase 2] 协议错误按丢帧计入 0x82
+                can_note_tx_drop();
             else
                 cdc_transmit(SLCAN_RET_ERR, SLCAN_RET_LEN);
         }
     }
+
+    if ((error_code & ~proto_mask) != 0U)
+    {
+        // RAM access failure / error logging overflow / watchdog / reserved area。
+        event = ((error_code & HAL_FDCAN_ERROR_RAM_ACCESS) != 0U)
+                    ? SLCAN_BIN_ERR_EVT_RAM_ACCESS
+                    : SLCAN_BIN_ERR_EVT_OTHER;
+        can_err_count_event(event);
+        can_err_push_isr(event, bus_state, tec, rec);
+    }
+
     hfdcan->ErrorCode = 0;
 }
 
@@ -1259,6 +1625,21 @@ uint32_t cantxTask_space;
 uint32_t can_rx_pool_drop_count_mon;
 uint32_t can_rx_enqueue_drop_count_mon;
 uint32_t can_rx_fifo_lost_count_mon;
+// [Phase 4] 错误队列/分类计数的 monitor 快照
+uint32_t can_err_Queue_space_mon;
+uint32_t can_err_drop_count_mon;
+uint32_t can_err_report_drop_count_mon;
+uint32_t can_err_warning_count_mon;
+uint32_t can_err_passive_count_mon;
+uint32_t can_err_proto_arb_count_mon;
+uint32_t can_err_proto_data_count_mon;
+uint32_t can_err_ack_count_mon;
+uint32_t can_err_crc_count_mon;
+uint32_t can_err_stuff_count_mon;
+uint32_t can_err_form_count_mon;
+uint32_t can_err_bit_count_mon;
+uint32_t can_err_other_count_mon;
+uint32_t can_bus_off_count_mon;
 
 void can_task_monitor(void)
 {
@@ -1271,4 +1652,20 @@ void can_task_monitor(void)
     can_rx_pool_drop_count_mon = can_rx_pool_drop_count;
     can_rx_enqueue_drop_count_mon = can_rx_enqueue_drop_count;
     can_rx_fifo_lost_count_mon = can_rx_fifo_lost_count;
+    can_err_Queue_space_mon = (can_err_Queue != NULL)
+                                  ? uxQueueSpacesAvailable(can_err_Queue)
+                                  : 0U;
+    can_err_drop_count_mon = can_err_drop_count;
+    can_err_report_drop_count_mon = can_err_report_drop_count;
+    can_err_warning_count_mon = can_err_warning_count;
+    can_err_passive_count_mon = can_err_passive_count;
+    can_err_proto_arb_count_mon = can_err_proto_arb_count;
+    can_err_proto_data_count_mon = can_err_proto_data_count;
+    can_err_ack_count_mon = can_err_ack_count;
+    can_err_crc_count_mon = can_err_crc_count;
+    can_err_stuff_count_mon = can_err_stuff_count;
+    can_err_form_count_mon = can_err_form_count;
+    can_err_bit_count_mon = can_err_bit_count;
+    can_err_other_count_mon = can_err_other_count;
+    can_bus_off_count_mon = can_bus_off_count;
 }

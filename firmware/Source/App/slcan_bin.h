@@ -77,6 +77,23 @@ extern "C"
  *   仅在 OFF_BUS 下接受；下次 can_enable() 时生效。
  * 0x86 过滤器确认（设备 -> 主机）：与 0x06 相同的 12 字节负载 [+crc16]。
  *
+ * 0x07 错误事件（设备 -> 主机）：0x55 0x07 +
+ *   event u8 + bus_state u8 + tec u8 + rec u8 + timestamp u32 LE [+crc16]。
+ *   event 取 SLCAN_BIN_ERR_EVT_*；bus_state 取 SLCAN_BIN_BUS_STATE_*；
+ *   timestamp 为设备毫秒（HAL_GetTick()），与 0x89 的 device_ms 同一时基。
+ * 0x87 错误事件确认（主机 -> 设备）：负载与 0x07 相同；当前固件接受并忽略。
+ * 0x08 总线统计查询（主机 -> 设备）：0x55 0x08 [+crc16]，无负载。
+ * 0x88 总线统计响应（设备 -> 主机）：0x55 0x88 +
+ *   bus_state u8 + tec u8 + rec u8 + reserved u8（必须为 0）+
+ *   tx_frames, rx_frames, err_warning, err_passive, err_bus_off,
+ *   err_proto_arb, err_proto_data, err_ack, err_crc, err_stuff,
+ *   err_form, err_bit, err_other, err_drop（14 个 u32 LE）[+crc16]。
+ * 0x09 时间同步请求（主机 -> 设备）：0x55 0x09 + host_ms u32 LE [+crc16]。
+ * 0x89 时间同步响应（设备 -> 主机）：0x55 0x89 +
+ *   device_tick u32 + device_ms u32 + host_ms_echo u32 [+crc16]。
+ *   device_tick 是扩展后的 FDCAN 硬件时间戳（标称位时间为单位，OFF_BUS 时为 0）；
+ *   device_ms 是 HAL_GetTick()。主机用 NTP 风格估算 offset，见 docs/06 §3.15。
+ *
  * flags 位定义：
  *   bit0 EXT   扩展 29 位 ID；0 表示标准 11 位 ID
  *   bit1 FD    CAN FD 帧
@@ -105,12 +122,18 @@ extern "C"
 #define SLCAN_BIN_TYPE_STATS_QUERY 0x03U
 #define SLCAN_BIN_TYPE_AUTOBAUD 0x05U
 #define SLCAN_BIN_TYPE_FILTER 0x06U
+#define SLCAN_BIN_TYPE_ERR_EVENT 0x07U
+#define SLCAN_BIN_TYPE_BUS_STATS_QUERY 0x08U
+#define SLCAN_BIN_TYPE_TIMESYNC 0x09U
 #define SLCAN_BIN_TYPE_EXIT 0x7FU
 #define SLCAN_BIN_TYPE_TX_DONE 0x82U
 #define SLCAN_BIN_TYPE_STATS_RESPONSE 0x83U
 #define SLCAN_BIN_TYPE_ERROR 0x84U
 #define SLCAN_BIN_TYPE_AUTOBAUD_RESPONSE 0x85U
 #define SLCAN_BIN_TYPE_FILTER_ACK 0x86U
+#define SLCAN_BIN_TYPE_ERR_ACK 0x87U
+#define SLCAN_BIN_TYPE_BUS_STATS_RESPONSE 0x88U
+#define SLCAN_BIN_TYPE_TIMESYNC_RESPONSE 0x89U
 
 #define SLCAN_BIN_FLAG_EXT 0x01U
 #define SLCAN_BIN_FLAG_FD 0x02U
@@ -218,6 +241,88 @@ typedef struct
     uint32_t ext_id;
     uint32_t ext_mask;
 } slcan_bin_filter_t;
+
+/*
+ * 0x07 / 0x87 错误事件。
+ * event 分类优先使用 PSR 的 LEC/DLEC（具体错误类型），无法分类时退回
+ * PROTO_ARB / PROTO_DATA。timestamp 为设备毫秒（HAL_GetTick()）。
+ */
+#define SLCAN_BIN_ERR_EVT_PROTO_ARB 1U
+#define SLCAN_BIN_ERR_EVT_PROTO_DATA 2U
+#define SLCAN_BIN_ERR_EVT_STUFF 3U
+#define SLCAN_BIN_ERR_EVT_FORM 4U
+#define SLCAN_BIN_ERR_EVT_ACK 5U
+#define SLCAN_BIN_ERR_EVT_BIT1 6U
+#define SLCAN_BIN_ERR_EVT_BIT0 7U
+#define SLCAN_BIN_ERR_EVT_CRC 8U
+#define SLCAN_BIN_ERR_EVT_ERROR_WARNING 9U
+#define SLCAN_BIN_ERR_EVT_ERROR_PASSIVE 10U
+#define SLCAN_BIN_ERR_EVT_BUS_OFF 11U
+#define SLCAN_BIN_ERR_EVT_RAM_ACCESS 12U
+#define SLCAN_BIN_ERR_EVT_OTHER 13U
+
+/* 错误事件/总线统计中的 CAN 总线状态（不是通道 ON_BUS/OFF_BUS） */
+#define SLCAN_BIN_BUS_STATE_ACTIVE 0U
+#define SLCAN_BIN_BUS_STATE_WARNING 1U
+#define SLCAN_BIN_BUS_STATE_PASSIVE 2U
+#define SLCAN_BIN_BUS_STATE_OFF 3U
+#define SLCAN_BIN_BUS_STATE_UNKNOWN 0xFFU
+
+/* 新记录的 v1 线长（不含 v2 的 2 B CRC），供调用方分配静态缓冲。 */
+#define SLCAN_BIN_ERR_EVENT_WIRE_LEN 10U
+#define SLCAN_BIN_BUS_STATS_WIRE_LEN 62U
+#define SLCAN_BIN_TIMESYNC_REQUEST_WIRE_LEN 6U
+#define SLCAN_BIN_TIMESYNC_RESPONSE_WIRE_LEN 14U
+
+typedef struct
+{
+    uint8_t event;      /* SLCAN_BIN_ERR_EVT_* */
+    uint8_t bus_state;  /* SLCAN_BIN_BUS_STATE_* */
+    uint8_t tec;        /* Transmit Error Counter */
+    uint8_t rec;        /* Receive Error Counter */
+    uint32_t timestamp; /* 设备毫秒（HAL_GetTick()） */
+} slcan_bin_error_event_t;
+
+/*
+ * 0x88 总线统计响应。所有 err_* 计数在 can_enable() 时清零；
+ * err_warning / err_passive 统计状态变化中断（进入和离开均计），
+ * err_proto_arb / err_proto_data 只统计无法由 LEC/DLEC 细分的协议错误。
+ * err_drop 是错误事件队列或 USB TX 队列满导致的丢弃数。
+ */
+typedef struct
+{
+    uint8_t bus_state; /* SLCAN_BIN_BUS_STATE_*，通道关闭时为 UNKNOWN */
+    uint8_t tec;
+    uint8_t rec;
+    uint8_t reserved;  /* 必须为 0 */
+    uint32_t tx_frames;
+    uint32_t rx_frames;
+    uint32_t err_warning;
+    uint32_t err_passive;
+    uint32_t err_bus_off;
+    uint32_t err_proto_arb;
+    uint32_t err_proto_data;
+    uint32_t err_ack;
+    uint32_t err_crc;
+    uint32_t err_stuff;
+    uint32_t err_form;
+    uint32_t err_bit;
+    uint32_t err_other;
+    uint32_t err_drop;
+} slcan_bin_bus_stats_t;
+
+/* 0x09 / 0x89 时间同步 */
+typedef struct
+{
+    uint32_t host_ms; /* 0 表示主机不需要回显 */
+} slcan_bin_timesync_request_t;
+
+typedef struct
+{
+    uint32_t device_tick;   /* 扩展后的 FDCAN 硬件时间戳；OFF_BUS 时为 0 */
+    uint32_t device_ms;     /* HAL_GetTick() */
+    uint32_t host_ms_echo;  /* 回显请求中的 host_ms */
+} slcan_bin_timesync_response_t;
 
 /* CRC-16/CCITT-FALSE；data 为 NULL 或 len 为 0 时返回 init 值 0xFFFF。 */
 uint16_t slcan_bin_crc16_ccitt_false(const uint8_t *data, size_t len);
@@ -328,6 +433,51 @@ int32_t slcan_bin_encode_filter_ack(uint8_t *out, size_t out_cap,
                                     uint8_t proto);
 int32_t slcan_bin_decode_filter_ack(const uint8_t *in, size_t in_len,
                                     slcan_bin_filter_t *filter, uint8_t proto);
+
+/*
+ * 0x07 / 0x87 错误事件。编码长度 10（v1）/ 12（v2）。
+ * 0x87 与 0x07 负载相同，只是方向不同（主机 -> 设备确认）。
+ */
+int32_t slcan_bin_encode_error_event(uint8_t *out, size_t out_cap,
+                                     const slcan_bin_error_event_t *event,
+                                     uint8_t proto);
+int32_t slcan_bin_decode_error_event(const uint8_t *in, size_t in_len,
+                                     slcan_bin_error_event_t *event,
+                                     uint8_t proto);
+int32_t slcan_bin_encode_error_ack(uint8_t *out, size_t out_cap,
+                                   const slcan_bin_error_event_t *event,
+                                   uint8_t proto);
+int32_t slcan_bin_decode_error_ack(const uint8_t *in, size_t in_len,
+                                   slcan_bin_error_event_t *event,
+                                   uint8_t proto);
+
+/* 0x08 总线统计查询：编码长度 2（v1）/ 4（v2）。 */
+int32_t slcan_bin_encode_bus_stats_request(uint8_t *out, size_t out_cap,
+                                           uint8_t proto);
+int32_t slcan_bin_decode_bus_stats_request(const uint8_t *in, size_t in_len,
+                                           uint8_t proto);
+
+/* 0x88 总线统计响应：编码长度 62（v1）/ 64（v2）。 */
+int32_t slcan_bin_encode_bus_stats(uint8_t *out, size_t out_cap,
+                                   const slcan_bin_bus_stats_t *stats,
+                                   uint8_t proto);
+int32_t slcan_bin_decode_bus_stats(const uint8_t *in, size_t in_len,
+                                   slcan_bin_bus_stats_t *stats,
+                                   uint8_t proto);
+
+/* 0x09 / 0x89 时间同步：请求 6/8 B，响应 14/16 B。 */
+int32_t slcan_bin_encode_timesync_request(
+    uint8_t *out, size_t out_cap, const slcan_bin_timesync_request_t *request,
+    uint8_t proto);
+int32_t slcan_bin_decode_timesync_request(
+    const uint8_t *in, size_t in_len, slcan_bin_timesync_request_t *request,
+    uint8_t proto);
+int32_t slcan_bin_encode_timesync_response(
+    uint8_t *out, size_t out_cap, const slcan_bin_timesync_response_t *response,
+    uint8_t proto);
+int32_t slcan_bin_decode_timesync_response(
+    const uint8_t *in, size_t in_len, slcan_bin_timesync_response_t *response,
+    uint8_t proto);
 
 /*
  * 自动波特率候选选择：返回第一个 detected[i] != 0 的索引；

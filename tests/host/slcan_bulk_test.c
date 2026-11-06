@@ -716,6 +716,123 @@ static void test_v2_crc_recovery(void)
 
 /* --- fuzzing ----------------------------------------------------------- */
 
+static void test_phase4_records(void)
+{
+    static const uint8_t protos[2] = {SLCAN_BIN_PROTO_V1, SLCAN_BIN_PROTO_V2};
+    slcan_bin_timesync_request_t request = {0x11223344U};
+    slcan_bin_timesync_request_t request_out;
+    slcan_bin_error_event_t event = {
+        SLCAN_BIN_ERR_EVT_BUS_OFF, SLCAN_BIN_BUS_STATE_OFF, 255U, 0U,
+        0x12345678U};
+    slcan_bin_error_event_t event_out;
+    uint8_t record[64];
+    uint8_t stream[128];
+
+    printf("case: phase 4 records (0x08/0x09/0x87) framing\n");
+
+    for (unsigned p = 0; p < 2U; p++)
+    {
+        uint8_t proto = protos[p];
+        size_t crc = (proto == SLCAN_BIN_PROTO_V2) ? SLCAN_BIN_CRC_LEN : 0U;
+        int32_t len;
+        int count;
+        size_t offset = 0;
+
+        slcan_bulk_set_proto(proto);
+
+        /* 0x08 总线统计查询 */
+        slcan_bulk_init();
+        len = slcan_bin_encode_bus_stats_request(record, sizeof(record),
+                                                 proto);
+        check(len > 0, "bus stats query encode");
+        count = feed_stream(record, (size_t)len, NULL, 0);
+        check_i32(count, 1, "bus stats query yields one record");
+        check(slcan_bulk_record_type() == SLCAN_BIN_TYPE_BUS_STATS_QUERY,
+              "bus stats query type");
+        check(slcan_bulk_record_length() == (size_t)(2 + crc),
+              "bus stats query record length");
+        check_i32(slcan_bin_decode_bus_stats_request(
+                      slcan_bulk_record_ptr(), slcan_bulk_record_length(),
+                      proto),
+                  SLCAN_BIN_OK, "bus stats query decodable");
+
+        /* 0x09 时间同步请求（固定 4 B host_ms） */
+        slcan_bulk_init();
+        len = slcan_bin_encode_timesync_request(record, sizeof(record),
+                                                &request, proto);
+        check(len > 0, "timesync request encode");
+        count = feed_stream(record, (size_t)len, NULL, 0);
+        check_i32(count, 1, "timesync request yields one record");
+        check(slcan_bulk_record_type() == SLCAN_BIN_TYPE_TIMESYNC,
+              "timesync request type");
+        check(slcan_bulk_record_length() ==
+                  (size_t)(SLCAN_BIN_TIMESYNC_REQUEST_WIRE_LEN + crc),
+              "timesync request record length");
+        check_i32(slcan_bin_decode_timesync_request(
+                      slcan_bulk_record_ptr(), slcan_bulk_record_length(),
+                      &request_out, proto),
+                  SLCAN_BIN_OK, "timesync request decodable");
+        check(request_out.host_ms == request.host_ms,
+              "timesync request host_ms");
+
+        /* 0x87 错误事件确认（固定 8 B 负载） */
+        slcan_bulk_init();
+        len = slcan_bin_encode_error_ack(record, sizeof(record), &event,
+                                         proto);
+        check(len > 0, "error ack encode");
+        count = feed_stream(record, (size_t)len, NULL, 0);
+        check_i32(count, 1, "error ack yields one record");
+        check(slcan_bulk_record_type() == SLCAN_BIN_TYPE_ERR_ACK,
+              "error ack type");
+        check(slcan_bulk_record_length() ==
+                  (size_t)(SLCAN_BIN_ERR_EVENT_WIRE_LEN + crc),
+              "error ack record length");
+        check_i32(slcan_bin_decode_error_ack(
+                      slcan_bulk_record_ptr(), slcan_bulk_record_length(),
+                      &event_out, proto),
+                  SLCAN_BIN_OK, "error ack decodable");
+        check(event_out.event == event.event &&
+                  event_out.bus_state == event.bus_state &&
+                  event_out.tec == event.tec && event_out.rec == event.rec &&
+                  event_out.timestamp == event.timestamp,
+              "error ack round-trip");
+
+        /* 0x07 是设备 -> 主机事件，主机发送应被拒绝 */
+        slcan_bulk_init();
+        check(slcan_bulk_feed(SLCAN_BIN_MAGIC) == SLCAN_BULK_EVT_NONE,
+              "0x07 magic accepted silently");
+        check(slcan_bulk_feed(SLCAN_BIN_TYPE_ERR_EVENT) ==
+                  SLCAN_BULK_EVT_ERROR,
+              "0x07 from host rejected");
+        check(slcan_bulk_last_error() == SLCAN_BIN_ERRC_TYPE,
+              "0x07 rejection code is type");
+
+        /* 三种新记录连续出现在同一流中 */
+        slcan_bulk_init();
+        len = slcan_bin_encode_bus_stats_request(&stream[offset],
+                                                 sizeof(stream) - offset,
+                                                 proto);
+        check(len > 0, "stream bus stats encode");
+        offset += (size_t)len;
+        len = slcan_bin_encode_timesync_request(&stream[offset],
+                                                sizeof(stream) - offset,
+                                                &request, proto);
+        check(len > 0, "stream timesync encode");
+        offset += (size_t)len;
+        len = slcan_bin_encode_error_ack(&stream[offset],
+                                         sizeof(stream) - offset, &event,
+                                         proto);
+        check(len > 0, "stream error ack encode");
+        offset += (size_t)len;
+
+        count = feed_stream(stream, offset, NULL, 0);
+        check_i32(count, 3, "phase 4 records in one stream");
+        check(!slcan_bulk_has_partial(), "phase 4 stream ends clean");
+    }
+
+    slcan_bulk_set_proto(SLCAN_BIN_PROTO_V1);
+}
+
 static void test_fuzz_bytes(void)
 {
     uint8_t chunk[320];
@@ -812,6 +929,35 @@ static void test_fuzz_bytes(void)
                         check(rc == SLCAN_BIN_OK || rc == SLCAN_BIN_ERR_ID,
                               "fuzz filter decodable");
                     }
+                    else if (type == SLCAN_BIN_TYPE_BUS_STATS_QUERY)
+                    {
+                        check(len_rec == 2U + ((proto == SLCAN_BIN_PROTO_V2)
+                                                   ? SLCAN_BIN_CRC_LEN
+                                                   : 0U),
+                              "fuzz bus stats query length");
+                        check_i32(slcan_bin_decode_bus_stats_request(
+                                      slcan_bulk_record_ptr(), len_rec, proto),
+                                  SLCAN_BIN_OK,
+                                  "fuzz bus stats query decodable");
+                    }
+                    else if (type == SLCAN_BIN_TYPE_TIMESYNC)
+                    {
+                        slcan_bin_timesync_request_t req;
+                        check_i32(slcan_bin_decode_timesync_request(
+                                      slcan_bulk_record_ptr(), len_rec, &req,
+                                      proto),
+                                  SLCAN_BIN_OK,
+                                  "fuzz timesync request decodable");
+                    }
+                    else if (type == SLCAN_BIN_TYPE_ERR_ACK)
+                    {
+                        slcan_bin_error_event_t ev;
+                        check_i32(slcan_bin_decode_error_ack(
+                                      slcan_bulk_record_ptr(), len_rec, &ev,
+                                      proto),
+                                  SLCAN_BIN_OK,
+                                  "fuzz error ack decodable");
+                    }
                     else
                     {
                         failures++;
@@ -857,7 +1003,7 @@ static void test_fuzz_valid_streams(void)
 
         for (unsigned r = 0; r < records; r++)
         {
-            uint32_t kind = rng_next() % 4U;
+            uint32_t kind = rng_next() % 7U;
 
             if (kind == 0U)
             {
@@ -893,6 +1039,52 @@ static void test_fuzz_valid_streams(void)
                 {
                     failures++;
                     printf("FAIL: valid-stream stats encode %d\n", (int)len);
+                    return;
+                }
+                offset += (size_t)len;
+                expected++;
+            }
+            else if (kind == 3U)
+            {
+                int32_t len = slcan_bin_encode_bus_stats_request(
+                    &stream[offset], sizeof(stream) - offset, proto);
+                if (len < 0)
+                {
+                    failures++;
+                    printf("FAIL: valid-stream bus stats encode %d\n",
+                           (int)len);
+                    return;
+                }
+                offset += (size_t)len;
+                expected++;
+            }
+            else if (kind == 4U)
+            {
+                slcan_bin_timesync_request_t req = {rng_next()};
+                int32_t len = slcan_bin_encode_timesync_request(
+                    &stream[offset], sizeof(stream) - offset, &req, proto);
+                if (len < 0)
+                {
+                    failures++;
+                    printf("FAIL: valid-stream timesync encode %d\n",
+                           (int)len);
+                    return;
+                }
+                offset += (size_t)len;
+                expected++;
+            }
+            else if (kind == 5U)
+            {
+                slcan_bin_error_event_t ev = {
+                    SLCAN_BIN_ERR_EVT_BUS_OFF, SLCAN_BIN_BUS_STATE_OFF, 255U,
+                    0U, rng_next()};
+                int32_t len = slcan_bin_encode_error_ack(
+                    &stream[offset], sizeof(stream) - offset, &ev, proto);
+                if (len < 0)
+                {
+                    failures++;
+                    printf("FAIL: valid-stream error ack encode %d\n",
+                           (int)len);
                     return;
                 }
                 offset += (size_t)len;
@@ -993,6 +1185,7 @@ int main(void)
     test_max_size_batch();
     test_v2_enter_exit_and_fixed_records();
     test_v2_crc_recovery();
+    test_phase4_records();
     test_fuzz_bytes();
     test_fuzz_valid_streams();
 

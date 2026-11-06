@@ -1013,6 +1013,343 @@ int32_t slcan_bin_decode_filter_ack(const uint8_t *in, size_t in_len,
 }
 
 // ---------------------------------------------------------------------------
+// 错误事件 / 总线统计 / 时间同步（Phase 4）
+// ---------------------------------------------------------------------------
+
+static int32_t slcan_bin_encode_error_event_type(
+    uint8_t *out, size_t out_cap, const slcan_bin_error_event_t *event,
+    uint8_t type, uint8_t proto)
+{
+    if ((out == NULL) || (event == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (10U + slcan_bin_proto_crc_len(proto) > out_cap)
+        return SLCAN_BIN_ERR_CAPACITY;
+
+    out[0] = SLCAN_BIN_MAGIC;
+    out[1] = type;
+    out[2] = event->event;
+    out[3] = event->bus_state;
+    out[4] = event->tec;
+    out[5] = event->rec;
+    slcan_bin_put_u32_le(&out[6], event->timestamp);
+
+    return slcan_bin_append_crc(out, out_cap, 10U, proto);
+}
+
+static int32_t slcan_bin_decode_error_event_type(
+    const uint8_t *in, size_t in_len, slcan_bin_error_event_t *event,
+    uint8_t type, uint8_t proto)
+{
+    if ((in == NULL) || (event == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    size_t expected = 10U + slcan_bin_proto_crc_len(proto);
+
+    if (in_len < expected)
+        return SLCAN_BIN_ERR_TRUNCATED;
+    if (in_len > expected)
+        return SLCAN_BIN_ERR_TRAILING;
+
+    if (in[0] != SLCAN_BIN_MAGIC)
+        return SLCAN_BIN_ERR_MAGIC;
+
+    if (in[1] != type)
+        return SLCAN_BIN_ERR_TYPE;
+
+    int32_t rc = slcan_bin_verify_crc(in, in_len, proto);
+    if (rc < 0)
+        return rc;
+
+    event->event = in[2];
+    event->bus_state = in[3];
+    event->tec = in[4];
+    event->rec = in[5];
+    event->timestamp = slcan_bin_get_u32_le(&in[6]);
+
+    return SLCAN_BIN_OK;
+}
+
+int32_t slcan_bin_encode_error_event(uint8_t *out, size_t out_cap,
+                                     const slcan_bin_error_event_t *event,
+                                     uint8_t proto)
+{
+    return slcan_bin_encode_error_event_type(out, out_cap, event,
+                                             SLCAN_BIN_TYPE_ERR_EVENT, proto);
+}
+
+int32_t slcan_bin_decode_error_event(const uint8_t *in, size_t in_len,
+                                     slcan_bin_error_event_t *event,
+                                     uint8_t proto)
+{
+    return slcan_bin_decode_error_event_type(in, in_len, event,
+                                             SLCAN_BIN_TYPE_ERR_EVENT, proto);
+}
+
+int32_t slcan_bin_encode_error_ack(uint8_t *out, size_t out_cap,
+                                   const slcan_bin_error_event_t *event,
+                                   uint8_t proto)
+{
+    return slcan_bin_encode_error_event_type(out, out_cap, event,
+                                             SLCAN_BIN_TYPE_ERR_ACK, proto);
+}
+
+int32_t slcan_bin_decode_error_ack(const uint8_t *in, size_t in_len,
+                                   slcan_bin_error_event_t *event,
+                                   uint8_t proto)
+{
+    return slcan_bin_decode_error_event_type(in, in_len, event,
+                                             SLCAN_BIN_TYPE_ERR_ACK, proto);
+}
+
+int32_t slcan_bin_encode_bus_stats_request(uint8_t *out, size_t out_cap,
+                                           uint8_t proto)
+{
+    if (out == NULL)
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (2U + slcan_bin_proto_crc_len(proto) > out_cap)
+        return SLCAN_BIN_ERR_CAPACITY;
+
+    out[0] = SLCAN_BIN_MAGIC;
+    out[1] = SLCAN_BIN_TYPE_BUS_STATS_QUERY;
+
+    return slcan_bin_append_crc(out, out_cap, 2U, proto);
+}
+
+int32_t slcan_bin_decode_bus_stats_request(const uint8_t *in, size_t in_len,
+                                           uint8_t proto)
+{
+    if (in == NULL)
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    size_t expected = 2U + slcan_bin_proto_crc_len(proto);
+
+    if (in_len < expected)
+        return SLCAN_BIN_ERR_TRUNCATED;
+    if (in_len > expected)
+        return SLCAN_BIN_ERR_TRAILING;
+
+    if (in[0] != SLCAN_BIN_MAGIC)
+        return SLCAN_BIN_ERR_MAGIC;
+
+    if (in[1] != SLCAN_BIN_TYPE_BUS_STATS_QUERY)
+        return SLCAN_BIN_ERR_TYPE;
+
+    return slcan_bin_verify_crc(in, in_len, proto);
+}
+
+int32_t slcan_bin_encode_bus_stats(uint8_t *out, size_t out_cap,
+                                   const slcan_bin_bus_stats_t *stats,
+                                   uint8_t proto)
+{
+    if ((out == NULL) || (stats == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (SLCAN_BIN_BUS_STATS_WIRE_LEN + slcan_bin_proto_crc_len(proto) > out_cap)
+        return SLCAN_BIN_ERR_CAPACITY;
+
+    out[0] = SLCAN_BIN_MAGIC;
+    out[1] = SLCAN_BIN_TYPE_BUS_STATS_RESPONSE;
+    out[2] = stats->bus_state;
+    out[3] = stats->tec;
+    out[4] = stats->rec;
+    out[5] = 0U; // reserved，编码时强制为 0
+
+    slcan_bin_put_u32_le(&out[6], stats->tx_frames);
+    slcan_bin_put_u32_le(&out[10], stats->rx_frames);
+    slcan_bin_put_u32_le(&out[14], stats->err_warning);
+    slcan_bin_put_u32_le(&out[18], stats->err_passive);
+    slcan_bin_put_u32_le(&out[22], stats->err_bus_off);
+    slcan_bin_put_u32_le(&out[26], stats->err_proto_arb);
+    slcan_bin_put_u32_le(&out[30], stats->err_proto_data);
+    slcan_bin_put_u32_le(&out[34], stats->err_ack);
+    slcan_bin_put_u32_le(&out[38], stats->err_crc);
+    slcan_bin_put_u32_le(&out[42], stats->err_stuff);
+    slcan_bin_put_u32_le(&out[46], stats->err_form);
+    slcan_bin_put_u32_le(&out[50], stats->err_bit);
+    slcan_bin_put_u32_le(&out[54], stats->err_other);
+    slcan_bin_put_u32_le(&out[58], stats->err_drop);
+
+    return slcan_bin_append_crc(out, out_cap, SLCAN_BIN_BUS_STATS_WIRE_LEN, proto);
+}
+
+int32_t slcan_bin_decode_bus_stats(const uint8_t *in, size_t in_len,
+                                   slcan_bin_bus_stats_t *stats,
+                                   uint8_t proto)
+{
+    if ((in == NULL) || (stats == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    size_t expected = SLCAN_BIN_BUS_STATS_WIRE_LEN + slcan_bin_proto_crc_len(proto);
+
+    if (in_len < expected)
+        return SLCAN_BIN_ERR_TRUNCATED;
+    if (in_len > expected)
+        return SLCAN_BIN_ERR_TRAILING;
+
+    if (in[0] != SLCAN_BIN_MAGIC)
+        return SLCAN_BIN_ERR_MAGIC;
+
+    if (in[1] != SLCAN_BIN_TYPE_BUS_STATS_RESPONSE)
+        return SLCAN_BIN_ERR_TYPE;
+
+    int32_t rc = slcan_bin_verify_crc(in, in_len, proto);
+    if (rc < 0)
+        return rc;
+
+    if (in[5] != 0U)
+        return SLCAN_BIN_ERR_FLAGS;
+
+    stats->bus_state = in[2];
+    stats->tec = in[3];
+    stats->rec = in[4];
+    stats->reserved = in[5];
+    stats->tx_frames = slcan_bin_get_u32_le(&in[6]);
+    stats->rx_frames = slcan_bin_get_u32_le(&in[10]);
+    stats->err_warning = slcan_bin_get_u32_le(&in[14]);
+    stats->err_passive = slcan_bin_get_u32_le(&in[18]);
+    stats->err_bus_off = slcan_bin_get_u32_le(&in[22]);
+    stats->err_proto_arb = slcan_bin_get_u32_le(&in[26]);
+    stats->err_proto_data = slcan_bin_get_u32_le(&in[30]);
+    stats->err_ack = slcan_bin_get_u32_le(&in[34]);
+    stats->err_crc = slcan_bin_get_u32_le(&in[38]);
+    stats->err_stuff = slcan_bin_get_u32_le(&in[42]);
+    stats->err_form = slcan_bin_get_u32_le(&in[46]);
+    stats->err_bit = slcan_bin_get_u32_le(&in[50]);
+    stats->err_other = slcan_bin_get_u32_le(&in[54]);
+    stats->err_drop = slcan_bin_get_u32_le(&in[58]);
+
+    return SLCAN_BIN_OK;
+}
+
+int32_t slcan_bin_encode_timesync_request(
+    uint8_t *out, size_t out_cap, const slcan_bin_timesync_request_t *request,
+    uint8_t proto)
+{
+    if ((out == NULL) || (request == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (6U + slcan_bin_proto_crc_len(proto) > out_cap)
+        return SLCAN_BIN_ERR_CAPACITY;
+
+    out[0] = SLCAN_BIN_MAGIC;
+    out[1] = SLCAN_BIN_TYPE_TIMESYNC;
+    slcan_bin_put_u32_le(&out[2], request->host_ms);
+
+    return slcan_bin_append_crc(out, out_cap, 6U, proto);
+}
+
+int32_t slcan_bin_decode_timesync_request(
+    const uint8_t *in, size_t in_len, slcan_bin_timesync_request_t *request,
+    uint8_t proto)
+{
+    if ((in == NULL) || (request == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    size_t expected = 6U + slcan_bin_proto_crc_len(proto);
+
+    if (in_len < expected)
+        return SLCAN_BIN_ERR_TRUNCATED;
+    if (in_len > expected)
+        return SLCAN_BIN_ERR_TRAILING;
+
+    if (in[0] != SLCAN_BIN_MAGIC)
+        return SLCAN_BIN_ERR_MAGIC;
+
+    if (in[1] != SLCAN_BIN_TYPE_TIMESYNC)
+        return SLCAN_BIN_ERR_TYPE;
+
+    int32_t rc = slcan_bin_verify_crc(in, in_len, proto);
+    if (rc < 0)
+        return rc;
+
+    request->host_ms = slcan_bin_get_u32_le(&in[2]);
+
+    return SLCAN_BIN_OK;
+}
+
+int32_t slcan_bin_encode_timesync_response(
+    uint8_t *out, size_t out_cap, const slcan_bin_timesync_response_t *response,
+    uint8_t proto)
+{
+    if ((out == NULL) || (response == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (14U + slcan_bin_proto_crc_len(proto) > out_cap)
+        return SLCAN_BIN_ERR_CAPACITY;
+
+    out[0] = SLCAN_BIN_MAGIC;
+    out[1] = SLCAN_BIN_TYPE_TIMESYNC_RESPONSE;
+    slcan_bin_put_u32_le(&out[2], response->device_tick);
+    slcan_bin_put_u32_le(&out[6], response->device_ms);
+    slcan_bin_put_u32_le(&out[10], response->host_ms_echo);
+
+    return slcan_bin_append_crc(out, out_cap, 14U, proto);
+}
+
+int32_t slcan_bin_decode_timesync_response(
+    const uint8_t *in, size_t in_len, slcan_bin_timesync_response_t *response,
+    uint8_t proto)
+{
+    if ((in == NULL) || (response == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    size_t expected = 14U + slcan_bin_proto_crc_len(proto);
+
+    if (in_len < expected)
+        return SLCAN_BIN_ERR_TRUNCATED;
+    if (in_len > expected)
+        return SLCAN_BIN_ERR_TRAILING;
+
+    if (in[0] != SLCAN_BIN_MAGIC)
+        return SLCAN_BIN_ERR_MAGIC;
+
+    if (in[1] != SLCAN_BIN_TYPE_TIMESYNC_RESPONSE)
+        return SLCAN_BIN_ERR_TYPE;
+
+    int32_t rc = slcan_bin_verify_crc(in, in_len, proto);
+    if (rc < 0)
+        return rc;
+
+    response->device_tick = slcan_bin_get_u32_le(&in[2]);
+    response->device_ms = slcan_bin_get_u32_le(&in[6]);
+    response->host_ms_echo = slcan_bin_get_u32_le(&in[10]);
+
+    return SLCAN_BIN_OK;
+}
+
+// ---------------------------------------------------------------------------
 // 错误码映射 / 时间戳
 // ---------------------------------------------------------------------------
 

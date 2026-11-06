@@ -91,6 +91,16 @@ static uint32_t bulk_enter_pending_ms = 0;
  */
 static slcan_bin_frame_t bulk_tx_frames[SLCAN_BIN_MAX_BATCH];
 
+/* [Phase 4] 0x88 / 0x89 响应的静态缓冲与结构体：usbrxTask 栈只有 512 B，
+ * 约 60 B 的统计结构不能放栈上。只有 usbrxTask 使用。 */
+static slcan_bin_bus_stats_t bulk_bus_stats;
+static uint8_t bulk_bus_stats_buf[SLCAN_BIN_BUS_STATS_WIRE_LEN +
+                                  SLCAN_BIN_CRC_LEN];
+static slcan_bin_timesync_request_t bulk_timesync_request;
+static slcan_bin_timesync_response_t bulk_timesync_response;
+static uint8_t bulk_timesync_buf[SLCAN_BIN_TIMESYNC_RESPONSE_WIRE_LEN +
+                                 SLCAN_BIN_CRC_LEN];
+
 /* 半帧停滞多久后丢弃并回 0x84（仅在半帧未完成时生效） */
 #define SLCAN_BULK_TIMEOUT_MS 100U
 
@@ -711,6 +721,45 @@ static void bulk_handle_filter(void)
         cdc_transmit(buf, (uint16_t)len);
 }
 
+static void bulk_handle_bus_stats(void)
+{
+    int32_t len;
+
+    can_get_bus_stats(&bulk_bus_stats);
+    len = slcan_bin_encode_bus_stats(bulk_bus_stats_buf,
+                                     sizeof(bulk_bus_stats_buf),
+                                     &bulk_bus_stats, bulk_proto);
+    if (len > 0)
+        cdc_transmit(bulk_bus_stats_buf, (uint16_t)len);
+}
+
+static void bulk_handle_timesync(void)
+{
+    const uint8_t *record = slcan_bulk_record_ptr();
+    size_t record_len = slcan_bulk_record_length();
+    int32_t rc;
+    int32_t len;
+
+    rc = slcan_bin_decode_timesync_request(record, record_len,
+                                           &bulk_timesync_request, bulk_proto);
+    if (rc < 0)
+    {
+        bulk_send_error(slcan_bin_error_code(rc));
+        return;
+    }
+
+    bulk_timesync_response.device_tick = can_get_device_tick();
+    bulk_timesync_response.device_ms = can_get_device_ms();
+    bulk_timesync_response.host_ms_echo = bulk_timesync_request.host_ms;
+
+    len = slcan_bin_encode_timesync_response(bulk_timesync_buf,
+                                             sizeof(bulk_timesync_buf),
+                                             &bulk_timesync_response,
+                                             bulk_proto);
+    if (len > 0)
+        cdc_transmit(bulk_timesync_buf, (uint16_t)len);
+}
+
 static void bulk_enter(uint8_t proto)
 {
     uint8_t ack[2 + 1 + 1 + SLCAN_BIN_CRC_LEN];
@@ -769,6 +818,15 @@ static void bulk_handle_event(slcan_bulk_event_t evt)
             break;
         case SLCAN_BIN_TYPE_FILTER:
             bulk_handle_filter();
+            break;
+        case SLCAN_BIN_TYPE_BUS_STATS_QUERY:
+            bulk_handle_bus_stats();
+            break;
+        case SLCAN_BIN_TYPE_TIMESYNC:
+            bulk_handle_timesync();
+            break;
+        case SLCAN_BIN_TYPE_ERR_ACK:
+            // [Phase 4] 主机可选确认，当前仅消费不回复。
             break;
         default:
             bulk_send_error(SLCAN_BIN_ERRC_TYPE);

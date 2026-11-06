@@ -21,7 +21,13 @@ extern "C"
  *   - 0x55 0x01 / 0x55 0x02 批量 TX / RX 记录（RECORD_READY）
  *   - 0x55 0x03 统计查询（RECORD_READY）
  *   - 0x55 0x05 / 0x06 自动波特率 / 过滤器请求（RECORD_READY）
+ *   - 0x55 0x08 总线统计查询（RECORD_READY）
+ *   - 0x55 0x09 时间同步请求（RECORD_READY）
+ *   - 0x55 0x87 错误事件确认（RECORD_READY，固件接受并忽略）
  *   - 畸形 magic/type/count/flags/dlc/长度/CRC（ERROR + 自动重新扫描 magic）
+ *
+ * 0x07 是设备 -> 主机的异步错误事件，主机不应发送；本状态机不接收。
+ * 0x84 是设备 -> 主机的错误响应，同样不在接收方向。
  *
  * v1/v2 由 slcan_bulk_set_proto() 选择：v1 不校验/不累积 CRC；v2 在每条
  * 记录末尾累积 2 字节 CRC16（LE）并校验，失败时记录 crc_errors 并返回

@@ -45,6 +45,8 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 - 进入/退出记录：legacy v1、显式 v1、v2、flags 非 0、未知版本、坏 CRC。
 - 自动波特率 `0x05/0x85` 往返、候选选择、非法 rate_code。
 - 过滤器 `0x06/0x86` 往返、ID/mask 越界。
+- 错误事件 `0x07/0x87`、总线统计 `0x08/0x88`、时间同步 `0x09/0x89` 的
+  v1/v2 往返、长度/CRC/容量/reserved 校验；新记录 20000 次随机 fuzz。
 - 负错误码 -> `0x84` u8 错误码映射（含 CRC=12、PROTO=14）。
 - 16 位硬件时间戳扩展：同 epoch、已处理回绕、TSW pending 的两种分支。
 - 随机 fuzz：v1/v2 解码器各 100000 次畸形输入 + 合法帧往返 100000 次。
@@ -65,10 +67,14 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 - 逐字节喂入 TX 批次（v1 4 帧 105 B；v2 107 B）与 RX 记录；跨任意分片的累积。
 - 单条流中的 enter / stats / TX batch / exit 多记录顺序。
 - v2 enter/exit/stats/autobaud/filter 的 CRC 分帧；v2 CRC 失败计数与坏包后重同步。
+- Phase 4 记录 `0x08`（总线统计查询）、`0x09`（时间同步请求）、`0x87`
+  （错误事件确认）的逐字节 framing、长度与解码；`0x07` 由主机发送时被拒绝；
+  三种新记录连续出现在同一流中。
 - 畸形 magic（静默扫描）、type、count、flags、DLC；出错字节本身是 magic 时的立即重同步。
 - 半帧停滞后的 `slcan_bulk_reset()` 恢复。
 - 最大线长：4 × FD 64B + timestamp = v1 299 B、v2 301 B（`SLCAN_BULK_BUF_SIZE`）。
-- 随机字节流 fuzz 100000 次（v1/v2 随机切换）+ 合法记录流 fuzz 2000 条流。
+- 随机字节流 fuzz 100000 次（v1/v2 随机切换）+ 合法记录流 fuzz 2000 条流
+  （含 Phase 4 新记录）。
 
 注意：状态机缓冲与 `bulk_tx_frames[]` 必须放静态存储，不能放 512 B 的
 `usbrxTask` 栈（见 `usbd_cdc_if.c` 注释）。
@@ -81,6 +87,8 @@ python3 -I tools/juxi_canfd.py --self-test
 
 覆盖：v1/v2 编解码往返、CRC 已知向量与坏 CRC 恢复、逐字节分片、垃圾前缀失步恢复、
 固定记录序列（enter/exit/stats/tx_done/error/autobaud/filter_ack）、畸形 count 恢复、
-`ensure_ascii` 双版本恢复、CSV/ASC 记录文件、自动波特率/过滤器编解码，以及
-FakeSerial + LoopbackDevice 的 enter → TX → tx_done → stats → filter → autobaud → exit
+`ensure_ascii` 双版本恢复、CSV/ASC 记录文件、自动波特率/过滤器编解码、Phase 4
+错误事件/总线统计/时间同步编解码与展示、NTP 风格 offset 估算、触发录制
+（ID 触发、BUS-OFF 触发、未触发不落盘），以及 FakeSerial + LoopbackDevice 的
+enter → TX → tx_done → stats → filter → autobaud → bus_stats → timesync → exit
 端到端回路（v1 与 v2 各一遍）。只依赖标准库，不需要 pyserial。

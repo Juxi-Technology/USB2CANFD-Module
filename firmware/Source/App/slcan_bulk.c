@@ -264,6 +264,30 @@ slcan_bulk_event_t slcan_bulk_feed(uint8_t b)
                 return bulk_fail(SLCAN_BIN_ERRC_CAPACITY, b);
             return bulk_begin_crc(SLCAN_BULK_EVT_RECORD_READY);
         }
+        if (b == SLCAN_BIN_TYPE_BUS_STATS_QUERY)
+        {
+            if (!bulk_append(b))
+                return bulk_fail(SLCAN_BIN_ERRC_CAPACITY, b);
+            return bulk_begin_crc(SLCAN_BULK_EVT_RECORD_READY);
+        }
+        if (b == SLCAN_BIN_TYPE_TIMESYNC)
+        {
+            if (!bulk_append(b))
+                return bulk_fail(SLCAN_BIN_ERRC_CAPACITY, b);
+            bulk_type = b;
+            bulk_fixed_left = 4U; // host_ms
+            bulk_state = BULK_ST_FIXED;
+            return SLCAN_BULK_EVT_NONE;
+        }
+        if (b == SLCAN_BIN_TYPE_ERR_ACK)
+        {
+            if (!bulk_append(b))
+                return bulk_fail(SLCAN_BIN_ERRC_CAPACITY, b);
+            bulk_type = b;
+            bulk_fixed_left = 8U; // event/bus_state/tec/rec/timestamp
+            bulk_state = BULK_ST_FIXED;
+            return SLCAN_BULK_EVT_NONE;
+        }
         if (b == SLCAN_BIN_TYPE_AUTOBAUD)
         {
             if (!bulk_append(b))

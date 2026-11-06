@@ -16,6 +16,12 @@
   - 0x55 0x84 code [+crc]     错误记录
   - 0x55 0x85 + rate_code + u16 detected + u16 elapsed_ms [+crc]
   - 0x55 0x86 + 过滤器负载 [+crc]
+  - 0x55 0x07 + event/bus_state/tec/rec/timestamp_u32 [+crc]  错误事件（设备->主机）
+  - 0x55 0x87 + 同上负载 [+crc]  错误事件确认（主机->设备，可选）
+  - 0x55 0x08 [+crc]          总线统计查询
+  - 0x55 0x88 + 4B 头 + 14*u32 [+crc]  总线统计响应
+  - 0x55 0x09 + host_ms_u32 [+crc]      时间同步请求
+  - 0x55 0x89 + 3*u32 [+crc]            时间同步响应
 
 默认协议版本是 v2；`--proto v1` 可切回旧线格式。
 
@@ -41,7 +47,21 @@
   python3 tools/juxi_canfd.py --port /dev/ttyACM0 --bitrate 6 --open \
       --count 100 --record out.csv
 
-  # 不接硬件，验证编解码/CRC/分片/失步恢复/记录文件
+  # 查询总线错误统计并做 3 次时间同步
+  python3 tools/juxi_canfd.py --port /dev/ttyACM0 --open \
+      --bus-stats --timesync --listen 1
+
+  # 触发录制：保留触发前 20 帧，触发后 50 帧落盘
+  python3 tools/juxi_canfd.py --port /dev/ttyACM0 --bitrate 6 --open \
+      --trigger-id 123:7FF --pre 20 --post 50 \
+      --listen 10 --record trigger.csv
+
+  # BUS-OFF 触发
+  python3 tools/juxi_canfd.py --port /dev/ttyACM0 --bitrate 6 --open \
+      --trigger-on busoff --pre 5 --post 5 \
+      --listen 30 --record busoff.asc
+
+  # 不接硬件，验证编解码/CRC/分片/失步恢复/记录文件/触发缓冲/时间同步估算
   python3 tools/juxi_canfd.py --self-test
 """
 
@@ -55,8 +75,9 @@ import struct
 import sys
 import tempfile
 import time
+from collections import deque
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Deque, Dict, Iterable, List, Optional, Sequence, Tuple
 
 # ---------------------------------------------------------------------------
 # 线格式常量（必须与 slcan_bin.h 保持一致）
@@ -72,12 +93,18 @@ TYPE_RX_REPORT = 0x02
 TYPE_STATS_QUERY = 0x03
 TYPE_AUTOBAUD = 0x05
 TYPE_FILTER = 0x06
+TYPE_ERR_EVENT = 0x07
+TYPE_BUS_STATS_QUERY = 0x08
+TYPE_TIMESYNC = 0x09
 TYPE_EXIT = 0x7F
 TYPE_TX_DONE = 0x82
 TYPE_STATS_RESPONSE = 0x83
 TYPE_ERROR = 0x84
 TYPE_AUTOBAUD_RESPONSE = 0x85
 TYPE_FILTER_ACK = 0x86
+TYPE_ERR_ACK = 0x87
+TYPE_BUS_STATS_RESPONSE = 0x88
+TYPE_TIMESYNC_RESPONSE = 0x89
 
 FLAG_EXT = 0x01
 FLAG_FD = 0x02
@@ -123,6 +150,52 @@ ERROR_NAMES = {
     13: "bus_on",
     14: "proto",
 }
+
+ERR_EVENT_NAMES = {
+    1: "proto_arb",
+    2: "proto_data",
+    3: "stuff",
+    4: "form",
+    5: "ack",
+    6: "bit1",
+    7: "bit0",
+    8: "crc",
+    9: "error_warning",
+    10: "error_passive",
+    11: "bus_off",
+    12: "ram_access",
+    13: "other",
+}
+
+BUS_STATE_NAMES = {
+    0: "active",
+    1: "warning",
+    2: "passive",
+    3: "off",
+    0xFF: "unknown",
+}
+
+BUS_STATS_KEYS = (
+    "tx_frames",
+    "rx_frames",
+    "err_warning",
+    "err_passive",
+    "err_bus_off",
+    "err_proto_arb",
+    "err_proto_data",
+    "err_ack",
+    "err_crc",
+    "err_stuff",
+    "err_form",
+    "err_bit",
+    "err_other",
+    "err_drop",
+)
+
+BUS_STATS_WIRE_LEN = 62
+TIMESYNC_REQUEST_WIRE_LEN = 6
+TIMESYNC_RESPONSE_WIRE_LEN = 14
+ERR_EVENT_WIRE_LEN = 10
 
 SLCAN_BITRATE_BPS = AUTOBAUD_RATES
 
@@ -409,6 +482,62 @@ def encode_filter_ack(std_id: int, std_mask: int, ext_id: int, ext_mask: int,
     return _finish(out, proto)
 
 
+def _encode_error_event_type(event: int, bus_state: int, tec: int, rec: int,
+                             timestamp: int, proto: int, type_: int) -> bytes:
+    _check_proto(proto)
+    out = bytearray((MAGIC, type_, event & 0xFF, bus_state & 0xFF,
+                     tec & 0xFF, rec & 0xFF))
+    out += struct.pack("<I", timestamp & 0xFFFFFFFF)
+    return _finish(out, proto)
+
+
+def encode_error_event(event: int, bus_state: int, tec: int, rec: int,
+                       timestamp: int, proto: int = PROTO_V2) -> bytes:
+    return _encode_error_event_type(event, bus_state, tec, rec, timestamp,
+                                    proto, TYPE_ERR_EVENT)
+
+
+def encode_error_ack(event: int, bus_state: int, tec: int, rec: int,
+                     timestamp: int, proto: int = PROTO_V2) -> bytes:
+    return _encode_error_event_type(event, bus_state, tec, rec, timestamp,
+                                    proto, TYPE_ERR_ACK)
+
+
+def encode_bus_stats_query(proto: int = PROTO_V2) -> bytes:
+    _check_proto(proto)
+    return _finish(bytearray((MAGIC, TYPE_BUS_STATS_QUERY)), proto)
+
+
+def encode_bus_stats(stats: Dict[str, int], proto: int = PROTO_V2) -> bytes:
+    _check_proto(proto)
+    bus_state = int(stats.get("bus_state", 0))
+    tec = int(stats.get("tec", 0))
+    rec = int(stats.get("rec", 0))
+    out = bytearray((MAGIC, TYPE_BUS_STATS_RESPONSE,
+                     bus_state & 0xFF, tec & 0xFF, rec & 0xFF, 0))
+    out += struct.pack(
+        "<14I", *(int(stats.get(k, 0)) & 0xFFFFFFFF for k in BUS_STATS_KEYS)
+    )
+    return _finish(out, proto)
+
+
+def encode_timesync_request(host_ms: int = 0, proto: int = PROTO_V2) -> bytes:
+    _check_proto(proto)
+    out = bytearray((MAGIC, TYPE_TIMESYNC))
+    out += struct.pack("<I", host_ms & 0xFFFFFFFF)
+    return _finish(out, proto)
+
+
+def encode_timesync_response(device_tick: int, device_ms: int,
+                             host_ms_echo: int,
+                             proto: int = PROTO_V2) -> bytes:
+    _check_proto(proto)
+    out = bytearray((MAGIC, TYPE_TIMESYNC_RESPONSE))
+    out += struct.pack("<III", device_tick & 0xFFFFFFFF,
+                       device_ms & 0xFFFFFFFF, host_ms_echo & 0xFFFFFFFF)
+    return _finish(out, proto)
+
+
 # ---------------------------------------------------------------------------
 # 流式解码（不假设一次 read 等于一条记录）
 # ---------------------------------------------------------------------------
@@ -628,6 +757,91 @@ class StreamDecoder:
                     },
                 )
 
+            if type_ in (TYPE_ERR_EVENT, TYPE_ERR_ACK):
+                total = ERR_EVENT_WIRE_LEN + crc_len
+                if len(buf) < total:
+                    return None
+                if not self._check_crc(total):
+                    self._resync()
+                    return False
+                event, bus_state, tec, rec = buf[2], buf[3], buf[4], buf[5]
+                timestamp = struct.unpack_from("<I", buf, 6)[0]
+                return self._fixed(
+                    "error_event" if type_ == TYPE_ERR_EVENT else "error_ack",
+                    total,
+                    {
+                        "event": event,
+                        "event_name": ERR_EVENT_NAMES.get(event, "unknown"),
+                        "bus_state": bus_state,
+                        "bus_state_name": BUS_STATE_NAMES.get(
+                            bus_state, "unknown"
+                        ),
+                        "tec": tec,
+                        "rec": rec,
+                        "timestamp": timestamp,
+                    },
+                )
+
+            if type_ == TYPE_BUS_STATS_QUERY:
+                return self._fixed("bus_stats_query", 2 + crc_len, {})
+
+            if type_ == TYPE_BUS_STATS_RESPONSE:
+                total = BUS_STATS_WIRE_LEN + crc_len
+                if len(buf) < total:
+                    return None
+                if not self._check_crc(total):
+                    self._resync()
+                    return False
+                bus_state, tec, rec, reserved = (
+                    buf[2], buf[3], buf[4], buf[5]
+                )
+                if reserved != 0:
+                    self._resync()
+                    return False
+                values = struct.unpack_from("<14I", buf, 6)
+                stats = {
+                    "bus_state": bus_state,
+                    "bus_state_name": BUS_STATE_NAMES.get(
+                        bus_state, "unknown"
+                    ),
+                    "tec": tec,
+                    "rec": rec,
+                }
+                stats.update(zip(BUS_STATS_KEYS, values))
+                return self._fixed("bus_stats", total, {"stats": stats})
+
+            if type_ == TYPE_TIMESYNC:
+                total = TIMESYNC_REQUEST_WIRE_LEN + crc_len
+                if len(buf) < total:
+                    return None
+                if not self._check_crc(total):
+                    self._resync()
+                    return False
+                host_ms = struct.unpack_from("<I", buf, 2)[0]
+                return self._fixed(
+                    "timesync_request", total, {"host_ms": host_ms}
+                )
+
+            if type_ == TYPE_TIMESYNC_RESPONSE:
+                total = TIMESYNC_RESPONSE_WIRE_LEN + crc_len
+                if len(buf) < total:
+                    return None
+                if not self._check_crc(total):
+                    self._resync()
+                    return False
+                device_tick, device_ms, host_ms_echo = struct.unpack_from(
+                    "<III", buf, 2
+                )
+                return self._fixed(
+                    "timesync",
+                    total,
+                    {
+                        "device_tick": device_tick,
+                        "device_ms": device_ms,
+                        "host_ms_echo": host_ms_echo,
+                    },
+                )
+
             if type_ in (TYPE_TX_BATCH, TYPE_RX_REPORT):
                 parsed = self._parse_batch(type_)
                 if parsed is False:
@@ -753,6 +967,23 @@ def ascii_command(ser: Any, command: str, timeout: float = 0.5) -> bytes:
     return bytes(data)
 
 
+def estimate_offset_ms(t0_ms: float, t3_ms: float, device_ms: int,
+                       host_ms_echo: int) -> Tuple[float, float]:
+    """NTP 风格单向偏移估算。
+
+    返回 (offset_ms, rtt_ms)，offset = device_clock - host_clock。
+    设备在收到请求后只采样一次（t1 ≈ t2 = device_ms），因此：
+        offset = device_ms - (t0 + t3) / 2
+        rtt    = t3 - t0
+    host_ms_echo 只用于确认响应属于本次请求；时序计算仍用本地 t0/t3，
+    避免 32 位毫秒回绕影响。
+    """
+    _ = host_ms_echo
+    rtt = max(0.0, float(t3_ms) - float(t0_ms))
+    host_mid = (float(t0_ms) + float(t3_ms)) / 2.0
+    return float(device_ms) - host_mid, rtt
+
+
 class JuxiCanfd:
     """一条已打开的串口上的批量模式会话。"""
 
@@ -830,6 +1061,58 @@ class JuxiCanfd:
         if rec is None:
             raise ProtocolError("统计查询超时（未收到 0x83 响应）")
         return rec
+
+    def query_bus_stats(self,
+                        timeout: Optional[float] = None) -> Dict[str, Any]:
+        """0x08 / 0x88：TEC/REC/bus_state + 错误分类计数。"""
+        self.ser.write(encode_bus_stats_query(self.proto))
+        rec = self.wait_for(
+            lambda r: r["type"] in ("bus_stats", "error"), timeout
+        )
+        if rec is None:
+            raise ProtocolError("总线统计查询超时（未收到 0x88 响应）")
+        if rec["type"] == "error":
+            raise ProtocolError(
+                f"总线统计查询失败: {rec['name']} (code {rec['code']})"
+            )
+        return rec
+
+    def timesync(self, host_ms: Optional[int] = None,
+                 timeout: Optional[float] = None) -> Dict[str, Any]:
+        """0x09 / 0x89：一次 NTP 风格时间同步采样。
+
+        返回 dict 同时包含设备原始字段和本地估算的 offset_ms/rtt_ms。
+        offset_ms = device_ms - host_monotonic_ms；正数表示设备时钟更超前。
+        """
+        if host_ms is None:
+            host_ms = int(time.monotonic() * 1000.0) & 0xFFFFFFFF
+        t0_ms = time.monotonic() * 1000.0
+        self.ser.write(encode_timesync_request(host_ms, self.proto))
+        rec = self.wait_for(
+            lambda r: r["type"] in ("timesync", "error"), timeout
+        )
+        t3_ms = time.monotonic() * 1000.0
+        if rec is None:
+            raise ProtocolError("时间同步超时（未收到 0x89 响应）")
+        if rec["type"] == "error":
+            raise ProtocolError(
+                f"时间同步失败: {rec['name']} (code {rec['code']})"
+            )
+        offset_ms, rtt_ms = estimate_offset_ms(
+            t0_ms, t3_ms, rec["device_ms"], rec["host_ms_echo"]
+        )
+        sample = dict(rec)
+        sample.update(
+            {
+                "host_ms": host_ms,
+                "t0_ms": t0_ms,
+                "t3_ms": t3_ms,
+                "offset_ms": offset_ms,
+                "rtt_ms": rtt_ms,
+                "echo_mismatch": rec["host_ms_echo"] != host_ms,
+            }
+        )
+        return sample
 
     def autobaud(self, timeout_ms: int = 100,
                  timeout: Optional[float] = None) -> Dict[str, Any]:
@@ -934,7 +1217,8 @@ class FrameRecorder:
     """
 
     def __init__(self, path: str, nominal_bps: int,
-                 interface: str = "can0") -> None:
+                 interface: str = "can0",
+                 trigger_column: bool = False) -> None:
         if nominal_bps <= 0:
             raise ProtocolError("记录时间戳需要正的标称波特率")
         lower = path.lower()
@@ -944,14 +1228,16 @@ class FrameRecorder:
         self.nominal_bps = nominal_bps
         self.interface = interface
         self.is_csv = lower.endswith(".csv")
+        self.trigger_column = trigger_column and self.is_csv
         self.last_raw: Optional[int] = None
         self.ext_ticks = 0
         self.handle = open(path, "w", encoding="utf-8", newline="")
         if self.is_csv:
             self.writer = csv.writer(self.handle)
-            self.writer.writerow(
-                ("timestamp_s", "id", "ext", "fd", "brs", "dlc", "data")
-            )
+            header = ["timestamp_s", "id", "ext", "fd", "brs", "dlc", "data"]
+            if self.trigger_column:
+                header.append("trigger")
+            self.writer.writerow(tuple(header))
         else:
             self.writer = None
 
@@ -966,7 +1252,7 @@ class FrameRecorder:
         self.last_raw = raw
         return self.ext_ticks / float(self.nominal_bps)
 
-    def write(self, frame: Frame) -> None:
+    def write(self, frame: Frame, trigger: bool = False) -> None:
         seconds = self._seconds(frame.timestamp)
         dlc = frame.dlc
         if dlc is None:
@@ -974,17 +1260,18 @@ class FrameRecorder:
 
         if self.is_csv:
             assert self.writer is not None
-            self.writer.writerow(
-                (
-                    f"{seconds:.6f}",
-                    f"0x{frame.id:X}",
-                    int(frame.ext),
-                    int(frame.fd),
-                    int(frame.brs),
-                    dlc,
-                    frame.data.hex().upper(),
-                )
-            )
+            row = [
+                f"{seconds:.6f}",
+                f"0x{frame.id:X}",
+                int(frame.ext),
+                int(frame.fd),
+                int(frame.brs),
+                dlc,
+                frame.data.hex().upper(),
+            ]
+            if self.trigger_column:
+                row.append(int(trigger))
+            self.writer.writerow(tuple(row))
             return
 
         # candump -L 风格：标准 ID 3 位、扩展 8 位；FD 用 "##<flags><data>"，
@@ -1003,7 +1290,13 @@ class FrameRecorder:
                 f"({seconds:.6f}) {self.interface} "
                 f"{id_text}#{frame.data.hex().upper()}"
             )
+        if trigger:
+            self.handle.write(f"# TRIGGER {line}\n")
         self.handle.write(line + "\n")
+
+    def write_comment(self, text: str) -> None:
+        """写入一行注释；CSV 与 ASC 都以 '#' 开头，便于人工/工具忽略。"""
+        self.handle.write(f"# {text}\n")
 
     def close(self) -> None:
         if not self.handle.closed:
@@ -1014,6 +1307,148 @@ class FrameRecorder:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
+
+
+class TriggerRecorder:
+    """触发录制：pre 帧环形缓冲 + 触发点标注 + post 帧计数。
+
+    触发前只把帧留在内存 deque 中；触发时才创建输出文件并先写 pre 帧。
+    post 帧在触发后到达时立即写入，收满 post 帧即关闭文件。若一直未触发，
+    不创建文件。CSV 增加 `trigger` 列（触发帧为 1）；错误/BUS-OFF 触发时
+    写一行 `# TRIGGER ...` 注释。
+    """
+
+    def __init__(self, path: str, nominal_bps: int, trigger_on: str,
+                 trigger_id: Optional[int] = None,
+                 trigger_mask: Optional[int] = None,
+                 pre: int = 0, post: int = 0) -> None:
+        if trigger_on not in ("id", "error", "busoff"):
+            raise ProtocolError(f"未知触发条件: {trigger_on}")
+        if trigger_on == "id" and trigger_id is None:
+            raise ProtocolError("--trigger-on id 需要 --trigger-id")
+        if trigger_mask is None and trigger_id is not None:
+            trigger_mask = 0x7FF if trigger_id <= 0x7FF else 0x1FFFFFFF
+        self.path = path
+        self.nominal_bps = nominal_bps
+        self.trigger_on = trigger_on
+        self.trigger_id = trigger_id
+        self.trigger_mask = trigger_mask
+        self.pre_limit = max(0, pre)
+        self.post_limit = max(0, post)
+        self.post_remaining = self.post_limit
+        self.pre_frames: Deque[Frame] = deque()
+        self.recorder: Optional[FrameRecorder] = None
+        self.triggered = False
+        self.done = False
+        self.trigger_reason = ""
+        self.trigger_ts_ms: Optional[int] = None
+        self.frames_written = 0
+        self.post_frames_written = 0
+
+    def _open(self) -> None:
+        self.recorder = FrameRecorder(
+            self.path, self.nominal_bps, trigger_column=True
+        )
+
+    def _write(self, frame: Frame, trigger: bool = False) -> None:
+        assert self.recorder is not None
+        self.recorder.write(frame, trigger=trigger)
+        self.frames_written += 1
+
+    def _remember(self, frame: Frame) -> None:
+        if self.pre_limit <= 0:
+            return
+        self.pre_frames.append(frame)
+        while len(self.pre_frames) > self.pre_limit:
+            self.pre_frames.popleft()
+
+    def _id_matches(self, frame: Frame) -> bool:
+        assert self.trigger_id is not None
+        assert self.trigger_mask is not None
+        return (frame.id & self.trigger_mask) == (
+            self.trigger_id & self.trigger_mask
+        )
+
+    def _flush_pre(self) -> None:
+        for frame in self.pre_frames:
+            self._write(frame)
+        self.pre_frames.clear()
+
+    def _trigger_frame(self, frame: Frame) -> None:
+        self.triggered = True
+        self.trigger_reason = f"id=0x{frame.id:X}"
+        self._open()
+        self._flush_pre()
+        self._write(frame, trigger=True)
+        if self.post_limit <= 0:
+            self._finish()
+
+    def _trigger_error(self, record: Dict[str, Any]) -> None:
+        self.triggered = True
+        self.trigger_reason = f"error:{record['event_name']}"
+        self.trigger_ts_ms = int(record["timestamp"])
+        self._open()
+        self._flush_pre()
+        assert self.recorder is not None
+        self.recorder.write_comment(
+            "TRIGGER "
+            f"reason={self.trigger_reason} "
+            f"bus_state={record['bus_state_name']} "
+            f"tec={record['tec']} rec={record['rec']} "
+            f"ts_ms={record['timestamp']}"
+        )
+        if self.post_limit <= 0:
+            self._finish()
+
+    def _write_post(self, frame: Frame) -> None:
+        self._write(frame)
+        self.post_frames_written += 1
+        self.post_remaining -= 1
+        if self.post_remaining <= 0:
+            self._finish()
+
+    def _finish(self) -> None:
+        if self.recorder is not None:
+            self.recorder.close()
+        self.done = True
+
+    def handle_record(self, record: Dict[str, Any]) -> None:
+        if self.done:
+            return
+
+        kind = record["type"]
+        if kind == "rx":
+            for frame in record["frames"]:
+                if self.done:
+                    break
+                if self.triggered:
+                    self._write_post(frame)
+                elif self.trigger_on == "id" and self._id_matches(frame):
+                    self._trigger_frame(frame)
+                else:
+                    self._remember(frame)
+            return
+
+        if kind == "error_event" and not self.triggered:
+            name = record["event_name"]
+            if self.trigger_on == "error" or (
+                self.trigger_on == "busoff" and name == "bus_off"
+            ):
+                self._trigger_error(record)
+
+    def close(self) -> None:
+        if self.recorder is not None and not self.recorder.handle.closed:
+            self.recorder.close()
+        self.done = True
+
+    def summary(self) -> Dict[str, Any]:
+        return {
+            "triggered": self.triggered,
+            "reason": self.trigger_reason,
+            "frames_written": self.frames_written,
+            "post_frames_written": self.post_frames_written,
+            "path": self.path,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -1073,6 +1508,31 @@ def parse_filter_spec(spec: str, extended: bool) -> Tuple[int, int]:
             f"0..0x{limit:X}"
         )
     return filter_id, mask
+
+
+def parse_trigger_spec(spec: str) -> Tuple[int, int]:
+    """解析触发 ID[:MASK]（十六进制）。
+
+    未给 MASK 时按 ID 宽度选择全 1 掩码；给定 MASK 时按
+    `(frame.id & mask) == (trigger_id & mask)` 匹配。
+    """
+    if ":" in spec:
+        id_text, mask_text = spec.split(":", 1)
+    else:
+        id_text, mask_text = spec, None
+    try:
+        trigger_id = int(id_text, 16)
+        mask = (int(mask_text, 16) if mask_text is not None else None)
+    except ValueError:
+        raise ProtocolError(f"触发 ID 不是十六进制: {spec!r}") from None
+
+    if trigger_id < 0 or trigger_id > 0x1FFFFFFF:
+        raise ProtocolError("触发 ID 必须在 0..0x1FFFFFFF")
+    if mask is None:
+        mask = 0x7FF if trigger_id <= 0x7FF else 0x1FFFFFFF
+    if mask < 0 or mask > 0x1FFFFFFF:
+        raise ProtocolError("触发 MASK 必须在 0..0x1FFFFFFF")
+    return trigger_id, mask
 
 
 def _parse_json_frame(obj: Dict[str, Any]) -> Frame:
@@ -1233,6 +1693,36 @@ def format_record(record: Dict[str, Any], show_hex: bool = False,
             f"ext=0x{record['ext_id']:X}:0x{record['ext_mask']:X}{suffix}"
         )
 
+    if kind in ("error_event", "error_ack"):
+        label = "ERR-EVT" if kind == "error_event" else "ERR-ACK"
+        return (
+            f"{label} type={record['event_name']} "
+            f"bus_state={record['bus_state_name']} "
+            f"tec={record['tec']} rec={record['rec']} "
+            f"ts_ms={record['timestamp']}{suffix}"
+        )
+
+    if kind == "bus_stats":
+        stats = record["stats"]
+        fields = " ".join(f"{key}={stats[key]}" for key in BUS_STATS_KEYS)
+        return (
+            f"BUS-STATS state={stats['bus_state_name']} "
+            f"tec={stats['tec']} rec={stats['rec']} {fields}{suffix}"
+        )
+
+    if kind == "bus_stats_query":
+        return f"BUS-STATS-QUERY{suffix}"
+
+    if kind == "timesync":
+        return (
+            f"TIMESYNC device_tick={record['device_tick']} "
+            f"device_ms={record['device_ms']} "
+            f"host_ms_echo={record['host_ms_echo']}{suffix}"
+        )
+
+    if kind == "timesync_request":
+        return f"TIMESYNC-REQ host_ms={record['host_ms']}{suffix}"
+
     return f"UNKNOWN {record}{suffix}"
 
 
@@ -1301,6 +1791,26 @@ class LoopbackDevice:
             "rx_fifo_lost": 0,
             "bus_off_count": 0,
         }
+        self.bus_stats = {
+            "bus_state": 0,
+            "tec": 0,
+            "rec": 0,
+            "tx_frames": 0,
+            "rx_frames": 0,
+            "err_warning": 0,
+            "err_passive": 0,
+            "err_bus_off": 0,
+            "err_proto_arb": 0,
+            "err_proto_data": 0,
+            "err_ack": 0,
+            "err_crc": 0,
+            "err_stuff": 0,
+            "err_form": 0,
+            "err_bit": 0,
+            "err_other": 0,
+            "err_drop": 0,
+        }
+        self.error_acks = 0
 
     def emit_rx(self, frame: Frame) -> bytes:
         """把一帧 RX 追加到设备输出（self-test 可调用）。"""
@@ -1412,6 +1922,14 @@ class LoopbackDevice:
                     rec["std_id"], rec["std_mask"], rec["ext_id"],
                     rec["ext_mask"], self.proto,
                 )
+            elif kind == "bus_stats_query":
+                out += encode_bus_stats(self.bus_stats, self.proto)
+            elif kind == "timesync_request":
+                out += encode_timesync_response(
+                    0x12345678, 5000, rec["host_ms"], self.proto
+                )
+            elif kind == "error_ack":
+                self.error_acks += 1
             elif kind == "error":
                 out += encode_error(rec["code"], self.proto)
         return bytes(out)
@@ -1544,6 +2062,74 @@ def _roundtrip_tests(check, proto: int) -> None:
         check(records[6]["rate_code"] == 6, f"v{proto} autobaud rate")
         check(records[7]["std_id"] == 0x123, f"v{proto} filter ack")
 
+    # Phase 4: error event / bus stats / time sync records
+    records = StreamDecoder(proto).feed(
+        encode_error_event(11, 3, 255, 0, 123456, proto)
+    )
+    check(len(records) == 1 and records[0]["type"] == "error_event",
+          f"v{proto} error event decoded")
+    if records:
+        check(records[0]["event_name"] == "bus_off"
+              and records[0]["bus_state_name"] == "off"
+              and records[0]["tec"] == 255
+              and records[0]["timestamp"] == 123456,
+              f"v{proto} error event fields")
+
+    records = StreamDecoder(proto).feed(
+        encode_error_ack(5, 2, 100, 3, 999, proto)
+    )
+    check(len(records) == 1 and records[0]["type"] == "error_ack",
+          f"v{proto} error ack decoded")
+
+    bus_stats = {
+        "bus_state": 2,
+        "tec": 128,
+        "rec": 64,
+    }
+    bus_stats.update({key: index + 1 for index, key in
+                      enumerate(BUS_STATS_KEYS)})
+    records = StreamDecoder(proto).feed(encode_bus_stats(bus_stats, proto))
+    check(len(records) == 1 and records[0]["type"] == "bus_stats",
+          f"v{proto} bus stats decoded")
+    if records:
+        stats = records[0]["stats"]
+        check(stats["bus_state_name"] == "passive"
+              and stats["tec"] == 128 and stats["rec"] == 64
+              and stats["err_drop"] == len(BUS_STATS_KEYS),
+              f"v{proto} bus stats fields")
+
+    records = StreamDecoder(proto).feed(encode_bus_stats_query(proto))
+    check(len(records) == 1 and records[0]["type"] == "bus_stats_query",
+          f"v{proto} bus stats query decoded")
+
+    host_ms = 0x11223344
+    records = StreamDecoder(proto).feed(
+        encode_timesync_request(host_ms, proto)
+    )
+    check(len(records) == 1 and records[0]["type"] == "timesync_request"
+          and records[0]["host_ms"] == host_ms,
+          f"v{proto} timesync request decoded")
+
+    records = StreamDecoder(proto).feed(
+        encode_timesync_response(0xDEADBEEF, 5000, host_ms, proto)
+    )
+    check(len(records) == 1 and records[0]["type"] == "timesync",
+          f"v{proto} timesync response decoded")
+    if records:
+        check(records[0]["device_tick"] == 0xDEADBEEF
+              and records[0]["device_ms"] == 5000
+              and records[0]["host_ms_echo"] == host_ms,
+              f"v{proto} timesync response fields")
+
+    if proto == PROTO_V2:
+        corrupted = bytearray(encode_bus_stats(bus_stats, proto))
+        corrupted[10] ^= 0x01
+        decoder = StreamDecoder(PROTO_V2)
+        records = decoder.feed(bytes(corrupted) + encode_stats_query(PROTO_V2))
+        check(decoder.crc_errors >= 1, "v2 new-record CRC error counted")
+        check(any(r["type"] == "stats_query" for r in records),
+              "v2 new-record CRC resync")
+
     # 畸形 count / 未知 type 能恢复
     decoder = StreamDecoder(proto)
     bad = bytes((MAGIC, TYPE_TX_BATCH, 0xFF)) + wire
@@ -1598,6 +2184,104 @@ def test_recorder(check) -> None:
               f"ASC RTR line, got {lines[2]!r}")
 
 
+def test_trigger_recorder(check) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        csv_path = os.path.join(tmp, "trig.csv")
+        trig = TriggerRecorder(
+            csv_path, 500000, "id",
+            trigger_id=0x123, trigger_mask=0x7FF, pre=2, post=1,
+        )
+        feed = [
+            Frame(0x100, b"\x00", timestamp=100000),
+            Frame(0x101, b"\x01", timestamp=200000),
+            Frame(0x102, b"\x02", timestamp=300000),
+            Frame(0x123, b"\x03", timestamp=400000),
+            Frame(0x124, b"\x04", timestamp=500000),
+        ]
+        for frame in feed:
+            trig.handle_record({"type": "rx", "frames": [frame]})
+        check(trig.done and trig.triggered, "trigger recorder fires on id")
+        trig.close()
+
+        with open(csv_path, "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        check(lines[0] == "timestamp_s,id,ext,fd,brs,dlc,data,trigger",
+              f"trigger CSV header, got {lines[0]!r}")
+        check(len(lines) == 5, f"trigger CSV rows, got {len(lines)}")
+        check("0x101" in lines[1] and lines[1].endswith(",0"),
+              f"trigger pre frame 1, got {lines[1]!r}")
+        check("0x102" in lines[2] and lines[2].endswith(",0"),
+              f"trigger pre frame 2, got {lines[2]!r}")
+        check("0x123" in lines[3] and lines[3].endswith(",1"),
+              f"trigger frame marked, got {lines[3]!r}")
+        check("0x124" in lines[4] and lines[4].endswith(",0"),
+              f"trigger post frame, got {lines[4]!r}")
+
+        # BUS-OFF 触发：pre 帧 + 注释行 + post 帧
+        err_path = os.path.join(tmp, "busoff.csv")
+        err_trig = TriggerRecorder(
+            err_path, 500000, "busoff", pre=1, post=1,
+        )
+        err_trig.handle_record(
+            {"type": "rx", "frames": [Frame(0x200, b"\xAA", timestamp=1)]}
+        )
+        err_trig.handle_record(
+            {
+                "type": "error_event",
+                "event": 11,
+                "event_name": "bus_off",
+                "bus_state": 3,
+                "bus_state_name": "off",
+                "tec": 255,
+                "rec": 0,
+                "timestamp": 12345,
+            }
+        )
+        err_trig.handle_record(
+            {"type": "rx", "frames": [Frame(0x201, b"\xBB", timestamp=2)]}
+        )
+        check(err_trig.done and err_trig.triggered,
+              "trigger recorder fires on busoff")
+        err_trig.close()
+        with open(err_path, "r", encoding="utf-8") as handle:
+            err_lines = handle.read().splitlines()
+        check(any(line.startswith("# TRIGGER") for line in err_lines),
+              "busoff trigger comment present")
+        check(any("0x200" in line for line in err_lines),
+              "busoff pre frame present")
+        check(any("0x201" in line for line in err_lines),
+              "busoff post frame present")
+
+        # 任意错误事件触发（不限于 BUS-OFF）
+        any_path = os.path.join(tmp, "any_error.csv")
+        any_trig = TriggerRecorder(any_path, 500000, "error", post=0)
+        any_trig.handle_record(
+            {
+                "type": "error_event",
+                "event": 9,
+                "event_name": "error_warning",
+                "bus_state": 1,
+                "bus_state_name": "warning",
+                "tec": 96,
+                "rec": 0,
+                "timestamp": 777,
+            }
+        )
+        check(any_trig.done and any_trig.triggered,
+              "trigger recorder fires on any error")
+        any_trig.close()
+
+        # 未触发时不创建文件
+        idle_path = os.path.join(tmp, "idle.csv")
+        idle = TriggerRecorder(idle_path, 500000, "busoff", pre=1, post=0)
+        idle.handle_record(
+            {"type": "rx", "frames": [Frame(0x300, b"", timestamp=1)]}
+        )
+        idle.close()
+        check(not os.path.exists(idle_path),
+              "trigger file only created after firing")
+
+
 def self_test() -> int:
     failures = 0
 
@@ -1615,6 +2299,37 @@ def self_test() -> int:
     _roundtrip_tests(check, PROTO_V1)
     _roundtrip_tests(check, PROTO_V2)
     test_recorder(check)
+    test_trigger_recorder(check)
+
+    # NTP 风格偏移估算
+    offset, rtt = estimate_offset_ms(1000.0, 1100.0, 5000, 1000)
+    check(abs(offset - 3950.0) < 1e-9, f"offset estimate, got {offset}")
+    check(abs(rtt - 100.0) < 1e-9, f"rtt estimate, got {rtt}")
+
+    # 新记录的展示格式
+    rec = StreamDecoder(PROTO_V2).feed(
+        encode_error_event(5, 2, 100, 3, 999, PROTO_V2)
+    )[0]
+    check("ERR-EVT" in format_record(rec)
+          and "type=ack" in format_record(rec),
+          f"error event display, got {format_record(rec)!r}")
+    bus_rec = StreamDecoder(PROTO_V2).feed(
+        encode_bus_stats({"bus_state": 1, "tec": 96, "rec": 0}, PROTO_V2)
+    )[0]
+    check("BUS-STATS" in format_record(bus_rec)
+          and "state=warning" in format_record(bus_rec),
+          f"bus stats display, got {format_record(bus_rec)!r}")
+    sync_rec = StreamDecoder(PROTO_V2).feed(
+        encode_timesync_response(1, 2, 3, PROTO_V2)
+    )[0]
+    check("TIMESYNC" in format_record(sync_rec),
+          f"timesync display, got {format_record(sync_rec)!r}")
+
+    # 触发 ID 解析
+    check(parse_trigger_spec("123") == (0x123, 0x7FF),
+          "trigger spec std default mask")
+    check(parse_trigger_spec("1ABCDE00:1FFFFFFF")
+          == (0x1ABCDE00, 0x1FFFFFFF), "trigger spec ext mask")
 
     # 自动波特率 / 过滤器编解码
     req = encode_autobaud_request(100, PROTO_V2)
@@ -1653,6 +2368,17 @@ def self_test() -> int:
         auto = link.autobaud(100)
         check(auto["rate_code"] == 6 and auto["detected"] == 10,
               f"v{proto} loopback autobaud")
+
+        bus = link.query_bus_stats()
+        check(bus["stats"]["bus_state_name"] == "active"
+              and bus["stats"]["tx_frames"] == 0,
+              f"v{proto} loopback bus stats")
+        sync = link.timesync()
+        check(sync["device_tick"] == 0x12345678
+              and sync["device_ms"] == 5000
+              and sync["host_ms_echo"] == sync["host_ms"],
+              f"v{proto} loopback timesync")
+        check(sync["rtt_ms"] >= 0.0, f"v{proto} loopback timesync rtt")
 
         link.exit()
         check(device.bulk is False, f"v{proto} loopback exited bulk")
@@ -1719,11 +2445,13 @@ def _print_records(records: Iterable[Dict[str, Any]], show_hex: bool,
 def _listen_and_print(link: JuxiCanfd, seconds: float,
                       max_frames: Optional[int],
                       recorder: Optional[FrameRecorder], show_hex: bool,
-                      nominal_bitrate: int) -> int:
+                      nominal_bitrate: int,
+                      trigger: Optional[TriggerRecorder] = None) -> int:
     """接收并打印；seconds <= 0 且 max_frames 为 None 时不监听。
 
     返回收到的 RX 帧数。max_frames 达到后退出（可能在同一记录内多收几帧，
-    当前设备 count=1，因此最多 1 帧）。
+    当前设备 count=1，因此最多 1 帧）。trigger 非空时由 TriggerRecorder
+    决定何时停止（收满 post 帧）。
     """
     deadline = time.monotonic() + seconds if seconds > 0 else None
     seen = 0
@@ -1735,9 +2463,13 @@ def _listen_and_print(link: JuxiCanfd, seconds: float,
         records = link.read_records(0.05)
         for record in records:
             print(format_record(record, show_hex, nominal_bitrate))
+            if trigger is not None:
+                trigger.handle_record(record)
+                if trigger.done:
+                    return seen
             if record["type"] == "rx":
-                for frame in record["frames"]:
-                    if recorder is not None:
+                if recorder is not None:
+                    for frame in record["frames"]:
                         recorder.write(frame)
                 seen += len(record["frames"])
 
@@ -1784,6 +2516,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", metavar="JSON|@FILE",
                         help="发送 JSON 描述的帧（支持 FD/BRS/RTR/ESI/时间戳）")
     parser.add_argument("--stats", action="store_true", help="查询并打印统计")
+    parser.add_argument("--bus-stats", action="store_true",
+                        help="查询并打印 0x88 总线错误统计（TEC/REC/错误分类）")
+    parser.add_argument("--timesync", action="store_true",
+                        help="运行 3 次 0x09/0x89 时间同步，打印最小 RTT 的偏移")
     parser.add_argument("--listen", type=float, default=0.0, metavar="SECONDS",
                         help="接收并打印 SECONDS 秒")
     parser.add_argument("--wait", type=float, default=0.5, metavar="SECONDS",
@@ -1792,6 +2528,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="收到 N 帧 RX 后停止（未给 --listen 时一直等到 N 帧）")
     parser.add_argument("--record", metavar="PATH.csv|PATH.asc",
                         help="把 RX 帧带时间戳写入 CSV 或 candump 风格 ASC")
+
+    parser.add_argument("--trigger-id", metavar="ID[:MASK]",
+                        help="按 ID 触发录制；MASK 缺省为 ID 宽度的全 1 掩码")
+    parser.add_argument("--trigger-on", choices=("error", "busoff", "id"),
+                        help="触发条件：error=任意 0x07 错误事件，"
+                             "busoff=仅 BUS-OFF，id=匹配 --trigger-id")
+    parser.add_argument("--pre", type=int, default=0, metavar="N",
+                        help="触发前保留的 RX 帧数（内存环形缓冲，默认 0）")
+    parser.add_argument("--post", type=int, default=0, metavar="N",
+                        help="触发后继续记录的 RX 帧数（默认 0）")
 
     parser.add_argument("--filter-std", metavar="ID:MASK",
                         help="设置标准过滤器（进入批量后发送 0x06；需 OFF_BUS）")
@@ -1855,6 +2601,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.count is not None and args.count <= 0:
             parser.error("--count 必须为正数")
 
+        trigger_id = None
+        trigger_mask = None
+        trigger_on = args.trigger_on
+        if args.trigger_id:
+            trigger_id, trigger_mask = parse_trigger_spec(args.trigger_id)
+        if trigger_on is None and trigger_id is not None:
+            trigger_on = "id"
+        if trigger_on == "id" and trigger_id is None:
+            parser.error("--trigger-on id 需要 --trigger-id")
+        if trigger_on in ("error", "busoff") and trigger_id is not None:
+            parser.error("--trigger-on error/busoff 不能与 --trigger-id 同时使用")
+        if args.pre < 0 or args.post < 0:
+            parser.error("--pre/--post 不能为负数")
+        if (args.pre or args.post) and trigger_on is None:
+            parser.error("--pre/--post 需要 --trigger-on 或 --trigger-id")
+        if trigger_on is not None and not args.record:
+            parser.error("触发录制需要 --record")
+        if (trigger_on is not None and args.listen <= 0
+                and args.count is None):
+            parser.error("触发录制需要 --listen 或 --count 限定等待时间")
+
         nominal_bps = args.nominal_bitrate
         if nominal_bps <= 0 and args.bitrate is not None:
             if 0 <= args.bitrate < len(SLCAN_BITRATE_BPS):
@@ -1888,6 +2655,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     ser = open_serial(args.port, args.baud)
     recorder: Optional[FrameRecorder] = None
+    trigger: Optional[TriggerRecorder] = None
     link: Optional[JuxiCanfd] = None
     try:
         if args.exit:
@@ -1965,11 +2733,47 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.stats:
             _print_records([link.query_stats()], args.hex, args.nominal_bitrate)
 
+        if args.bus_stats:
+            _print_records([link.query_bus_stats()], args.hex,
+                           args.nominal_bitrate)
+
+        if args.timesync:
+            samples = []
+            for index in range(3):
+                sample = link.timesync()
+                samples.append(sample)
+                if sample["echo_mismatch"]:
+                    print(
+                        "WARN: 时间同步回显不匹配（可能有旧响应）",
+                        file=sys.stderr,
+                    )
+                print(
+                    f"TIMESYNC sample={index + 1} "
+                    f"rtt_ms={sample['rtt_ms']:.3f} "
+                    f"offset_ms={sample['offset_ms']:.3f} "
+                    f"device_tick={sample['device_tick']} "
+                    f"device_ms={sample['device_ms']}"
+                )
+            best = min(samples, key=lambda item: item["rtt_ms"])
+            print(
+                f"TIMESYNC offset_ms={best['offset_ms']:.3f} "
+                f"rtt_ms={best['rtt_ms']:.3f} (best of 3)"
+            )
+
         if args.record:
-            recorder = FrameRecorder(args.record, nominal_bps)
+            if trigger_on is not None:
+                trigger = TriggerRecorder(
+                    args.record, nominal_bps, trigger_on,
+                    trigger_id=trigger_id, trigger_mask=trigger_mask,
+                    pre=args.pre, post=args.post,
+                )
+            else:
+                recorder = FrameRecorder(args.record, nominal_bps)
 
         listen = args.listen
-        if listen <= 0 and frames and not args.stats and args.count is None:
+        if (listen <= 0 and frames and not args.stats and not args.bus_stats
+                and not args.timesync and args.count is None
+                and trigger_on is None):
             listen = args.wait
         if listen > 0 or args.count is not None:
             _listen_and_print(
@@ -1979,7 +2783,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 recorder,
                 args.hex,
                 args.nominal_bitrate,
+                trigger,
             )
+
+        if trigger is not None:
+            if trigger.triggered:
+                print(
+                    f"TRIGGER recorded reason={trigger.trigger_reason} "
+                    f"frames={trigger.frames_written} "
+                    f"post={trigger.post_frames_written} "
+                    f"path={trigger.path}"
+                )
+            else:
+                print(
+                    "WARN: 触发条件未发生，未写入记录文件",
+                    file=sys.stderr,
+                )
 
         if not args.keep:
             link.exit()
@@ -1994,6 +2813,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     finally:
         if recorder is not None:
             recorder.close()
+        if trigger is not None:
+            trigger.close()
         ser.close()
 
 

@@ -110,6 +110,17 @@ extern "C"
     /* 统计快照：字段语义见 slcan_bin.h / docs/06 §3.4。 */
     void can_get_stats(slcan_bin_stats_t *stats);
 
+    /*
+     * [Phase 4] 总线错误统计与时间同步。
+     * can_get_bus_stats()：TEC/REC/bus_state 在 ON_BUS 时读硬件；
+     * OFF_BUS 时 bus_state = UNKNOWN、TEC/REC = 0，累计计数仍然返回。
+     * can_get_device_tick()：扩展后的 FDCAN 硬件时间戳；OFF_BUS 时返回 0。
+     * can_get_device_ms()：HAL_GetTick()。
+     */
+    void can_get_bus_stats(slcan_bin_bus_stats_t *stats);
+    uint32_t can_get_device_tick(void);
+    uint32_t can_get_device_ms(void);
+
     /* 记录一次 TX 丢帧（池耗尽等无法进入 can_tx() 的路径）。 */
     void can_note_tx_drop(void);
 
