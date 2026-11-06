@@ -43,12 +43,19 @@ typedef struct
 {
   uint8_t data[SLCAN_MTU]; // Data buffer
   uint8_t len;
+  // [Phase 17] 入队时的 USB 会话代际。CDC_DeInit_FS() 每次断链/重枚举
+  // 递增 usb_session_generation；消费者只发送/解析等于当前代际的消息。
+  uint8_t gen;
 } usb_tx_msg_buf_t;
 
 typedef struct
 {
   uint8_t *buf; // Data buffer
-  uint32_t len;
+  // [Phase 17] len 仍 <= CDC_DATA_FS_MAX_PACKET_SIZE(64)，改为 uint16 后
+  // 与 uint8_t gen 一起仍占 8 B（指针 4 + len 2 + gen 1 + 对齐 1），
+  // 不增加队列的 heap 占用。
+  uint16_t len;
+  uint8_t gen;
 } usb_rx_msg_buf_t;
 
 QueueHandle_t usb_tx_Queue;
@@ -102,6 +109,28 @@ static volatile uint32_t usb_tx_drop_bytes = 0U;
  * 因此“读-清”不会丢掉新到达的 DeInit 事件。 */
 static volatile uint8_t usb_rx_reset_pending = 0U;
 static volatile uint8_t usb_tx_reset_pending = 0U;
+
+/* [Phase 17] USB 会话代际。CDC_DeInit_FS()（USB ISR，单写者）在每次
+ * 断链/重枚举时先递增本值，再置两个 pending 标志；任务侧读 pending 与
+ * 代际处在同一临界区（USB IRQ 优先级 5 可被屏蔽），因此“看到 pending”
+ * 一定看到新代际。所有入队项携带入队时的代际，消费者只处理等于当前
+ * 代际的项；旧代际项由任务上下文逐条归还消息池，重连后不再补发。
+ * 8 位读写在 Cortex-M4 上是原子的；只有 ISR 写，任务只读。 */
+static volatile uint8_t usb_session_generation = 0U;
+
+/* [Phase 17] usbtxTask 的 configured→unconfigured 边沿检测。主机暂停
+ * 读取时 dev_state 仍是 USBD_STATE_CONFIGURED，数据保留；只有真正的
+ * 断链/重枚举（含 dev_state 已改变但 DeInit pending 尚未到达的窗口）
+ * 才视为会话结束。仅由 usbtxTask 访问。 */
+static uint8_t usb_tx_was_configured = 0U;
+
+/* [Phase 17] 会话残留丢弃计数。只由对应队列的消费者任务更新（TX 由
+ * usbtxTask、RX 由 usbrxTask），通过 cdc_task_monitor() 暴露给调试器；
+ * 不进入协议、不置错误位。断链属于预期事件，不计入 ERR_USBTX_DROP。 */
+static volatile uint32_t usb_tx_session_drop_count = 0U;
+static volatile uint32_t usb_tx_session_drop_bytes = 0U;
+static volatile uint32_t usb_rx_session_drop_count = 0U;
+static volatile uint32_t usb_rx_session_drop_bytes = 0U;
 
 /* [Phase 16] P1-03: 提交 BUSY 时同一 tx_buf 的最长重试时间；超过后丢弃
  * 本缓冲（队列中的其它消息保持不动）。 */
@@ -350,6 +379,11 @@ static int8_t CDC_DeInit_FS(void)
   //   - usbrxTask 在任务上下文先退出批量模式，再复位解析状态；
   //   - usbtxTask 在任务上下文归还可能被在途传输占用的 tx 锁。
   // 断链/重枚举时在途传输的 TransmitCplt 不会再来，必须由任务侧恢复。
+  // [Phase 17] 先递增会话代际，再置 pending：任务侧在临界区内同时读取
+  // 两者，看到 pending 时必然看到新代际，drain 不会把旧消息误判为当前
+  // 会话（也不会在新代际尚未发布时把旧消息保留下来）。8 位读写在
+  // Cortex-M4 上原子；本函数是唯一写者。
+  usb_session_generation++;
   usb_rx_reset_pending = 1U;
   usb_tx_reset_pending = 1U;
 
@@ -459,7 +493,10 @@ static int8_t CDC_Receive_FS(uint8_t* Buf, uint32_t *Len)
   uint8_t *usb_rx_buf;
 
   usb_rx_msg_buf.buf = Buf;
-  usb_rx_msg_buf.len = Len[0];
+  usb_rx_msg_buf.len = (uint16_t)Len[0];
+  // [Phase 17] 本回调与 CDC_DeInit_FS() 同在 USB IRQ 上下文，二者不会
+  // 交错；这里读到的是本 OUT 包所属会话的代际。
+  usb_rx_msg_buf.gen = usb_session_generation;
   if (__get_IPSR() != 0U)
     xQueueSendToBackFromISR(usb_rx_Queue, &usb_rx_msg_buf, NULL);
   else
@@ -553,6 +590,32 @@ static int8_t CDC_TransmitCplt_FS(uint8_t *Buf, uint32_t *Len, uint8_t epnum)
 }
 
 /* USER CODE BEGIN PRIVATE_FUNCTIONS_IMPLEMENTATION */
+/* [Phase 17] 在任务/ISR 上下文原子读取“是否已配置 + 当前会话代际”。
+ * cdc_transmit() 用它拒绝断链/重枚举期间产生的新消息，并给消息打上
+ * 入队时所在会话的代际。临界区同时读取两个值，避免“读到 configured
+ * 之后 DeInit 递增代际、消息却被标记成新会话”的竞态。 */
+static uint8_t usb_session_snapshot(uint8_t *gen)
+{
+  uint8_t configured;
+
+  if (__get_IPSR() != 0U)
+  {
+    UBaseType_t isrm = taskENTER_CRITICAL_FROM_ISR();
+    configured = (hUsbDeviceFS.dev_state == USBD_STATE_CONFIGURED) ? 1U : 0U;
+    *gen = usb_session_generation;
+    taskEXIT_CRITICAL_FROM_ISR(isrm);
+  }
+  else
+  {
+    taskENTER_CRITICAL();
+    configured = (hUsbDeviceFS.dev_state == USBD_STATE_CONFIGURED) ? 1U : 0U;
+    *gen = usb_session_generation;
+    taskEXIT_CRITICAL();
+  }
+
+  return configured;
+}
+
 /* [Phase 16] P1-03: 任务上下文的限频错误记录。主机短暂暂停读取时，
  * usb_tx_lock_Semaphore 可能每 100 ms 超时一次；错误寄存器只需记录
  * 最近一次发生时间，不必每个超时都刷新。 */
@@ -604,6 +667,50 @@ static uint8_t usb_tx_submit(uint8_t *buf, uint32_t len)
   taskEXIT_CRITICAL();
 
   return result;
+}
+
+/*
+ * [Phase 17] 任务上下文：从队列头部逐条丢弃旧会话消息。
+ * - 只处理队首 gen != 当前代际 的项；遇到当前代际立即停止（FIFO 顺序）。
+ * - 队列中后部若还有旧代际项（生产者被抢占后才迟到入队），由消费者在
+ *   取出时逐条校验 gen 丢弃，绝不会被发送/解析。
+ * - TX 队列只有 usbtxTask 消费，RX 队列只有 usbrxTask 消费；两个 drain
+ *   各自只被对应任务调用，不存在两个任务并发 drain 同一队列或 double free。
+ * - 不能用 xQueueReset()：它只重置队列索引，不归还 osMemoryPool 块。
+ * - 重复断链/重复调用是幂等的：空队列不计数，已归还的块不会再次被取到。
+ */
+static void usb_tx_drain_stale(void)
+{
+  usb_tx_msg_buf_t *msg;
+
+  // 每轮重新读取当前代际：drain 期间可能发生第二次 DeInit/重连，不能
+  // 用进入函数时的快照，否则会把新会话消息误判为旧消息删除。
+  while ((xQueuePeek(usb_tx_Queue, &msg, 0) == pdPASS) &&
+         (msg->gen != usb_session_generation))
+  {
+    if (xQueueReceive(usb_tx_Queue, &msg, 0) != pdPASS)
+      break;
+
+    usb_tx_session_drop_count++;
+    usb_tx_session_drop_bytes += msg->len;
+    osMemoryPoolFree(usb_tx_msg_MemPool, msg);
+  }
+}
+
+static void usb_rx_drain_stale(void)
+{
+  usb_rx_msg_buf_t msg;
+
+  while ((xQueuePeek(usb_rx_Queue, &msg, 0) == pdPASS) &&
+         (msg.gen != usb_session_generation))
+  {
+    if (xQueueReceive(usb_rx_Queue, &msg, 0) != pdPASS)
+      break;
+
+    usb_rx_session_drop_count++;
+    usb_rx_session_drop_bytes += msg.len;
+    osMemoryPoolFree(usb_rx_msg_MemPool, msg.buf);
+  }
 }
 
 #if 0
@@ -664,22 +771,52 @@ void usbtxTask(void *argument)
 
   for (;;)
   {
-    // [Phase 16] P1-04: DeInit 只置位。断链/复位时在途传输的
-    // TransmitCplt 不会再来，锁计数需要由任务上下文归还。二值信号量
-    // 最大计数为 1，重复 release 不会累积，因此这里无条件归还一次。
-    if (usb_tx_reset_pending)
+    uint8_t configured;
+    uint8_t session_end;
+
+    // [Phase 16/17] 在同一个任务临界区内读取并清除 DeInit pending、
+    // 读取 dev_state 与当前会话代际。CDC_DeInit_FS() 先递增代际再置
+    // pending；USB IRQ 优先级 5 可被任务临界区屏蔽，因此这里不会读到
+    // “新 pending + 旧代际”的半更新状态。
+    //
+    // 会话结束 = DeInit pending，或 configured→unconfigured 边沿。
+    // 前者覆盖正常断链/重枚举；后者覆盖 dev_state 已改变但 DeInit 尚未
+    // 执行的窗口。主机暂停读取时 dev_state 始终是 CONFIGURED，不会触发
+    // 这里，队列数据保留。
+    taskENTER_CRITICAL();
     {
-      taskENTER_CRITICAL();
-      usb_tx_reset_pending = 0U;
-      taskEXIT_CRITICAL();
+      uint8_t reset = usb_tx_reset_pending;
+
+      configured = (hUsbDeviceFS.dev_state == USBD_STATE_CONFIGURED) ? 1U : 0U;
+      if (reset != 0U)
+        usb_tx_reset_pending = 0U;
+      session_end = (reset != 0U) ||
+                    ((usb_tx_was_configured != 0U) && (configured == 0U));
+      usb_tx_was_configured = configured;
+    }
+    taskEXIT_CRITICAL();
+
+    if (session_end != 0U)
+    {
+      // [Phase 16] 断链/复位时在途传输的 TransmitCplt 不会再来，锁计数
+      // 需要由任务上下文归还。二值信号量最大计数为 1，重复 release 不
+      // 累积；在途的 tx_buf 是 pvPortMalloc 缓冲，不属于消息池，不能
+      // 在这里释放。
       (void)osSemaphoreRelease(usb_tx_lock_Semaphore);
+
+      // [Phase 17] 逐条归还旧会话消息（xQueueReset 会泄漏池块）。只删
+      // 队列头部的旧代际项；重连后已入队的新会话响应（gen 等于当前
+      // 代际）保留，避免误删主机重连后立即发送的 V 响应。
+      usb_tx_drain_stale();
     }
 
-    // [Phase 16] P1-03: USB 未配置/断开时直接等待，不消费队列。
-    // 队列满时 cdc_transmit() 按池/队列满丢弃并置 ERR_FULLBUF_USBTX，
-    // 形成自然背压；这里不再清空已入队消息。
-    if (hUsbDeviceFS.dev_state != USBD_STATE_CONFIGURED)
+    // [Phase 17] USB 未配置/断开：cdc_transmit() 已在入队端拒绝新消息，
+    // 这里不再消费队列。断链期间 CAN TXC 仍可能产生 ACK/BEL 计数，
+    // 每 10 ms 丢弃一次，避免重连后补发旧 `\r`（cangaroo 可能误记为
+    // ACK）。主机暂停读取不会进入本分支（dev_state 仍为 CONFIGURED）。
+    if (configured == 0U)
     {
+      can_discard_ascii_notifications();
       osDelay(10);
       continue;
     }
@@ -690,6 +827,25 @@ void usbtxTask(void *argument)
     // pending 的处理。超时只是空闲，不是错误。
     if (xQueuePeek(usb_tx_Queue, &usb_tx_msg_buf, USB_TX_LOCK_TIMEOUT_MS) != pdPASS)
       continue;
+
+    // [Phase 17] 队列后部可能残留旧会话消息（drain 遇到新代际即停止）。
+    // 在取得发送锁之前直接取走并归还，既不发往 USB，也不占用锁。
+    if (usb_tx_msg_buf->gen != usb_session_generation)
+    {
+      if (xQueueReceive(usb_tx_Queue, &usb_tx_msg_buf, 0) == pdPASS)
+      {
+        usb_tx_session_drop_count++;
+        usb_tx_session_drop_bytes += usb_tx_msg_buf->len;
+        osMemoryPoolFree(usb_tx_msg_MemPool, usb_tx_msg_buf);
+      }
+      continue;
+    }
+
+    // [Phase 17] 记录本条消息的代际。合并批次时只合并同一代际的消息：
+    // 若合并期间发生 DeInit/重连，新会话消息必须留在队列里交给下一轮，
+    // 不能被 memcpy 进即将被丢弃的 tx_buf（池块已在 memcpy 后归还，
+    // 丢掉就永久丢失）。
+    uint8_t msg_gen = usb_tx_msg_buf->gen;
 
     status = osSemaphoreAcquire(usb_tx_lock_Semaphore, USB_TX_LOCK_TIMEOUT_MS);
     if (status != osOK)
@@ -728,8 +884,15 @@ void usbtxTask(void *argument)
     // 字节数，不能再次 osMemoryPoolFree()（否则 double free）。
     osMemoryPoolFree(usb_tx_msg_MemPool, usb_tx_msg_buf);
 
-    while (xQueueReceive(usb_tx_Queue, &usb_tx_msg_buf1, 0) == pdPASS)
+    while (xQueuePeek(usb_tx_Queue, &usb_tx_msg_buf1, 0) == pdPASS)
     {
+      // [Phase 17] 只合并同一会话代际的消息；不同代际留在队列中，
+      // 由下一轮按“新会话保留 / 旧会话丢弃”处理。
+      if (usb_tx_msg_buf1->gen != msg_gen)
+        break;
+      if (xQueueReceive(usb_tx_Queue, &usb_tx_msg_buf1, 0) != pdPASS)
+        break;
+
       memcpy(&tx_buf[tx_len], usb_tx_msg_buf1->data, usb_tx_msg_buf1->len);
       tx_len += usb_tx_msg_buf1->len;
       osMemoryPoolFree(usb_tx_msg_MemPool, usb_tx_msg_buf1);
@@ -1222,13 +1385,34 @@ void usbrxTask(void *argument)
       usb_rx_reset_pending = 0U;
       taskEXIT_CRITICAL();
       usb_rx_reset_session(&data_index, &raw_length);
+
+      // [Phase 17] RX 队列只由本任务消费，也由本任务负责 drain：逐条
+      // 归还旧会话缓冲池块（xQueueReset 会泄漏），并清除“池满待重挂”
+      // 的会话标志。重连由 CDC_Init_FS() 重新分配并武装 OUT 端点，
+      // 不依赖这个 token。新代际消息保留，避免误删重连后的主机命令。
+      usb_rx_drain_stale();
+      (void)osSemaphoreAcquire(usb_rx_full_lock_Semaphore, 0);
     }
 
     if (xQueueReceive(usb_rx_Queue, &usb_rx_msg, 10) == pdPASS)
     {
-      for (uint32_t i = 0; i < usb_rx_msg.len; i++)
+      // [Phase 17] 防御性代际校验：drain 只清理队首的旧会话项，若旧项
+      // 因生产者抢占而迟到、排在新会话项之后，就在这里整条丢弃，不解析
+      // 任何字节（旧 'O'/'C'/'S' 等命令不能在重连后生效）。
+      uint8_t stale = (usb_rx_msg.gen != usb_session_generation) ? 1U : 0U;
+
+      for (uint32_t i = 0; (stale == 0U) && (i < usb_rx_msg.len); i++)
       {
-        uint8_t byte = usb_rx_msg.buf[i];
+        uint8_t byte;
+
+        // [Phase 17] 解析期间若发生 DeInit/重枚举，立即停止本包剩余
+        // 字节，避免旧会话命令的后续字节在新会话中被继续解释。
+        if (usb_rx_msg.gen != usb_session_generation)
+        {
+          stale = 1U;
+          break;
+        }
+        byte = usb_rx_msg.buf[i];
 
         // [Phase 2] 批量模式：所有字节交给纯逻辑状态机（支持跨 USB 包累积）。
         if (bulk_mode_active)
@@ -1418,6 +1602,11 @@ void usbrxTask(void *argument)
           }
         }
       }
+      if (stale != 0U)
+      {
+        usb_rx_session_drop_count++;
+        usb_rx_session_drop_bytes += usb_rx_msg.len;
+      }
       osMemoryPoolFree(usb_rx_msg_MemPool, usb_rx_msg.buf);
 
       status = osSemaphoreAcquire(usb_rx_full_lock_Semaphore, 0);
@@ -1505,6 +1694,11 @@ uint32_t usb_tx_busy_retry_count_mon;
 uint32_t usb_tx_lock_timeout_count_mon;
 uint32_t usb_tx_drop_count_mon;
 uint32_t usb_tx_drop_bytes_mon;
+// [Phase 17] 断链/重枚举时丢弃的旧会话 USB 队列消息（调试器读取；未改变协议）
+uint32_t usb_tx_session_drop_count_mon;
+uint32_t usb_tx_session_drop_bytes_mon;
+uint32_t usb_rx_session_drop_count_mon;
+uint32_t usb_rx_session_drop_bytes_mon;
 // Process incoming and outgoing USB-CDC data
 void cdc_task_monitor(void)
 {
@@ -1518,6 +1712,10 @@ void cdc_task_monitor(void)
   usb_tx_lock_timeout_count_mon = usb_tx_lock_timeout_count;
   usb_tx_drop_count_mon = usb_tx_drop_count;
   usb_tx_drop_bytes_mon = usb_tx_drop_bytes;
+  usb_tx_session_drop_count_mon = usb_tx_session_drop_count;
+  usb_tx_session_drop_bytes_mon = usb_tx_session_drop_bytes;
+  usb_rx_session_drop_count_mon = usb_rx_session_drop_count;
+  usb_rx_session_drop_bytes_mon = usb_rx_session_drop_bytes;
 }
 
 uint32_t cdc_get_usbrx_stack_free(void)
@@ -1529,13 +1727,22 @@ uint32_t cdc_get_usbrx_stack_free(void)
 }
 
 // Enqueue data for transmission over USB CDC to host
-// 返回 1 表示成功入队；0 表示池/队列满或参数失败。
+// 返回 1 表示成功入队；0 表示未配置、池/队列满或参数失败。
 int cdc_transmit(uint8_t *buf, uint16_t len)
 {
+  uint8_t tx_gen;
+
   // [Phase 6] 防御性边界：usb_tx_msg_buf_t.data 只有 SLCAN_MTU 字节，
   // 且 len 字段是 uint8_t。当前调用方都 <= SLCAN_MTU，这里显式拒绝
   // 非法参数，避免未来新增调用点造成栈/池溢出。
   if ((buf == NULL) || (len == 0U) || (len > SLCAN_MTU))
+    return 0;
+
+  // [Phase 17] 断链/重枚举期间拒绝新消息：CAN TXC 的 ACK/BEL、CAN RX
+  // 编码等仍可能在任务上下文调用本函数；若继续入队，它们会在重连后
+  // 被当作新会话数据补发。主机仅暂停读取时 dev_state 仍是 CONFIGURED，
+  // 消息照常入队并保留（TCP 式背压不变）。
+  if (usb_session_snapshot(&tx_gen) == 0U)
     return 0;
 
   if (osMemoryPoolGetSpace(usb_tx_msg_MemPool) != 0)
@@ -1548,6 +1755,9 @@ int cdc_transmit(uint8_t *buf, uint16_t len)
     {
       memcpy(usb_tx_msg_buf->data, buf, len);
       usb_tx_msg_buf->len = len;
+      // gen 与 configured 在同一临界区快照；若此后才发生 DeInit，本消息
+      // 携带的是旧代际，会被 usbtxTask 丢弃。
+      usb_tx_msg_buf->gen = tx_gen;
 
       if (__get_IPSR() != 0U)
         queued = xQueueSendToBackFromISR(usb_tx_Queue, &usb_tx_msg_buf, NULL);

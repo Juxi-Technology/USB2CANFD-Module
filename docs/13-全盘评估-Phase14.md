@@ -25,6 +25,13 @@
 > DeInit ISR 只置 pending，解析/批量状态移至 usbrxTask 任务上下文）。
 > 目标构建与 host 回归通过，**仍未上板**；HIL 步骤见 §10。
 >
+> **Phase 17 更新（2026-11-06）**：独立复核发现的“断链/重枚举后旧会话
+> USB 队列残留补发”（中等）已在源码修复：USB 消息携带会话代际，
+> `usbtxTask`/`usbrxTask` 在任务上下文逐条归还旧代际消息；入队端拒绝
+> 未配置会话产生的新消息。语义为“configured 但主机暂停读取 → 数据
+> 保留；configured→unconfigured 断链/重枚举 → 旧会话丢弃”。目标构建
+> 与 host 回归通过，**仍未上板**；HIL 步骤见 §11。
+>
 > 标签与置信度：`[KNOWN]` 训练/规范/源码事实；`[COMPUTED]` 本次计算或
 > 实测；`[INFERRED]` 推断；`[未上板]/[未实测]` 明确未验证。置信度：
 > 高 ≥80%、中 50–80%、低 20–50%。本报告不使用 `[GUESS]`。
@@ -523,6 +530,7 @@ arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
 | **P2-12** | 无 CRS（HSI48 未与 USB SOF 同步）；USB 描述符 `bMaxPower=100 mA`，而隔离收发器典型 105 mA/最大 150 mA | `main.c:184-186`、`usbd_conf.c:84-89`；`usbd_def.h:64-66`；docs/04 F-20/F-21 | 极端温度/批次枚举不稳；USB 供电合规风险 | 启用 CRS 或 HSE 派生 48 MHz；评估 bMaxPower/负载开关；HIL/合规测试 |
 | **P2-13** | 5 Mbps 数据段 TDC 偏移按 `DataPrescaler*DataTimeSeg1` 估算，未读 `PSR.TDCV`；收发器环回延迟未实测 | `can.c:607-613`；docs/04 F-23 | 5 Mbps 高温/低压角 BER 风险 | 实机测 loop delay/`TDCV`，做眼图/BER |
 | **P2-14** | `Source/Debug/WeAct-USB2CANFDV2.hex` 是上游预编译 hex，不是本仓库固件 | `firmware/Source/Debug/`、docs/09 F-18 | 误烧后行为与源码不符 | 移出构建目录或删除；发布脚本禁止使用 |
+| **P2-15** | 断链/重枚举后 `usb_tx_Queue`/`usb_rx_Queue` 中旧会话消息保留；重连后补发旧 `\r`/BEL、V/E 文本与断链期间 RX，旧 CR 可能被 cangaroo 误记为 ACK | `usbd_cdc_if.c` Phase 16 `usbtxTask()`/`usbrxTask()`；独立复核 2026-11-06 | 主机收到不属于当前会话的数据/ACK；自动化脚本计数失真 | **Phase 17 已修复（待上板）**：消息带会话代际，任务上下文逐条 drain；入队端拒绝未配置会话 | HIL 热插拔 |
 
 ### 5.4 P3
 
@@ -539,7 +547,7 @@ arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
 | P3-09 | 启动先闪灯 1 s 再初始化 USB/CAN（F-19）；USB 枚举延迟约 1 s | `main.c:339-346` | 先初始化再闪灯 |
 | P3-10 | `can_enable()` 在 `HAL_FDCAN_Start()` 后再次清零统计；首帧/首次 bus-off 的窄窗口可能丢失 | `can.c:684-698` | 统一在 Start 前清零 |
 | P3-11 | 关闭通道后 canrxTask 可能已取走消息，`C` 响应后才上报；顺序问题 | `can.c:1704-1738` | 接受或加代际标记 |
-| P3-12 | USB DeInit 后 `usb_rx_Queue` 中旧会话字节仍会被 usbrxTask 解析 | `usbd_cdc_if.c:309-330,986-1200` | 代际标记/清队列 |
+| P3-12 | USB DeInit 后 `usb_rx_Queue` 中旧会话字节仍会被 usbrxTask 解析 | `usbd_cdc_if.c:309-330,986-1200` | **Phase 17 已修复（待上板）**：RX 消息带会话代际，usbrxTask 在任务上下文逐条 drain 并校验代际 |
 | P3-13 | `FDCAN/USB IRQ` 优先级为 6/5（USB 更高）；RX FIFO 仅 3 元素，USB ISR 可延迟 CAN RX | `stm32g4xx_hal_msp.c:130-133`、`usbd_conf.c:95` | 若要降 RX 抖动可交换为 FDCAN=5/USB=6；HIL 验证 |
 | P3-14 | 无 FIFO1/多过滤器；单标准+单扩展过滤器 | `can.c:582-637` | 按产品需求扩展 |
 | P3-15 | 无 ASCII 时间戳/错误帧语法；错误事件仅二进制模式 | docs/07、can.c | 文档明确，或后续扩展 |
@@ -975,10 +983,151 @@ newlib 帧由同一 Docker `arm-none-eabi-gcc 10.3.1` 的 `libc_nano.a`
 
 ---
 
-## 11. 规则遵守声明
+## 11. Phase 17 修复记录：USB 会话边界（2026-11-06）
+
+> 全部内联完成；未使用 workflow/子 agent/后台任务；未修改
+> `reference/`；**未上板**。本节只记录源码修复、静态复核、目标构建与
+> host 回归，不代表已通过 HIL。
+
+### 11.1 会话边界语义（已实现）
+
+| 主机/链路状态 | `dev_state` | 行为 |
+|---|---|---|
+| 已配置，主机暂停 `read()`/IN 端点 NAK | `USBD_STATE_CONFIGURED` | **数据保留**。TX 队列不 drain，`usb_tx_lock_Semaphore` 超时只累计 `usb_tx_lock_timeout_count`/`ERR_USBTX_BUSY`（Phase 16 语义不变） |
+| 断链、USB 复位、重枚举、`SET_CONFIGURATION(0)` | 非 `CONFIGURED`，且 `CDC_DeInit_FS()` 置 pending | **旧会话丢弃**。`usb_session_generation++`；任务上下文释放一次 TX 锁，逐条 `xQueueReceive` + `osMemoryPoolFree` 旧代际消息，累计 session drop 计数 |
+| 未配置期间仍有 CAN TXC/RX 产生消息 | 非 `CONFIGURED` | `cdc_transmit()` 在入队端拒绝；`usbtxTask` 每 10 ms 丢弃 CAN 侧待发 ACK/BEL，避免重连后补发旧 `\r` |
+| 重新配置 | `CONFIGURED` | 新消息带新代际；旧代际消息即使残留在队列中也只会在消费时被丢弃，不会被发送/解析；`V\r` 正常 |
+
+补充约定：
+
+- 会话代际只由 `CDC_DeInit_FS()`（USB ISR，单写者）在 pending 之前
+  递增；任务在临界区内读取 pending/代际，避免半更新状态。
+- **每个队列只有一个 drain 所有者**：`usb_tx_Queue` 由 `usbtxTask`，
+  `usb_rx_Queue` 由 `usbrxTask`。两者都是各自队列的唯一消费者，
+  不会并发 drain 同一队列或 double free。需求允许“由 usbtxTask 同时
+  清 RX 队列”，这里选择按队列归属拆分，避免跨任务校验代际的竞态。
+- `xQueueReset()` 不使用：它只重置索引，不归还 `osMemoryPool` 块。
+- drain 重复执行是幂等的：空队列不计数，已归还的块不会再次出现。
+
+### 11.2 代码改动
+
+- `USB_Device/App/usbd_cdc_if.c`
+  - `usb_tx_msg_buf_t`/`usb_rx_msg_buf_t` 增加 `gen`；RX 的 `len`
+    由 `uint32_t` 收窄为 `uint16_t`（USB OUT 包 ≤64 B），使 RX 队列项
+    仍为 8 B。
+  - 新增 `usb_session_generation`（ISR 写、任务读）、
+    `usb_tx_was_configured`、四个 session drop 计数。
+  - `CDC_DeInit_FS()`：先 `usb_session_generation++`，再置两个 pending。
+  - `CDC_Receive_FS()`：入队时写入当前代际。
+  - `cdc_transmit()`：临界区快照 `dev_state`/代际；未配置直接返回 0；
+    消息写入快照代际。
+  - `usb_tx_drain_stale()`/`usb_rx_drain_stale()`：任务上下文逐条
+    归还旧代际池块并计数。
+  - `usbtxTask()`：临界区读/清 pending、读 `dev_state`、检测
+    configured→unconfigured 边沿；会话结束时释放一次 TX 锁并 drain；
+    未配置分支每 10 ms 丢弃 CAN 侧 ACK/BEL；消费与合并路径逐条校验
+    代际，不同代际不合并、不发送。
+  - `usbrxTask()`：pending 时复位协议状态、drain RX、清除
+    `usb_rx_full_lock_Semaphore`；解析前和逐字节校验代际。
+  - `cdc_task_monitor()`：新增 4 个快照。
+- 未修改协议、USB 描述符、0x8A 结构、`error.h` 错误位或 `can.c`
+  的 Phase 16 行为。
+
+### 11.3 关键竞态复核
+
+- **为什么不能只在断链时清一次队列**：`usbtxTask` 可能阻塞在
+  `osSemaphoreAcquire(..., 100 ms)`；期间主机完成重枚举并发出 `V`，
+  无条件的“重连后清队列”会误删新会话响应。代际让任务区分新旧消息。
+- **为什么 `cdc_transmit()` 要拒绝未配置会话**：否则断链期间
+  `canrxTask` 产生的 CAN RX/ACK 会持续入队，形成新的“断链期间 RX”
+  残留，drain 一次无法覆盖。
+- **为什么 `usb_tx_was_configured` 仍然需要**：`USBD_LL_Reset()` /
+  `USBD_SetConfig()` 先改 `dev_state`，再调用 `CDC_DeInit_FS()`；
+  边沿检测覆盖 pending 尚未到达的窗口。
+- **为什么不在 ISR drain**：`xQueueReceive`/`osMemoryPoolFree` 的
+  任务级路径与 `can_set_bulk_mode()` 等都不能在 USB ISR 里安全执行；
+  ISR 只递增一个 8 位代际。
+- **已知边界**：`usb_session_generation` 为 8 位；只有在连续 256 次
+  断链且旧消息一直未被消费时才可能回绕。队列容量 32、每次会话结束
+  都会 drain，实际不可达。USB suspend（`dev_state` 变为
+  `SUSPENDED`）按“非 configured”处理，即主机休眠期间的 outbound
+  数据会被丢弃；主机仅暂停读取不会进入该状态。
+
+### 11.4 RAM / Flash
+
+2026-11-06，Docker Ubuntu 22.04 + arm-none-eabi-gcc 10.3.1，`-O2 -g3`：
+
+| 身份 | text | data | bss | RAM（data+bss） | RAM 余量 | Flash（bin） |
+|---|---:|---:|---:|---:|---:|---:|
+| product | 55480 | 528 | 27608 | 28136 / 32768（85.86%） | 4632 | 56048 / 131072（42.76%） |
+| compat | 55516 | 532 | 27604 | 28136 / 32768（85.86%） | 4632 | 56088 / 131072（42.79%） |
+
+- 相对 Phase 16：product/compat text +352、Flash（bin）+352、data 不变；
+  bss/RAM +24。
+- 新增静态符号合计 18 B：`usb_session_generation` 1、
+  `usb_tx_was_configured` 1、4 个 session drop 计数 16；链接对齐后
+  bss +24。**新增静态 RAM <100 B**。4 个 monitor 快照与
+  `cdc_task_monitor()` 仍因调用点被注释而被 `--gc-sections` 丢弃
+  （与 Phase 16 相同）；上板时可直接用调试器读取
+  `usb_tx_session_drop_count`/`usb_rx_session_drop_count` 等静态符号。
+- **heap**：TX 池块 140→141 B，CMSIS `MEMPOOL_ARR_SIZE` 按 4 B 对齐
+  → 4480→4608 B（+128 B）。静态 heap 需求 17768→**17896 B**；
+  可用 19448 B；余量 **1552 B（7.98%）**。RX 队列项仍为 8 B。
+  `configTOTAL_HEAP_SIZE`、任务栈、队列长度不变。
+- 栈：`usbtxTask` 直接帧 56 B、`usbrxTask` 88 B，与 Phase 16 相同；
+  drain/snapshot 辅助函数被内联（`.su` 无独立条目）。
+
+### 11.5 验证与回归
+
+- ARM product/compat 构建、链接、`arm-none-eabi-size` 均通过；
+  `.su` 由同一 Docker 工具链生成。
+- host：`slcan_bin_test`、`slcan_bulk_test`、`slcan_overflow_test`、
+  双身份 `slcan_ascii_test`（ASan/UBSan）全部 PASS；
+  `juxi_canfd.py`、`usb_identity.py`、两个 Python 例程、C 例程自测
+  全部 PASS；`git diff --check` 通过。
+- **host 未覆盖**：USB 会话代际、DeInit pending、TX 锁、
+  `USBD_CDC_TransmitPacket()` 返回值与真实主机暂停读取路径都依赖
+  FreeRTOS/HAL/USB 栈，host 测试不能执行。host 通过只证明构建与
+  纯逻辑未回归，不证明运行时行为。`[KNOWN，高]`
+- **未上板**：必须完成 §11.6 后再把 P2-15/P3-12 标记为“已验证”。
+
+### 11.6 上板验证步骤（HIL，Phase 17）
+
+1. **断链残留（核心）**：CAN 通道 `O` 打开并持续产生 RX；主机暂停
+   `read()` 使 USB TX 队列非空；拔掉 USB ≥1 s 后重插。重连后：
+   不得收到断链前的旧 `\r`/BEL、`V`/`E` 文本或旧 CAN RX 帧；
+   `V\r` 必须正常响应；`O`/`C` 正常。调试器确认
+   `usb_tx_session_drop_count`/`usb_tx_session_drop_bytes` 增长；
+   临时启用 `cdc_task_monitor()` 后确认 `usb_tx_msg_MemPool_space`
+   回到 32。
+2. **仅暂停读取（不断链）**：打开串口但停止 `read()` >5 s，同时产生
+   CAN RX/ACK；恢复读取后，暂停期间已入队的数据继续到达且不错位。
+   `usb_tx_session_drop_count` 不应增长（允许
+   `ERR_USBTX_BUSY`/`ERR_FULLBUF_USBTX` 按 Phase 16 语义出现）。
+3. **RX 残留**：在断开前让主机发出未完成命令（例如只发送 `O` 行的一半
+   或一条完整命令后立即拔线），重连后发送 `V\r`；旧命令不得在重连后
+   被继续解析或执行，`usb_rx_session_drop_count` 增长。
+4. **重复热插拔**：连续插拔/复位 ≥20 次，其中至少 5 次在 TX 队列非空时
+   断开；每次重连后 `V\r` 正常，session drop 计数单调增长且无
+   double-free/heap 泄漏，`usb_rx_msg_MemPool_space` 回到 32。
+5. **批量模式**：v1 与 v2 各一次在批量会话中断链/重枚举；重连后先
+   `V\r` 确认 ASCII，再 `H1` + 进入/退出批量；不得补发旧记录，也不得
+   出现模式不一致。
+6. **错误寄存器**：上述测试后 `V\r` 的 `ERR=` 不得出现
+   `ERR_USBTX_DROP`（会话丢弃是预期事件，不置错误位）；确认
+   `ERR_USBTX_BUSY` 时间戳符合 Phase 16 语义。
+7. **主机休眠/挂起（边界）**：如启用 USB suspend，确认设备休眠期间
+   outbound 数据按“非 configured”丢弃、恢复后新数据正常；若产品要求
+   休眠期间保留数据，需要重新定义该边界（当前实现有意丢弃）。
+
+> 以上全部通过前，Phase 17 只能标记“源码修复、待上板”。
+
+---
+
+## 12. 规则遵守声明
 
 - 本报告主体（Phase 14 评估）未修改任何固件代码或 `reference/`；
-  Phase 15 的源码修复见 §9，Phase 16 的源码修复见 §10。
+  Phase 15/16/17 的源码修复见 §9/§10/§11。
 - 所有“必须上板”的结论均标注未实测；所有数值均给出构建/测试口径。
 - `[RULES I BROKE]`：无。未使用 `[GUESS]`；未把 `[FRAME]` 结论翻译成
   现实结论；未编造法规/引用。
