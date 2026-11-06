@@ -200,7 +200,8 @@ static void can_tx_ack_flush(void)
         taskEXIT_CRITICAL();
 
         (void)memset(can_tx_ack_buf, '\r', chunk);
-        if (cdc_transmit(can_tx_ack_buf, (uint16_t)chunk) == 0)
+        if (cdc_transmit_ex(can_tx_ack_buf, (uint16_t)chunk,
+                            USB_TX_REASON_ACK_BEL) == 0)
         {
             // USB TX 池/队列满：本块未入队，连同剩余 CR 和全部 BEL 一起
             // 加回；下一次唤醒重试。代际已变化说明本次余量已被 clear 丢弃。
@@ -234,7 +235,8 @@ static void can_tx_ack_flush(void)
         taskEXIT_CRITICAL();
 
         (void)memset(can_tx_ack_buf, '\a', chunk);
-        if (cdc_transmit(can_tx_ack_buf, (uint16_t)chunk) == 0)
+        if (cdc_transmit_ex(can_tx_ack_buf, (uint16_t)chunk,
+                            USB_TX_REASON_ACK_BEL) == 0)
         {
             taskENTER_CRITICAL();
             if ((can_tx_ack_epoch == epoch) && (can_bulk_mode == 0U))
@@ -570,9 +572,12 @@ int32_t can_init(void)
         return -1;
     }
 
-    // [Phase 7] 只有 CAN 任务全部创建成功才启动 IWDG。失败时设备保持
-    // USB 可枚举，主机仍能通过 0x8A/V 读到故障，而不是进入看门狗复位循环。
-    watchdog_init();
+    // [Phase 20] IWDG 正常已在 main() 中提前启动，这里只在尚未启动时
+    // 兜底（例如 IWDG=0 或未来调用顺序变化）。注意五路心跳缺一不可：
+    // 若任务/对象创建失败，对应心跳不会更新，设备会在 5 s 后复位；
+    // 不再保留 Phase 7 的“失败时无限期保持 USB 可枚举”语义。
+    if (watchdog_is_enabled() == 0U)
+        watchdog_init();
     return 0;
 }
 
@@ -1085,6 +1090,11 @@ int32_t can_autobaud(uint16_t timeout_ms, uint8_t *rate_code,
 
         osDelay(timeout_ms);
 
+        // [Phase 20] P2-06: autobaud 一次最多扫描 9 个速率 × 500 ms ≈4.5 s，
+        // 全程在 usbrxTask 上下文。若不在循环内补记心跳，合法的扫描会被
+        // 五路心跳策略误判为 usbrxTask 卡死并复位。
+        watchdog_note(WATCHDOG_HEARTBEAT_USBRX);
+
         can_get_stats(&stats);
         counts[i] = (stats.rx_frames > 0xFFFFU)
                         ? 0xFFFFU
@@ -1491,8 +1501,10 @@ void cantxTask(void *argument)
 {
     for (;;)
     {
-        // [FIX-P1-TXEVENT] 事件驱动：无事件时永久阻塞，不再周期性轮询队列。
-        if (osSemaphoreAcquire(can_tx_event_Semaphore, osWaitForever) == osOK)
+        // [Phase 20] P2-06: 事件驱动任务也要有周期唤醒点。100 ms 超时既
+        // 充当心跳，也让 StartDefaultTask 的心跳检查不会把空闲误判为卡死。
+        watchdog_note(WATCHDOG_HEARTBEAT_CANTX);
+        if (osSemaphoreAcquire(can_tx_event_Semaphore, 100) == osOK)
         {
             can_tx_process_once();
         }
@@ -1539,7 +1551,8 @@ void can_tx_process_once(void)
                 can_note_tx_drop(); // [Phase 2] 批量 0x82 统计
                 // 批量模式下错误由 0x82 dropped 字段上报，不发 ASCII BEL
                 if (!can_bulk_mode)
-                    cdc_transmit(SLCAN_RET_ERR, SLCAN_RET_LEN);
+                    cdc_transmit_ex(SLCAN_RET_ERR, SLCAN_RET_LEN,
+                                    USB_TX_REASON_ERROR_EVT);
             }
             else
             {
@@ -1555,7 +1568,8 @@ void can_tx_process_once(void)
             {
                 can_note_tx_drop(); // [Phase 2] 批量 0x82 统计
                 if (!can_bulk_mode)
-                    cdc_transmit(SLCAN_RET_ERR, SLCAN_RET_LEN);
+                    cdc_transmit_ex(SLCAN_RET_ERR, SLCAN_RET_LEN,
+                                    USB_TX_REASON_ERROR_EVT);
                 osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
             }
             else
@@ -1574,7 +1588,8 @@ void can_tx_process_once(void)
                 osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
                 can_note_tx_drop();
                 if (!can_bulk_mode)
-                    cdc_transmit(SLCAN_RET_ERR, SLCAN_RET_LEN);
+                    cdc_transmit_ex(SLCAN_RET_ERR, SLCAN_RET_LEN,
+                                    USB_TX_REASON_ERROR_EVT);
             }
 
             BOARD_LEDTX_ON();
@@ -1632,7 +1647,8 @@ static void can_rx_encode_bin(can_rx_msg_t *rx_msg)
     len = slcan_bin_encode_rx_record(can_rx_bin_buf, sizeof(can_rx_bin_buf),
                                      &can_rx_bin_frame, can_bulk_proto);
     if (len > 0)
-        cdc_transmit(can_rx_bin_buf, (uint16_t)len);
+        cdc_transmit_ex(can_rx_bin_buf, (uint16_t)len,
+                        USB_TX_REASON_RX_BIN);
 }
 
 // [Phase 2] 把自上次上报以来的 TX 完成/丢帧增量发一次。
@@ -1681,7 +1697,8 @@ static void can_bulk_send_tx_done(void)
         // 只有真正入队成功才推进“已上报”快照；USB 队列满时保留增量，
         // 下一个 50 ms 周期重试。提交前复查代际，防止重置与上报交错
         // 导致下一次 completed 下溢（P2-03）。
-        if (cdc_transmit(can_tx_done_buf, (uint16_t)len) != 0)
+        if (cdc_transmit_ex(can_tx_done_buf, (uint16_t)len,
+                            USB_TX_REASON_TX_DONE) != 0)
         {
             taskENTER_CRITICAL();
             if (can_bulk_tx_counters_epoch == epoch)
@@ -1712,7 +1729,8 @@ static void can_bulk_send_error_events(void)
                                            sizeof(can_err_bin_buf),
                                            &event, can_bulk_proto);
         if ((len <= 0) ||
-            (cdc_transmit(can_err_bin_buf, (uint16_t)len) == 0))
+            (cdc_transmit_ex(can_err_bin_buf, (uint16_t)len,
+                             USB_TX_REASON_ERROR_EVT) == 0))
         {
             can_err_report_drop_count++;
         }
@@ -1785,7 +1803,8 @@ void can_rx_process(void)
                 // Transmit message via USB-CDC
                 if (msg_len > 0)
                 {
-                    cdc_transmit(can_rx_ascii_buf, msg_len);
+                    cdc_transmit_ex(can_rx_ascii_buf, msg_len,
+                                    USB_TX_REASON_RX_ASCII);
                 }
             }
             osMemoryPoolFree(can_rx_msg_MemPool, rx_msg);

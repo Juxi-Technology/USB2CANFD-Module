@@ -32,12 +32,14 @@
 #include "slcan.h"
 #include "can.h"
 #include "juxi_brand.h"
+#include "usbd_cdc_if.h"
 
 /* Recording stubs (tests/host/stubs/slcan_stub.c). */
 extern can_tx_msg_t stub_tx_frames[];
 extern int stub_tx_count;
 extern uint8_t stub_usb_bytes[];
 extern size_t stub_usb_len;
+extern int stub_cdc_last_reason;
 extern enum can_bus_state stub_bus_state;
 extern int stub_set_bitrate_calls;
 extern enum can_bitrate stub_last_bitrate;
@@ -222,6 +224,8 @@ static void test_v_version_response(void)
     CHECK(feed_str("V\r") == SLCAN_OK_NOT_RESPONSE);
     CHECK(stub_usb_len == expected_len);
     CHECK(memcmp(stub_usb_bytes, expected, expected_len) == 0);
+    /* [Phase 20] V is a command response, not USB_TX_REASON_OTHER. */
+    CHECK(stub_cdc_last_reason == USB_TX_REASON_CMD_RESP);
 
 #if USB_IDENTITY_PRODUCT
     /* "Juxi USB2CANFD V1.0.0\r" - CR only, no LF. */
@@ -541,6 +545,8 @@ static void test_e_response_cr(void)
     CHECK(stub_usb_len == expected_len);
     CHECK(memcmp(stub_usb_bytes, expected, expected_len) == 0);
     CHECK(stub_usb_bytes[stub_usb_len - 1U] == '\r');
+    /* [Phase 20] E is a command response, not USB_TX_REASON_OTHER. */
+    CHECK(stub_cdc_last_reason == USB_TX_REASON_CMD_RESP);
 
     /* E takes no argument: any extra byte is a parse error and sends nothing. */
     stub_usb_len = 0;

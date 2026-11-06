@@ -104,6 +104,22 @@ __attribute__((section(".noinit"))) volatile uint32_t g_stack_overflow_magic;
 __attribute__((section(".noinit"))) volatile char
     g_stack_overflow_task[configMAX_TASK_NAME_LEN];
 
+/*
+ * [Phase 20] P2-06: Error_Handler() 复位现场。
+ *
+ * 旧实现 __disable_irq() 后死循环：若 IWDG 尚未启动（HAL/时钟/USB 早期
+ * 初始化失败），设备会永久挂起。现在把 magic 与应用错误寄存器写入
+ * .noinit，然后 NVIC_SystemReset()；复位后调试器可读：
+ *   g_error_handler_magic == 0x45524844 ("ERHD")
+ *   g_error_handler_code  == 进入 Error_Handler 时的 error_reg()
+ * 0x8A 的 reset_cause 会显示 software reset（SFTRSTF）。要定位具体
+ * HAL/USB 调用点，在 Error_Handler() 设断点查看调用栈；该断点只在
+ * 失败路径命中。
+ */
+#define ERROR_HANDLER_MAGIC 0x45524844UL /* "ERHD" */
+__attribute__((section(".noinit"))) volatile uint32_t g_error_handler_magic;
+__attribute__((section(".noinit"))) volatile uint32_t g_error_handler_code;
+
 /* USER CODE END 0 */
 
 /**
@@ -125,7 +141,12 @@ int main(void)
   HAL_Init();
 
   /* USER CODE BEGIN Init */
-
+  // [Phase 20] P2-06: 尽早启动 IWDG（SystemClock_Config 之前），使时钟/
+  // USB/CAN/RTOS 初始化失败或死循环也能在 5 s 内复位。启动到第一次成功
+  // 喂狗（StartDefaultTask 首次 watchdog_service()）必须 <5 s；当前正常
+  // 启动路径约 1.1 s（1 s LED 自检 + 对象/任务创建）。JUXI_IWDG_ENABLE=0
+  // 时为空操作。
+  watchdog_init();
   /* USER CODE END Init */
 
   /* Configure the system clock */
@@ -401,11 +422,15 @@ void StartDefaultTask(void *argument)
 	{
 		BOARD_LEDRX_TOGGLE();
 		BOARD_LEDTX_TOGGLE();
+		// [Phase 20] P2-06: 启动自检期间也要记心跳；否则 1 s 自检 +
+		// 初始化后第一次 watchdog_service() 会看到 DEFAULT 心跳过期。
+		watchdog_note(WATCHDOG_HEARTBEAT_DEFAULT);
 		osDelay(100);
 	}
 	BOARD_LEDRX_OFF();
 	BOARD_LEDTX_OFF();
-	
+	watchdog_note(WATCHDOG_HEARTBEAT_DEFAULT);
+
 	// [Phase 7] cdc_task_init() 失败时不能继续 MX_USB_Device_Init()：
 	// CDC_Receive_FS() 会向 NULL 队列/池写入。保留 CAN 任务与错误状态，
 	// 便于调试器/后续复位定位；正常路径完全不变。
@@ -419,6 +444,7 @@ void StartDefaultTask(void *argument)
 	}
 
 	(void)can_init();
+	watchdog_note(WATCHDOG_HEARTBEAT_DEFAULT);
   /* Infinite loop */
   for(;;)
   {
@@ -426,8 +452,10 @@ void StartDefaultTask(void *argument)
     // DefaultTask_space = osThreadGetStackSpace(defaultTaskHandle);
     // cdc_task_monitor();
     // can_task_monitor();
-    // [Phase 7] IWDG 只在 canrxTask 心跳新鲜时喂狗；本任务停止运行也会
-    // 在 5 s 后复位。USB CAN TX/RX 任务空闲时合法阻塞，不参与心跳。
+    // [Phase 20] P2-06: 五路心跳（canrx/usbtx/usbrx/cantx/本任务）全部
+    // 新鲜才喂狗。任一任务卡死 -> 心跳过期 -> 5 s 内复位。本任务停止
+    // 运行则 watchdog_service() 不再被调用，同样会复位。
+    watchdog_note(WATCHDOG_HEARTBEAT_DEFAULT);
     watchdog_service();
     osDelay(100);
   }
@@ -463,8 +491,18 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
-  /* User can add his own implementation to report the HAL error return state */
+  /* [Phase 20] P2-06: 不再永久死循环。记录 .noinit 现场后软复位；
+   * 详细定位方法见文件上方 g_error_handler_magic 的注释。 */
   __disable_irq();
+
+  g_error_handler_code = error_reg();
+  /* magic 最后写：code 未写完时不会被误判为一次完整记录。 */
+  g_error_handler_magic = ERROR_HANDLER_MAGIC;
+
+  NVIC_SystemReset();
+
+  /* NVIC_SystemReset() 正常不会返回；保留兜底循环，避免库实现差异
+   * 或调试器拦截 SYSRESETREQ 时落到未知地址。 */
   while (1)
   {
   }

@@ -274,6 +274,27 @@ Phase 19（S/Y、E、0x82、RX FIFO 与文档收尾，2026-11-06）
       tools/juxi_canfd.py 的 S/Y 前置 `C` 行为；本 NOTICE 补列
       Phase 8 与 Phase 11–19。
 
+Phase 20（P2-05 丢弃计数与 P2-06 看门狗，2026-11-07）
+20.1. Source/USB_Device/App/usbd_cdc_if.h/.c：新增
+      usb_tx_reason_t 与 cdc_transmit_ex()；入队失败（参数、会话、
+      池、队列）按来源累加 usb_tx_enqueue_drop_count/bytes（临界区/
+      FromISR 安全）；cdc_transmit() 保持旧 API 并等价于 OTHER；
+      cdc_task_monitor() 增加按来源快照；CAN/USB 各调用点改用
+      对应 reason。
+20.2. Source/Bsp/watchdog.c/.h：IWDG 心跳扩展为 canrx/default/
+      usbtx/usbrx/cantx 五路，全部 ≤1000 ms 才喂狗；时间戳改用
+      osKernelGetTickCount()。
+20.3. Source/Core/Src/main.c：watchdog_init() 提前到 HAL_Init()
+      之后、SystemClock_Config() 之前；StartDefaultTask 自检/初始化/
+      主循环记心跳；Error_Handler() 写 .noinit magic/error_reg 后
+      NVIC_SystemReset()。
+20.4. Source/Bsp/can.c：can_init() 仅在 IWDG 未启动时兜底初始化；
+      cantxTask 信号量等待改为 100 ms 超时并记心跳；autobaud 扫描
+      循环内补记 usbrx 心跳。
+20.5. tests/host/stubs 与 slcan_ascii_test：同步 cdc_transmit_ex
+      桩/来源记录与 V/E reason 断言；docs/10、docs/12、docs/13
+      更新 HIL 与 RAM/尺寸。
+
 第三方组件
 ----------
 STM32G4 HAL            BSD-3-Clause

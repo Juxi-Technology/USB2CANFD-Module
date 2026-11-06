@@ -24,6 +24,8 @@ int stub_tx_count;
 
 uint8_t stub_usb_bytes[STUB_USB_BUF_SIZE];
 size_t stub_usb_len;
+/* [Phase 20] reason passed to the most recent cdc_transmit_ex(). */
+int stub_cdc_last_reason = -1;
 
 enum can_bus_state stub_bus_state = ON_BUS;
 
@@ -57,6 +59,7 @@ void stub_reset(void)
     stub_tx_count = 0;
     memset(stub_usb_bytes, 0, sizeof(stub_usb_bytes));
     stub_usb_len = 0;
+    stub_cdc_last_reason = -1;
     stub_bus_state = ON_BUS;
     stub_can_enable_calls = 0;
     stub_can_disable_calls = 0;
@@ -122,6 +125,14 @@ int cdc_transmit(uint8_t *buf, uint16_t len)
     memcpy(&stub_usb_bytes[stub_usb_len], buf, len);
     stub_usb_len += len;
     return 1;
+}
+
+int cdc_transmit_ex(uint8_t *buf, uint16_t len, usb_tx_reason_t reason)
+{
+    if ((uint32_t)reason < (uint32_t)USB_TX_REASON_COUNT)
+        stub_cdc_last_reason = (int)reason;
+
+    return cdc_transmit(buf, len);
 }
 
 int32_t can_enable(void)

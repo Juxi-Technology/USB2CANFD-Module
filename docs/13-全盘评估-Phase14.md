@@ -536,8 +536,8 @@ arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
 | **P2-02** | F-16：`E` 响应无 CR；且 E 走 `snprintf`（与 P1-01 同一路径） | `slcan.c:498-514` | 行解析主机挂起/超时 | 加 `\r`，同时改用有界格式化 |
 | **P2-03** | `0x82` 的 `total/reported` 跨任务读写无同步；autobaud/关通道重置可与 `can_bulk_send_tx_done()` 交错，导致下一次 `completed` 下溢成巨大值 | `can.c:52-54,1615-1641,764-816,825-857` | 主机看到一条错误 0x82；不影响内存 | 用 epoch/临界区保护，或让 send_tx_done 在代际变化时放弃 |
 | **P2-04** | RX FIFO 回调每次只读一帧；HAL 每 IRQ 只回调一次 | `can.c:1797-1851`；HAL `stm32g4xx_hal_fdcan.c:2985-2998` | 突发多帧时后几帧可能延迟到下一帧才读；极端下丢帧 | 回调内 `while (HAL_FDCAN_GetRxFifoFillLevel(...) > 0)` 读取；HIL 3 帧突发 |
-| **P2-05** | RX 上报/ASCII RX 的 `cdc_transmit()` 返回值被忽略，帧已释放，无逐帧重试/计数 | `can.c:1591-1610,1730-1735` | USB TX 拥塞时静默丢 RX；0x83 只统计“收到”，不统计“已交付” | 增加“交付丢弃”计数；或对 RX 记录做有限重试 |
-| **P2-06** | IWDG 只覆盖 defaultTask + canrx 心跳；早期初始化/USB 任务/cantx 不覆盖；`Error_Handler()` 在 IWDG 启动前会永久挂起 | `watchdog.c:74-91`；`main.c:339-354,402-411`；`usb_device.c:73-85` | USB/HAL 初始化失败、早期死循环无法自恢复 | 更早启动 IWDG（或在 Error_Handler 中 `NVIC_SystemReset`）；给 USB 任务加心跳；HIL 复位矩阵 |
+| **P2-05** | RX 上报/ASCII RX 的 `cdc_transmit()` 返回值被忽略，帧已释放，无逐帧重试/计数 | `can.c:1591-1610,1730-1735` | USB TX 拥塞时静默丢 RX；0x83 只统计“收到”，不统计“已交付” | **Phase 20 已修复（待上板）**：新增 `cdc_transmit_ex()` 与按来源的入队丢弃计数（不重试，保持原行为）；监控快照见 §14 |
+| **P2-06** | IWDG 只覆盖 defaultTask + canrx 心跳；早期初始化/USB 任务/cantx 不覆盖；`Error_Handler()` 在 IWDG 启动前会永久挂起 | `watchdog.c:74-91`；`main.c:339-354,402-411`；`usb_device.c:73-85` | USB/HAL 初始化失败、早期死循环无法自恢复 | **Phase 20 已修复（待上板）**：IWDG 提前到 `HAL_Init()` 后、时钟配置前；五路任务心跳；`Error_Handler()` 记录 `.noinit` 后软复位；见 §14 |
 | **P2-07** | TX ACK/BEL 记账：`can_tx_frame_count` 在 TXC/错误回调分别递减；A1 自动重传同一帧可产生多次 BEL/CR；计数漂移后 BEL gate 失准 | `can.c:1504-1552,1929-1946,1962-2007` | 主机看到多余/缺失 BEL/CR；cangaroo tx_errors 偏差 | 维护每帧台账或按 buffer index 跟踪；HIL 无 ACK/A1 |
 | **P2-08** | 每条 ASCII 命令（含 S/Y/M/A/H/f/F/V/E/X）在 switch 前先分配 `tx_msg`；CAN TX 池耗尽时这些非发帧命令返回 BEL | `slcan.c:216-218` | 高 TX 负载下版本/配置查询失败 | 只对帧命令分配；或为命令路径保留块 |
 | **P2-09** | 构建漂移：Makefile -O2（gc/nano/排除死文件）vs CubeIDE Debug -O3/Release -Os；CubeIDE 无 identity/IWDG 宏；CI 工具链未固定 | `Makefile:54-118`、`.cproject:53-54,159-160,204-212`、`ci.yml` | 同一提交可能生成不同 size/栈行为的二进制；栈分析不一定适用于 CubeIDE | 以 Makefile/Docker 为发布构建；固定 CI 工具链；CubeIDE 显式宏/选项 |
@@ -563,10 +563,9 @@ arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
 >   保留池耗尽/软件队列满/FIFO 溢出计数。
 > - **P2-10**：NOTICE 已补 Phase 8 与 Phase 11–19；根 README/
 >   firmware README 的阶段状态未在本次范围内更新，仍属开放文档项。
-> - **仍开放**：P2-05（producer 侧 `cdc_transmit()` 返回值/交付丢弃
->   计数）、P2-06（IWDG 早期覆盖、USB 任务心跳、Error_Handler）、
->   P2-07、P2-08、P2-09、P2-11（VID/PID/INF/SLA0044/法务）、
->   P2-12、P2-13、P2-14。
+> - **P2-05/P2-06 已由 Phase 20 修复（待上板）**：见 §14。
+> - **仍开放**：P2-07、P2-08、P2-09、P2-11（VID/PID/INF/SLA0044/
+>   法务）、P2-12、P2-13、P2-14。
 
 ### 5.4 P3
 
@@ -597,7 +596,7 @@ arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
 | F-16 `E` 响应无 CR | **Phase 19 已修复（待上板）**：响应补 CR；查询语义不变 | P2-02 |
 | ACK 模式切换在途块 | **设计接受** | 最多一个 ≤64 B 块；主机忽略非 `0x55`；docs/12 §9.1 |
 | heap/栈未实测 | **仍存在**，且本次静态发现 P0/P1 | 必须上板 0x8A + 修复栈 |
-| IWDG 覆盖范围 | **仍有限** | 只覆盖 defaultTask+canrx；早期初始化/USB 任务不覆盖（P2-06） |
+| IWDG 覆盖范围 | **Phase 20 已修复（待上板）** | IWDG 在 `HAL_Init()` 后提前启动；canrx/default/usbtx/usbrx/cantx 五路心跳全部新鲜才喂狗；`Error_Handler()` 软复位（§14） |
 | reent 约束 | **仍存在** | 只允许 usbrxTask 的 `snprintf`；新增 stdio 必须加锁/恢复 reent（docs/12 §8.4） |
 | cangaroo 200 ms 窗口 | **仍存在** | 正常负载可满足；USB 拥塞/仲裁失败可能超时；消费端丢包会使其更差（P1-03/P2-11） |
 
@@ -686,9 +685,10 @@ arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
 6. ~~P2-01/02/03/04~~ **Phase 19 已修复（待上板）**：F-10（S/Y
    ON_BUS 回 BEL）、F-16（E 加 CR）、0x82 计数 epoch、RX FIFO 回调
    drain-loop；docs/08 已同步。
-7. **P2-06/09/10**：IWDG 早期启动/Error_Handler 复位/USB 心跳；
-   固定 CI 工具链；~~补 NOTICE Phase 8/11–14~~ **Phase 19 已补至
-   Phase 19**；更新 firmware/README 仍开放。
+7. ~~P2-06~~ **Phase 20 已修复（待上板）**：IWDG 提前启动、五路任务
+   心跳、`Error_Handler()` 软复位（§14）。**P2-09/10**：固定 CI 工具链；
+   ~~补 NOTICE Phase 8/11–14~~ **Phase 19 已补至 Phase 19，Phase 20
+   再补本节**；更新 firmware/README 仍开放。
 8. **合规/HIL 收尾**：自有 VID/PID + INF 签名 + SLA0044/GPL 法务 +
    GPL 源码交付；按 §6.4 完成全量 HIL；cangaroo 发 compat 包。
 
@@ -1249,7 +1249,8 @@ newlib 帧由同一 Docker `arm-none-eabi-gcc 10.3.1` 的 `libc_nano.a`
 | RX FIFO0 每次中断只读一帧 | P2-04 | **已修复（待上板）**：回调 drain 到 `FillLevel == 0` | 代码审查；无 host |
 | RX rearm token 失败分支不归还 | P3（Phase 18 复核建议） | **已修复（待上板）**：`SetRxBuffer()` 失败时归还池块和 token | 代码审查；无 host |
 | F-15 `H0/H1` ON_BUS 切换 | P2-01 同行 | **仍开放**：本次只处理 S/Y | — |
-| P2-05/06/07/08/09/11/12/13/14 | P2 | **仍开放**，见 §5.3 状态说明 | — |
+| P2-05/06 | P2 | **Phase 20 已修复（待上板）**，见 §14 | host 编译/断言；ARM 构建 |
+| P2-07/08/09/11/12/13/14 | P2 | **仍开放**，见 §5.3 状态说明 | — |
 | NOTICE 修改列表 | P2-10 | **已修复**：补至 Phase 19；根 README/firmware README 阶段状态未同步 | 文档审查 |
 
 ### 13.2 代码改动
@@ -1325,15 +1326,167 @@ newlib 帧由同一 Docker `arm-none-eabi-gcc 10.3.1` 的 `libc_nano.a`
   （`SRAMCAN_RF0_NBR`），单帧 ISR 处理时间远小于 1 Mbps 经典帧的
   约 110 µs，持续流量下循环会追平并退出；极端总线错误/时钟异常仍需
   上板观察 `rx_fifo_lost`。`[COMPUTED/INFERRED，中]`
-- F-15（`H0/H1` 在 ON_BUS 切换）与 P2-05/06/07/08/09/11/12/13/14 仍开放，
-  不能因为 Phase 19 通过 host 测试就认为固件可上板/可量产。
+- F-15（`H0/H1` 在 ON_BUS 切换）与 P2-07/08/09/11/12/13/14 仍开放，
+  P2-05/P2-06 已由 Phase 20 修复但仍需上板；不能因为 Phase 19/20
+  通过 host 测试就认为固件可上板/可量产。
 
 ---
 
-## 14. 规则遵守声明
+## 14. Phase 20 修复记录：P2-05 / P2-06（2026-11-07）
+
+### 14.1 状态
+
+| 项 | 级别 | 状态 | 验证 |
+|---|---|---|---|
+| producer 侧 `cdc_transmit()` 丢包不可观测（P2-05） | P2 | **已修复（待上板）**：新增 `cdc_transmit_ex()`；所有入队失败路径按来源累加 count/bytes；`cdc_transmit()` 保持旧 API | 双身份 host 编译/断言；代码审查 |
+| IWDG 早期覆盖/USB 任务心跳/`Error_Handler()`（P2-06） | P2 | **已修复（待上板）**：IWDG 提前到 `HAL_Init()` 后；五路心跳；`Error_Handler()` 记录 `.noinit` 后软复位 | 双身份 ARM 构建；代码审查；无 host |
+| P2-07/08/09/11/12/13/14 | P2 | **仍开放** | — |
+
+### 14.2 代码改动
+
+- `Source/USB_Device/App/usbd_cdc_if.h`
+  - 新增 `usb_tx_reason_t`（`OTHER/RX_ASCII/RX_BIN/ACK_BEL/TX_DONE/
+    STATS/ERROR_EVT/CMD_RESP/BULK_RESP/COUNT`）与
+    `cdc_transmit_ex()` 声明；`cdc_transmit()` API/返回值不变。
+- `Source/USB_Device/App/usbd_cdc_if.c`
+  - `cdc_transmit_ex()` 在 NULL/len=0/len>MTU、会话未配置、池满、
+    池分配失败、队列满六类失败路径累加
+    `usb_tx_enqueue_drop_count[reason]`/`bytes[reason]`；成功路径不变。
+  - 计数更新按 `__get_IPSR()` 选择 `taskENTER_CRITICAL()` 或
+    `taskENTER_CRITICAL_FROM_ISR()`；当前所有调用点都在任务上下文，
+    USB(5)/FDCAN(6) 中断优先级允许 FromISR 临界区，**没有**在 ISR
+    中新增阻塞操作。
+  - `cdc_transmit()` 改为 `USB_TX_REASON_OTHER` 包装；CAN RX ASCII/
+    二进制记录、ACK/BEL、0x82、0x88、0x07、ASCII 命令响应与批量
+    响应（0x83/0x84/0x85/0x86/0x87/0x89/0x8A）改用 `_ex` 传来源。
+  - `cdc_task_monitor()` 增加两个 `[USB_TX_REASON_COUNT]` 快照数组。
+  - P2-06：usbtxTask/usbrxTask 在每轮循环、malloc 1 s 重试、
+    USBD_BUSY 5 s 重试内记心跳。
+- `Source/Bsp/watchdog.c/.h`
+  - 心跳从单一 canrx 扩展为五路（canrx/default/usbtx/usbrx/cantx），
+    时间戳改用 `osKernelGetTickCount()`（SysTick），避免 TIM15 停止时
+    HAL tick 冻结导致“心跳永远新鲜”。
+  - `watchdog_service()` 只在五路心跳全部 ≤1000 ms 时写 `0xAAAA`。
+  - `watchdog_init()` 仍在首次调用时启动 IWDG；新增 `watchdog_note()`。
+- `Source/Core/Src/main.c`
+  - `watchdog_init()` 移到 `HAL_Init()` 之后、`SystemClock_Config()`
+    之前（5 s 启动预算，正常路径约 1.1 s）。
+  - StartDefaultTask 在 1 s 自检、初始化后与主循环中记心跳并喂狗。
+  - `Error_Handler()` 写 `.noinit` magic `"ERHD"` + `error_reg()` 后
+    `NVIC_SystemReset()`；调试器断点仍可定位具体 HAL/USB 失败点。
+  - 其它明确的 fatal 循环（HardFault/NMI/MemManage/BusFault/
+    UsageFault、FreeRTOS `configASSERT`、`_exit`）本次不改：IWDG
+    提前启动后，这些路径停止喂狗，5 s 内由 IWDG 复位；调试时
+    `DBG_IWDG_STOP` 可保留现场。USB/HAL 的错误回调统一走
+    `Error_Handler()`，已覆盖。
+- `Source/Bsp/can.c`
+  - `can_init()` 仅在 `watchdog_is_enabled()==0` 时兜底启动。
+  - `cantxTask` 的信号量等待由 `osWaitForever` 改为 100 ms 超时并记
+    心跳；autobaud 9×500 ms 扫描循环内补记 usbrx 心跳，避免合法
+    扫描被误判为卡死。
+- `tests/host/stubs/usbd_cdc_if.h`、`tests/host/stubs/slcan_stub.c`、
+  `tests/host/slcan_ascii_test.c`：同步 `_ex` 桩与 reason 记录；V/E
+  断言响应来源为 `USB_TX_REASON_CMD_RESP`。
+
+### 14.3 尺寸与静态 RAM
+
+2026-11-07，Docker Ubuntu 22.04 + arm-none-eabi-gcc 10.3.1，`-O2 -g3`：
+
+| 身份 | text | data | bss | RAM（data+bss） | RAM 余量 | Flash（bin） |
+|---|---:|---:|---:|---:|---:|---:|
+| product | 56392 | 528 | 27704 | 28232 / 32768（86.16%） | 4536 | 56960 / 131072（43.46%） |
+| compat | 56428 | 532 | 27708 | 28240 / 32768（86.18%） | 4528 | 57000 / 131072（43.49%） |
+
+- 相对 Phase 19（product 55960/528/27608，RAM 28136；compat
+  55996/532/27612，RAM 28144）：text 与 Flash 均 +432 B，data 不变，
+  bss/RAM 均 +96 B。
+- 新增静态 RAM 构成：`usb_tx_enqueue_drop_count[]` 与
+  `usb_tx_enqueue_drop_bytes[]` 各 9×4 = 36 B（共 72 B）；
+  五路心跳 `heartbeat_ms[5]` 20 B（替代旧 4 B，净 +16 B）；
+  `g_error_handler_magic/code` 8 B（`.noinit`）。合计 +96 B。
+- `cdc_task_monitor()` 的两个快照数组各 36 B，默认
+  `-ffunction-sections -Wl,--gc-sections` 且 monitor 未被调用时会被
+  丢弃（`nm` 中不存在）；临时启用 `cdc_task_monitor()` 后才会占用
+  72 B。调试器也可直接读取静态计数器符号。
+- `.su`：`cdc_transmit_ex` 8 B + `part.0` 40 B（旧 `cdc_transmit`
+  0 B + `part.0` 32 B），调用者最坏栈 +16 B；`usbrxTask` 80 B
+  （旧 88 B）、`usbtxTask` 72 B、`can_rx_process` 56 B、
+  `can_tx_process_once` 80 B、`watchdog_note/service` 各 8 B、
+  `Error_Handler` 8 B。canrxTask 最坏链约 56+48+64 = 168 B < 512 B；
+  usbrxTask 解析最坏链仍由 `snprintf` 主导，约 80+32+~492+64 ≈ 668 B
+  < 1024 B。无栈溢出风险回归。
+- `make IWDG=0 BUILD_DIR=build-noiwdg` 编译通过：product
+  56248/528/27704，RAM 28232，Flash 56816。
+
+### 14.4 验证与 host 覆盖边界
+
+- ARM product/compat 构建成功；新增代码无编译错误，warning 仍为既有
+  的 `unused parameter`/`missing-field-initializers`/`type-limits`。
+- host：`slcan_bin_test`、`slcan_bulk_test`、`slcan_overflow_test`、
+  双身份 `slcan_ascii_test`（含新增 V/E reason 断言）、`bench_ascii`
+  （校验和一致）全部 PASS。
+- Python/例程：`juxi_canfd.py`、`usb_identity.py`、两个 Python 例程
+  与 C 例程 `--self-test` 全部 PASS；`git diff --check` PASS。
+- **host 无覆盖**：`cdc_transmit_ex()` 的计数、五路心跳与
+  `watchdog_service()`、`Error_Handler()` 复位都依赖 FreeRTOS 临界区、
+  IWDG 寄存器和真实任务调度，只能上板验证。
+- 监控快照默认被 GC：如需调试器查看 `*_mon`，临时在 `main.c` 主循环
+  启用 `cdc_task_monitor()`，或直接读 `usb_tx_enqueue_drop_count[]`/
+  `usb_tx_enqueue_drop_bytes[]`。
+
+### 14.5 上板验证（HIL）
+
+1. **USB TX 拥塞按来源计数**：打开 CAN 通道并持续产生 RX，主机暂停
+   `read()` 使 TX 池/队列满；调试器确认
+   `usb_tx_enqueue_drop_count[USB_TX_REASON_RX_ASCII]` 或
+   `[RX_BIN]` 增长、bytes 与丢弃帧长度一致；恢复读取后计数停止增长，
+   设备不死机。批量模式下重复一次 0x02 记录路径。
+2. **逐任务心跳 → IWDG 复位**：用 RTOS-aware 调试器分别 suspend
+   `canrxTask`/`StartDefaultTask`/`usbtxTask`/`usbrxTask`/`cantxTask`
+   之一（内核继续运行），每种情况应在约 5 s 内复位；复位后
+   `0x8A reset_cause` 显示 IWDG。注意 `DBG_IWDG_STOP` 在调试器
+   **halt 内核**时会冻结 IWDG，单纯断点挂起不会复位；需要断点方式
+   验证时先清除 `DBGMCU->APB1FZR1` 的 `DBG_IWDG_STOP` 再继续运行。
+   若调试器不支持单任务 suspend，可临时在该任务插入 >5 s 不记心跳
+   的忙等（测试代码不得进入量产）。
+3. **正常空闲不误复位**：不接 CAN、不插 USB 主机数据，仅供电运行
+   ≥30 min，`uptime_ms` 连续增长、无 IWDG 复位；说明五路周期唤醒
+   覆盖了空闲场景。
+4. **autobaud 不误复位**：批量模式下执行 500 ms autobaud（9 个速率
+   ≈4.5 s），设备不得在扫描期间复位，结束后正常返回 0x85。
+5. **Error_Handler 复位**：在调试器中调用 `Error_Handler()`（或临时
+   制造 `HAL_RCC_ClockConfig()` 失败），确认立即软复位；复位后读
+   `.noinit` 的 `g_error_handler_magic == 0x45524844`、
+   `g_error_handler_code` 为进入时的 `error_reg()`，`0x8A
+   reset_cause` 显示 software reset。
+6. **启动窗口**：确认从 `watchdog_init()` 到第一次成功喂狗 <5 s；
+   人为在初始化中插入 >5 s 阻塞（临时测试代码，不得进入量产）应
+   触发 IWDG 复位。
+
+### 14.6 残余风险
+
+- 五路心跳要求“创建且持续运行”。若 `cdc_task_init()`/`can_init()`
+  的任务/对象创建失败，对应心跳永不更新，设备会进入约 5 s 的
+  复位循环，而 Phase 7 的旧行为是保持 USB 可枚举以便读取错误。
+  这是 P2-06“覆盖所有任务”的明确取舍；调试此类故障时需在
+  复位前用调试器或 `.noinit` 记录捕获 `can_init_errors()`。
+  `[INFERRED，高]`
+- `canrxTask` 在持续 RX 且软件队列始终非空时可能长时间不阻塞，
+  从而饿死同/低优先级的 StartDefaultTask（喂狗者）。该调度风险
+  Phase 20 之前就存在；若 HIL 观察到高负载下 IWDG 复位，应提高
+  喂狗任务优先级或把 `watchdog_service()` 移入更高优先级任务。
+  `[INFERRED，中]`
+- 计数只表示“入队失败”，不表示主机已消费；0x83 的“收到”语义
+  仍未改变。要实现端到端交付确认需主机 ACK，超出 P2-05 范围。
+  `[KNOWN]`
+- 未上板：以上全部运行行为仍属“源码修复、待 HIL”。
+
+---
+
+## 15. 规则遵守声明
 
 - 本报告主体（Phase 14 评估）未修改任何固件代码或 `reference/`；
-  Phase 15/16/17/18/19 的源码修复见 §9/§10/§11/§12/§13。
+  Phase 15/16/17/18/19/20 的源码修复见 §9/§10/§11/§12/§13/§14。
 - 所有“必须上板”的结论均标注未实测；所有数值均给出构建/测试口径。
 - `[RULES I BROKE]`：无。未使用 `[GUESS]`；未把 `[FRAME]` 结论翻译成
   现实结论；未编造法规/引用。

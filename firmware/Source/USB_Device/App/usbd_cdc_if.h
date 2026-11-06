@@ -65,7 +65,24 @@
   */
 
 /* USER CODE BEGIN EXPORTED_TYPES */
-
+/*
+ * [Phase 20] P2-05: cdc_transmit_ex() 的调用来源。入队失败时按来源分别
+ * 累加 usb_tx_enqueue_drop_count/bytes（只用于调试器/监控快照，不进入
+ * 二进制协议）。cdc_transmit() 等价于 USB_TX_REASON_OTHER，保持旧 API。
+ */
+typedef enum
+{
+  USB_TX_REASON_OTHER = 0,
+  USB_TX_REASON_RX_ASCII, /* CAN RX -> ASCII 帧 */
+  USB_TX_REASON_RX_BIN,   /* CAN RX -> 0x02 批量记录 */
+  USB_TX_REASON_ACK_BEL,  /* ASCII TX 完成 ACK/BEL 冲刷 */
+  USB_TX_REASON_TX_DONE,  /* 0x82 TX 完成/丢弃统计 */
+  USB_TX_REASON_STATS,    /* 0x81/0x88 统计响应 */
+  USB_TX_REASON_ERROR_EVT,/* 0x07 错误事件 / ASCII TX 错误 */
+  USB_TX_REASON_CMD_RESP, /* ASCII V/E/命令响应 */
+  USB_TX_REASON_BULK_RESP,/* 0x83/0x84/0x85/0x86/0x87/0x89/0x8A 等 */
+  USB_TX_REASON_COUNT
+} usb_tx_reason_t;
 /* USER CODE END EXPORTED_TYPES */
 
 /**
@@ -111,6 +128,8 @@ uint8_t CDC_Transmit_FS(uint8_t* Buf, uint16_t Len);
 /* USER CODE BEGIN EXPORTED_FUNCTIONS */
 /* 返回 1 表示已成功入队，0 表示池/队列满或参数失败。 */
 int cdc_transmit(uint8_t* buf, uint16_t len);
+/* [Phase 20] 同 cdc_transmit()，但入队失败时按 reason 计入丢弃计数。 */
+int cdc_transmit_ex(uint8_t* buf, uint16_t len, usb_tx_reason_t reason);
 void cdc_task_monitor(void);
 /* [Phase 7] 返回 0 成功，-1 表示 OS 对象/任务创建失败。 */
 int32_t cdc_task_init(void);

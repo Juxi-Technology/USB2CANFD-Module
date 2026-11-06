@@ -30,6 +30,7 @@
 #include "error.h"
 #include "system.h"
 #include "config.h"
+#include "watchdog.h"
 /* USER CODE END INCLUDE */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -100,6 +101,13 @@ static volatile uint32_t usb_tx_busy_retry_count = 0U;
 static volatile uint32_t usb_tx_lock_timeout_count = 0U;
 static volatile uint32_t usb_tx_drop_count = 0U;
 static volatile uint32_t usb_tx_drop_bytes = 0U;
+
+/* [Phase 20] P2-05: 生产端入队失败按来源分类计数。数组下标是
+ * usb_tx_reason_t。cdc_transmit_ex() 的任务与（未来可能的）ISR 调用者
+ * 都可能更新同一个计数器，因此所有写操作都在临界区内完成；成功入队
+ * 不计数，保持原有返回值/行为不变。 */
+static volatile uint32_t usb_tx_enqueue_drop_count[USB_TX_REASON_COUNT] = {0};
+static volatile uint32_t usb_tx_enqueue_drop_bytes[USB_TX_REASON_COUNT] = {0};
 
 /* [Phase 16] P1-04: CDC_DeInit_FS() 在 USB 中断上下文运行（复位/断连/
  * SET_CONFIGURATION(0)）。ISR 只置下面两个 pending 标志，真正的状态复位
@@ -840,6 +848,9 @@ void usbtxTask(void *argument)
 		do
 		{
 			osDelay(1000);
+			// [Phase 20] P2-06: 1 s 重试间隔正好等于心跳过期阈值，
+			// 必须在循环内补记，否则堆耗尽时会被误判为任务卡死。
+			watchdog_note(WATCHDOG_HEARTBEAT_USBTX);
 			tx_buf = pvPortMalloc(SLCAN_MTU*10);
 		} while (tx_buf == NULL);
 	}
@@ -850,6 +861,10 @@ void usbtxTask(void *argument)
   {
     uint8_t configured;
     uint8_t session_end;
+
+    // [Phase 20] P2-06: 每轮循环（含未配置、队列空闲、BUSY 重试）都记
+    // 心跳；最长阻塞点是 100 ms 的 xQueuePeek，远小于 1000 ms 阈值。
+    watchdog_note(WATCHDOG_HEARTBEAT_USBTX);
 
     // [Phase 16/17] 在同一个任务临界区内读取并清除 DeInit pending、
     // 读取 dev_state 与当前会话代际。CDC_DeInit_FS() 先递增代际再置
@@ -1009,6 +1024,9 @@ void usbtxTask(void *argument)
         if (tx_result == USBD_BUSY)
         {
           usb_tx_busy_retry_count++;
+          // [Phase 20] P2-06: BUSY 重试最长 5 s（主机暂停读取属合法场景），
+          // 必须在本循环内持续记心跳，否则 IWDG 会误复位。
+          watchdog_note(WATCHDOG_HEARTBEAT_USBTX);
           if ((HAL_GetTick() - retry_start_ms) >= USB_TX_BUSY_RETRY_MAX_MS)
             break;
           osDelay(1);
@@ -1041,7 +1059,7 @@ static void bulk_send_error_proto(uint8_t code, uint8_t proto)
     int32_t len = slcan_bin_encode_error(buf, sizeof(buf), code, proto);
 
     if (len > 0)
-        cdc_transmit(buf, (uint16_t)len);
+        cdc_transmit_ex(buf, (uint16_t)len, USB_TX_REASON_BULK_RESP);
 }
 
 static void bulk_send_error(uint8_t code)
@@ -1058,7 +1076,7 @@ static void bulk_handle_stats(void)
     can_get_stats(&stats);
     len = slcan_bin_encode_stats(buf, sizeof(buf), &stats, bulk_proto);
     if (len > 0)
-        cdc_transmit(buf, (uint16_t)len);
+        cdc_transmit_ex(buf, (uint16_t)len, USB_TX_REASON_STATS);
 }
 
 static void bulk_handle_tx_batch(void)
@@ -1160,7 +1178,7 @@ static void bulk_handle_autobaud(void)
     len = slcan_bin_encode_autobaud_response(buf, sizeof(buf), &response,
                                              bulk_proto);
     if (len > 0)
-        cdc_transmit(buf, (uint16_t)len);
+        cdc_transmit_ex(buf, (uint16_t)len, USB_TX_REASON_BULK_RESP);
 }
 
 static void bulk_handle_filter(void)
@@ -1194,7 +1212,7 @@ static void bulk_handle_filter(void)
     // 回显实际生效的配置；下一次 can_enable() 才会写入 FDCAN 硬件。
     len = slcan_bin_encode_filter_ack(buf, sizeof(buf), &filter, bulk_proto);
     if (len > 0)
-        cdc_transmit(buf, (uint16_t)len);
+        cdc_transmit_ex(buf, (uint16_t)len, USB_TX_REASON_BULK_RESP);
 }
 
 static void bulk_handle_bus_stats(void)
@@ -1206,7 +1224,8 @@ static void bulk_handle_bus_stats(void)
                                      sizeof(bulk_bus_stats_buf),
                                      &bulk_bus_stats, bulk_proto);
     if (len > 0)
-        cdc_transmit(bulk_bus_stats_buf, (uint16_t)len);
+        cdc_transmit_ex(bulk_bus_stats_buf, (uint16_t)len,
+                        USB_TX_REASON_STATS);
 }
 
 static void bulk_handle_timesync(void)
@@ -1233,7 +1252,8 @@ static void bulk_handle_timesync(void)
                                              &bulk_timesync_response,
                                              bulk_proto);
     if (len > 0)
-        cdc_transmit(bulk_timesync_buf, (uint16_t)len);
+        cdc_transmit_ex(bulk_timesync_buf, (uint16_t)len,
+                        USB_TX_REASON_BULK_RESP);
 }
 
 static void bulk_handle_device_info(void)
@@ -1255,7 +1275,8 @@ static void bulk_handle_device_info(void)
                                        sizeof(bulk_device_info_buf),
                                        &bulk_device_info, bulk_proto);
     if (len > 0)
-        cdc_transmit(bulk_device_info_buf, (uint16_t)len);
+        cdc_transmit_ex(bulk_device_info_buf, (uint16_t)len,
+                        USB_TX_REASON_BULK_RESP);
 }
 
 /* [Phase 7] 如果启动阶段 can_init()/can_enable() 失败，进入批量模式后
@@ -1278,7 +1299,8 @@ static void bulk_send_init_error(void)
                                        sizeof(bulk_init_error_buf), &event,
                                        bulk_proto);
     if (len > 0)
-        cdc_transmit(bulk_init_error_buf, (uint16_t)len);
+        cdc_transmit_ex(bulk_init_error_buf, (uint16_t)len,
+                        USB_TX_REASON_ERROR_EVT);
 }
 
 static void bulk_enter(uint8_t proto)
@@ -1304,7 +1326,7 @@ static void bulk_enter(uint8_t proto)
 
     len = slcan_bin_encode_enter(ack, sizeof(ack), proto, 0U);
     if (len > 0)
-        cdc_transmit(ack, (uint16_t)len);
+        cdc_transmit_ex(ack, (uint16_t)len, USB_TX_REASON_BULK_RESP);
 
     // [Phase 7] 启动阶段初始化失败时，主机进入批量模式后立即能看到
     // 一条 0x07 event=14；正常设备不会发这条记录。
@@ -1319,7 +1341,7 @@ static void bulk_exit(void)
     // 先入队 ACK 再切换编码路径；主机以 0x55 0x7F 作为批量流结束标志。
     len = slcan_bin_encode_exit(ack, sizeof(ack), bulk_proto);
     if (len > 0)
-        cdc_transmit(ack, (uint16_t)len);
+        cdc_transmit_ex(ack, (uint16_t)len, USB_TX_REASON_BULK_RESP);
 
     // [Phase 16] P1-04: 先退出 USB 侧批量标记（之后同一 USB 包内剩余的
     // 字节立即按 ASCII 解析），再退出 CAN 侧批量模式，顺序不可颠倒。
@@ -1381,7 +1403,7 @@ static void bulk_handle_event(slcan_bulk_event_t evt)
         int32_t len = slcan_bin_encode_enter(ack, sizeof(ack), bulk_proto, 0U);
 
         if (len > 0)
-            cdc_transmit(ack, (uint16_t)len);
+            cdc_transmit_ex(ack, (uint16_t)len, USB_TX_REASON_BULK_RESP);
         break;
     }
 
@@ -1446,11 +1468,17 @@ void usbrxTask(void *argument)
     do
     {
       osDelay(1000);
+      // [Phase 20] P2-06: 同 usbtxTask，1 s 重试间隔内补记心跳。
+      watchdog_note(WATCHDOG_HEARTBEAT_USBRX);
       data = pvPortMalloc(SLCAN_MTU);
     } while (data == NULL);
   }
   for (;;)
   {
+    // [Phase 20] P2-06: 最长正常阻塞是 10 ms 的 xQueueReceive；autobaud
+    // 扫描在 can.c 的循环内额外补记心跳。
+    watchdog_note(WATCHDOG_HEARTBEAT_USBRX);
+
     // [Phase 16] P1-04: DeInit ISR 只置位，复位动作全部在本任务上下文。
     // 临界区保证“读-清”不会吞掉刚到达的新 DeInit 事件（USB IRQ 优先级 5
     // 会被 taskENTER_CRITICAL() 屏蔽）。即使清完后 ISR 又置位，下一轮
@@ -1613,11 +1641,13 @@ void usbrxTask(void *argument)
             result = slcan_parse_str(data, data_index);
             if (result == SLCAN_OK)
             {
-              cdc_transmit(SLCAN_RET_OK, SLCAN_RET_LEN);
+              cdc_transmit_ex(SLCAN_RET_OK, SLCAN_RET_LEN,
+                              USB_TX_REASON_CMD_RESP);
             }
             else if (result == SLCAN_ERROR)
             {
-              cdc_transmit(SLCAN_RET_ERR, SLCAN_RET_LEN);
+              cdc_transmit_ex(SLCAN_RET_ERR, SLCAN_RET_LEN,
+                              USB_TX_REASON_CMD_RESP);
             }
             usbrx_parse_state = PARSE_IDLE;
           }
@@ -1664,7 +1694,8 @@ void usbrxTask(void *argument)
               result = slcan_eh_parse_str(data);
               if (result == SLCAN_ERROR)
               {
-                cdc_transmit(SLCAN_RET_ERR, SLCAN_RET_LEN);
+                cdc_transmit_ex(SLCAN_RET_ERR, SLCAN_RET_LEN,
+                                USB_TX_REASON_CMD_RESP);
               }
               usbrx_parse_state = PARSE_IDLE;
             }
@@ -1748,9 +1779,16 @@ uint32_t usb_tx_session_drop_count_mon;
 uint32_t usb_tx_session_drop_bytes_mon;
 uint32_t usb_rx_session_drop_count_mon;
 uint32_t usb_rx_session_drop_bytes_mon;
+// [Phase 20] P2-05 生产端入队失败快照（按 usb_tx_reason_t 下标）。
+// 只供调试器读取；--gc-sections 下若 cdc_task_monitor() 未被引用，这些
+// 快照符号可能被丢弃，可直接读取静态计数器或临时启用 monitor。
+uint32_t usb_tx_enqueue_drop_count_mon[USB_TX_REASON_COUNT];
+uint32_t usb_tx_enqueue_drop_bytes_mon[USB_TX_REASON_COUNT];
 // Process incoming and outgoing USB-CDC data
 void cdc_task_monitor(void)
 {
+  uint32_t i;
+
   usb_tx_Queue_space = uxQueueSpacesAvailable(usb_tx_Queue);
   usb_rx_Queue_space = uxQueueSpacesAvailable(usb_rx_Queue);
   usb_tx_msg_MemPool_space = osMemoryPoolGetSpace(usb_tx_msg_MemPool);
@@ -1765,6 +1803,15 @@ void cdc_task_monitor(void)
   usb_tx_session_drop_bytes_mon = usb_tx_session_drop_bytes;
   usb_rx_session_drop_count_mon = usb_rx_session_drop_count;
   usb_rx_session_drop_bytes_mon = usb_rx_session_drop_bytes;
+
+  // 计数数组可能在任务/ISR 中被更新；用同一临界区取一致快照。
+  taskENTER_CRITICAL();
+  for (i = 0U; i < (uint32_t)USB_TX_REASON_COUNT; i++)
+  {
+    usb_tx_enqueue_drop_count_mon[i] = usb_tx_enqueue_drop_count[i];
+    usb_tx_enqueue_drop_bytes_mon[i] = usb_tx_enqueue_drop_bytes[i];
+  }
+  taskEXIT_CRITICAL();
 }
 
 uint32_t cdc_get_usbrx_stack_free(void)
@@ -1775,9 +1822,42 @@ uint32_t cdc_get_usbrx_stack_free(void)
   return osThreadGetStackSpace(usbrxTaskHandle);
 }
 
+/**
+ * [Phase 20] P2-05: 记录一次入队失败。
+ *
+ * 当前所有 cdc_transmit_ex() 调用点都在任务上下文（Phase 14 起 TXC/错误
+ * 回调不再直接调用），但函数本身保留了 ISR 入队分支；为保证未来新增的
+ * ISR 调用者不会破坏计数，这里按 IPSR 选择 FromISR 临界区。USB(5)/
+ * FDCAN(6) 中断优先级都 >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY，
+ * 因此该临界区是合法的。计数器是 32 位对齐的 volatile 数组；每个来源
+ * 通常只有一个写者，临界区用于防御同一来源在任务/ISR 间被并发更新。
+ */
+static void usb_tx_note_enqueue_drop(usb_tx_reason_t reason, uint16_t len)
+{
+  uint32_t idx = (uint32_t)reason;
+
+  if (idx >= (uint32_t)USB_TX_REASON_COUNT)
+    idx = (uint32_t)USB_TX_REASON_OTHER;
+
+  if (__get_IPSR() != 0U)
+  {
+    UBaseType_t saved = taskENTER_CRITICAL_FROM_ISR();
+    usb_tx_enqueue_drop_count[idx]++;
+    usb_tx_enqueue_drop_bytes[idx] += len;
+    taskEXIT_CRITICAL_FROM_ISR(saved);
+  }
+  else
+  {
+    taskENTER_CRITICAL();
+    usb_tx_enqueue_drop_count[idx]++;
+    usb_tx_enqueue_drop_bytes[idx] += len;
+    taskEXIT_CRITICAL();
+  }
+}
+
 // Enqueue data for transmission over USB CDC to host
 // 返回 1 表示成功入队；0 表示未配置、池/队列满或参数失败。
-int cdc_transmit(uint8_t *buf, uint16_t len)
+int cdc_transmit_ex(uint8_t *buf, uint16_t len, usb_tx_reason_t reason)
 {
   uint8_t tx_gen;
 
@@ -1785,14 +1865,20 @@ int cdc_transmit(uint8_t *buf, uint16_t len)
   // 且 len 字段是 uint8_t。当前调用方都 <= SLCAN_MTU，这里显式拒绝
   // 非法参数，避免未来新增调用点造成栈/池溢出。
   if ((buf == NULL) || (len == 0U) || (len > SLCAN_MTU))
+  {
+    usb_tx_note_enqueue_drop(reason, len);
     return 0;
+  }
 
   // [Phase 17] 断链/重枚举期间拒绝新消息：CAN TXC 的 ACK/BEL、CAN RX
   // 编码等仍可能在任务上下文调用本函数；若继续入队，它们会在重连后
   // 被当作新会话数据补发。主机仅暂停读取时 dev_state 仍是 CONFIGURED，
   // 消息照常入队并保留（TCP 式背压不变）。
   if (usb_session_snapshot(&tx_gen) == 0U)
+  {
+    usb_tx_note_enqueue_drop(reason, len);
     return 0;
+  }
 
   if (osMemoryPoolGetSpace(usb_tx_msg_MemPool) != 0)
   {
@@ -1819,6 +1905,7 @@ int cdc_transmit(uint8_t *buf, uint16_t len)
       {
         osMemoryPoolFree(usb_tx_msg_MemPool, usb_tx_msg_buf);
         error_assert(ERR_FULLBUF_USBTX);
+        usb_tx_note_enqueue_drop(reason, len);
         return 0;
       }
 
@@ -1827,14 +1914,22 @@ int cdc_transmit(uint8_t *buf, uint16_t len)
     else
     {
       error_assert(ERR_FULLBUF_USBTX);
+      usb_tx_note_enqueue_drop(reason, len);
       return 0;
     }
   }
   else
   {
     error_assert(ERR_FULLBUF_USBTX);
+    usb_tx_note_enqueue_drop(reason, len);
     return 0;
   }
+}
+
+// [Phase 20] 旧 API：不区分来源，等价于 USB_TX_REASON_OTHER。
+int cdc_transmit(uint8_t *buf, uint16_t len)
+{
+  return cdc_transmit_ex(buf, len, USB_TX_REASON_OTHER);
 }
 
 /* USER CODE END PRIVATE_FUNCTIONS_IMPLEMENTATION */

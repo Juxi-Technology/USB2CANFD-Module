@@ -488,15 +488,17 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 			// Report firmware version and remote
 			if (error_reg() == 0U)
 			{
-				cdc_transmit((uint8_t *)fw_id, strlen(fw_id));
+				cdc_transmit_ex((uint8_t *)fw_id, strlen(fw_id),
+				                USB_TX_REASON_CMD_RESP);
 			}
 			else
 			{
 				snprintf(slcan_version, sizeof(slcan_version),
 				         "%s ERR=%08X\r", JUXI_VERSION_TEXT,
 				         (unsigned int)error_reg());
-				cdc_transmit((uint8_t *)slcan_version,
-				             strlen(slcan_version));
+				cdc_transmit_ex((uint8_t *)slcan_version,
+				                strlen(slcan_version),
+				                USB_TX_REASON_CMD_RESP);
 			}
 			return_value = SLCAN_OK_NOT_RESPONSE;
 		}
@@ -519,7 +521,8 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 			snprintf(slcan_errstr, sizeof(slcan_errstr),
 			         "CANable Error Register: %X\r",
 			         (unsigned int)error_reg());
-			cdc_transmit((uint8_t *)slcan_errstr, strlen(slcan_errstr));
+			cdc_transmit_ex((uint8_t *)slcan_errstr, strlen(slcan_errstr),
+			                USB_TX_REASON_CMD_RESP);
 			return_value = SLCAN_OK_NOT_RESPONSE;
 		}
 		else
