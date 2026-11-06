@@ -32,7 +32,7 @@ Class=Ports
 ClassGuid={4D36E978-E325-11CE-BFC1-08002BE10318}
 Provider=%MFGNAME%
 CatalogFile=JuxiUsb2CanFd.cat
-DriverVer=11/06/2026,0.7.0.0
+DriverVer=11/06/2026,1.0.0.0
 
 [Manufacturer]
 %MFGNAME%=Juxi,NTamd64,NTarm64

@@ -31,35 +31,44 @@ firmware/
 
 ## 构建方式
 
-### 方式 A：Makefile / Docker（推荐，Phase 7）
+### 方式 A：Makefile / Docker（推荐，Phase 9）
 
 ```sh
 # 本机有 arm-none-eabi-gcc：
-make -C firmware
+make -C firmware                 # compat（默认）
+make -C firmware compat          # 同上，显式写法
+make -C firmware product         # product（Juxi）
 make -C firmware size
+make -C firmware USB_IDENTITY=product size
 
 # 本机无工具链但有 Docker：
 firmware/scripts/build_arm.sh
+USB_IDENTITY=product firmware/scripts/build_arm.sh
 ```
 
-产物：`firmware/build/firmware.elf/.hex/.map`。
+产物：
+
+| 身份 | 产物 |
+|---|---|
+| compat | `firmware/build/firmware.elf/.hex/.map` |
+| product | `firmware/build-product/firmware-product.elf/.hex/.map` |
+
+品牌/版本/USB 身份的唯一事实源是 `Source/App/juxi_brand.h`。compat 保留
+WeAct 字符串、ST `0x0483:0x5740` 和 `B2` 序列号前缀（cangaroo 兼容）；
+product 使用 Juxi 字符串、pid.codes `0x1209:0x0001` 占位和纯 UID96。
+**product 的 VID/PID 是占位，量产前必须申请自有 VID/PID 并更新 INF**；
+详见 `docs/10`。
 
 Ubuntu/Debian 必须安装 `gcc-arm-none-eabi` **和**
 `libnewlib-arm-none-eabi`（后者提供 C 头文件）；macOS 可
 `brew install --cask gcc-arm-embedded`。Dockerfile 与 CI 已包含依赖。
 
-Phase 7 在本机 Docker（Ubuntu 22.04 + arm-none-eabi-gcc 10.3）实际构建成功：
-
-```
-RAM:   32040 B / 32768 B  (97.78%)
-FLASH: 55580 B / 131072 B (42.40%)
-text=55000  data=540  bss=31496
-```
-
-`USB_IDENTITY=product` 与 `IWDG=0` 变体也已编译通过。初次链接因新增
-复位捕获/设备信息/IWDG 溢出 RAM 296 B，FreeRTOS heap 由 20480 降到
-19456 后通过；实机用 `0x8A` 的 heap_free/heap_min 复核。详见
-`docs/10-构建与量产配置.md`。
+Phase 9 实测（2026-11-06，Docker Ubuntu 22.04 + arm-none-eabi-gcc 10.3）：
+compat `text=55708, data=532, bss=31528`，RAM 32064/32768 B（97.85%），
+Flash 56280/131072 B（42.94%）；product `text=55672, data=528, bss=31528`，
+RAM 32056/32768 B（97.83%），Flash 56240/131072 B（42.91%）。`strings`
+验证两模式无交叉品牌。**目标构建成功不等于实机验证**，实机清单见
+`docs/10 §6`。
 
 ### 方式 B：STM32CubeIDE
 
@@ -74,15 +83,23 @@ text=55000  data=540  bss=31496
 
 > 注意：仓库里预置的 `Source/Debug/WeAct-USB2CANFDV2.hex` 是**上游出货二进制**
 > （MD5 `533a426c762c405b310ec3b40da97993`），不是本仓库修改后的固件；首次构建
-> 会覆盖它。烧录前请确认构建时间/来源。
+> 会覆盖它。烧录前请确认构建时间/来源。**它不是 Phase 9 的发布产物**，发布
+> 一律使用 `build/` 或 `build-product/` 下自己构建的 hex。
+>
+> Phase 9 起品牌字符串由 `App/juxi_brand.h` 统一选择，但
+> `Source/WeAct-USB2CANFDV2.ioc` 仍保留上游的 USB 字符串。若用 CubeMX
+> 重新生成代码，`usbd_desc.h/.c` 可能被覆盖回 WeAct 字符串；重新生成后必须
+> 检查并用 `juxi_brand.h` 的宏恢复。CubeIDE 工程名/文件名也保留上游名称，
+> 仅作历史兼容，不影响 Makefile 产物。
 
 工具链使用 STM32CubeIDE 自带的 GNU Arm Embedded Toolchain（`arm-none-eabi-gcc`）。
 
-> 验证状态（Phase 7，2026-11-06）：ARM 目标构建/链接已在 Docker 中实际完成，
-> 见上；三个 host ASan/UBSan 测试、Python 工具与两个例程自测全部 PASS。
+> 验证状态（Phase 9，2026-11-06）：ARM compat/product 两身份均已在 Docker
+> 中实际链接通过，见上；四个 host ASan/UBSan 测试（ASCII 测试按两身份各跑
+> 一次）、Python 工具与两个例程自测全部 PASS，`strings` 隔离检查通过。
 > **仍未上板**：IWDG 复位时间、复位原因位组合、`.noinit` 保持、0x8A 的
-> heap/栈余量、USB 身份枚举、Windows INF 安装均需实机验证。详见
-> `docs/10 §6`。
+> heap/栈余量、USB 身份枚举、Windows INF 安装与 cangaroo 识别均需实机
+> 验证。详见 `docs/10 §6`。
 
 ## 主机侧回归测试
 
@@ -127,8 +144,11 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 | 7 | `Source/Bsp/can.c/.h`、`watchdog.c/.h`、`device_info.c/.h`、`main.c`、`FreeRTOSConfig.h`、`STM32G431CBTX_FLASH.ld` | HAL/OS 返回值检查、失败不再死循环、IWDG 5 s、复位原因捕获、0x8A 设备信息、`.noinit`、heap 19456 |
 | 7 | `Source/App/slcan_bin.c/.h`、`slcan_bulk.c/.h`、`Source/USB_Device/App/usbd_cdc_if.c/.h`、`slcan.c` | `0x0A/0x8A` 设备信息记录、`0x07 event=14`、`V` 错误后缀、0x8A 分发 |
 | 7 | `Source/USB_Device/App/usbd_desc.c/.h`、`USB_DRIVER/juxi_usb2canfd.inf` | USB 身份双模式（compat/product）、UID96 序列号、Windows INF 模板 |
+| 9 | `Source/App/juxi_brand.h`、`usbd_desc.h/.c`、`slcan.c`、`device_info.h/.c` | 品牌/版本/USB 身份集中化；compat/product 双模式；序列号前缀、V 响应与 0x8A 版本统一 |
+| 9 | `Makefile`、`Dockerfile`、`scripts/build_arm.sh`、`.github/workflows/ci.yml` | `make product`/`make compat` 构建变体、两身份产物与 CI 字符串隔离检查 |
+| 9 | `docs/10`、`docs/08`、`docs/06`、`docs/07`、根 `README`、`NOTICE`、`tests/`、`examples/`、`tools/` | 产品化文档、两身份测试与示例/工具品牌同步 |
 
-代码注释使用 `[FIX-*]`（Phase 0）与 `[Phase N]`（Phase 1–6）标注。
+代码注释使用 `[FIX-*]`（Phase 0）与 `[Phase N]`（Phase 1–9）标注。
 
 ## GPL-3.0 发布义务（摘要）
 

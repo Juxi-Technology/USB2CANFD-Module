@@ -235,7 +235,8 @@ class SlcanAsciiParser:
             self.frames += 1
             return Event("frame", frame=frame, raw=line + b"\r")
 
-        # 非帧行按文本处理：典型是 "WeAct Studio V1.0.0.0\r"。
+        # 非帧行按文本处理：典型是 "Juxi USB2CANFD V1.0.0\r"
+        # （compat 构建返回 "WeAct Studio V1.0.0.0\r"）。
         self.texts += 1
         return Event(
             "text",
@@ -293,7 +294,7 @@ class FakeSlcanTransport:
     def _handle_line(self, line: bytes) -> None:
         command = chr(line[0])
         if command == "V":
-            self.queue_rx(b"WeAct Studio V1.0.0.0\r")
+            self.queue_rx(b"Juxi USB2CANFD V1.0.0\r")
             return
         if command in "OCSYMAH":
             self.queue_rx(b"\r")
@@ -473,7 +474,7 @@ def self_test() -> int:
     parser = SlcanAsciiParser()
 
     events = send_and_collect(transport, parser, b"V\r", 0.5)
-    check(any(event.kind == "text" and "WeAct" in event.text for event in events), "V response")
+    check(any(event.kind == "text" and "Juxi" in event.text for event in events), "V response")
 
     for command in (b"S6\r", b"Y2\r", b"M0\r", b"H0\r", b"O\r"):
         events = send_and_collect(transport, parser, command, 0.5)

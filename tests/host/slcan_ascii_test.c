@@ -21,12 +21,14 @@
  *   - Extended FD 64-byte line at the SLCAN_MTU boundary.
  *   - DLC table values/bounds and exact ASCII frame encoding.
  *   - Y0/Y6 and invalid S codes are rejected without changing configuration.
+ *   - V response matches the selected identity (compat WeAct / product Juxi).
  */
 #include <stdio.h>
 #include <string.h>
 
 #include "slcan.h"
 #include "can.h"
+#include "juxi_brand.h"
 
 /* Recording stubs (tests/host/stubs/slcan_stub.c). */
 extern can_tx_msg_t stub_tx_frames[];
@@ -185,6 +187,36 @@ static void test_crlf_between_commands(void)
     CHECK(stub_tx_count == 2);
     CHECK(stub_tx_frames[1].data[0] == 0xCCU);
     CHECK(stub_tx_frames[1].data[1] == 0xDDU);
+}
+
+/*
+ * The V response must come from App/juxi_brand.h and match the identity this
+ * test binary was compiled for. CI builds this test twice with
+ * -DUSB_IDENTITY_PRODUCT=0 and =1.
+ */
+static void test_v_version_response(void)
+{
+    static const char expected[] = JUXI_VERSION_STRING;
+    const size_t expected_len = sizeof(expected) - 1U;
+
+    stub_reset();
+    mirror_reset();
+
+    CHECK(feed_str("V\r") == SLCAN_OK_NOT_RESPONSE);
+    CHECK(stub_usb_len == expected_len);
+    CHECK(memcmp(stub_usb_bytes, expected, expected_len) == 0);
+
+#if USB_IDENTITY_PRODUCT
+    /* "Juxi USB2CANFD V1.0.0\r" - CR only, no LF. */
+    CHECK(expected_len == 22U);
+    CHECK(memcmp(expected, "Juxi USB2CANFD V1.0.0\r", 22U) == 0);
+    CHECK(strstr((const char *)stub_usb_bytes, "WeAct") == NULL);
+#else
+    /* Upstream-compatible "WeAct Studio V1.0.0.0\r" - CR only, no LF. */
+    CHECK(expected_len == 22U);
+    CHECK(memcmp(expected, "WeAct Studio V1.0.0.0\r", 22U) == 0);
+    CHECK(strstr((const char *)stub_usb_bytes, "Juxi") == NULL);
+#endif
 }
 
 static void test_fragmented_line(void)
@@ -396,6 +428,7 @@ int main(void)
 
     test_enter_does_not_repeat_tx();
     test_crlf_between_commands();
+    test_v_version_response();
     test_fragmented_line();
     test_length_and_hex_errors();
     test_extended_fd_64_boundary();

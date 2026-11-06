@@ -94,7 +94,7 @@ uint32_t device_info_reset_csr(void)
 
 void device_info_fill(slcan_bin_device_info_t *info)
 {
-    const char *version = JUXI_FW_VERSION;
+    const char *version = JUXI_REPORTED_FW_VERSION;
     size_t version_len;
 
     if (info == NULL)

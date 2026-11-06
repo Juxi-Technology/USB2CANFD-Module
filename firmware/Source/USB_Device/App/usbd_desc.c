@@ -66,8 +66,8 @@
 #define USBD_CONFIGURATION_STRING     "CDC Config"
 #define USBD_INTERFACE_STRING     "CDC Interface"
 
-/* USB_VID/USB_PID/USB_MANUFACTURER/USB_PRODUCT come from usbd_desc.h;
- * see the USB_IDENTITY_PRODUCT switch there. */
+/* USB_VID/USB_PID/USB_MANUFACTURER/USB_PRODUCT come from usbd_desc.h,
+ * which derives them from App/juxi_brand.h (USB_IDENTITY_PRODUCT). */
 
 /* USER CODE BEGIN PRIVATE_DEFINES */
 
@@ -331,24 +331,25 @@ uint8_t * USBD_CDC_InterfaceStrDescriptor(USBD_SpeedTypeDef speed, uint16_t *len
   * @param  None
   * @retval None
   *
-  * [Phase 7] 96-bit UID 的唯一十六进制表示（24 字符）。
-  * compat 模式前置 "B2" 以匹配 cangaroo 的 WeAct V2 识别；product 模式
-  * 直接使用 UID96。UID 按 UID[2] -> UID[1] -> UID[0] 的高位到低位顺序
-  * 输出，同一芯片每次启动结果稳定。
+  * [Phase 9] 96-bit UID 的唯一十六进制表示（24 字符）。序列号前缀由
+  * App/juxi_brand.h 的 JUXI_SERIAL_PREFIX 决定：compat 为 "B2"（匹配
+  * cangaroo 的 WeAct V2 识别），product 为空。UID 按 UID[2] -> UID[1] ->
+  * UID[0] 的高位到低位顺序输出，同一芯片每次启动结果稳定。
   */
 static void Get_SerialNum(void)
 {
+  static const char prefix[] = JUXI_SERIAL_PREFIX;
   uint32_t uid0 = *(const volatile uint32_t *)DEVICE_ID1;
   uint32_t uid1 = *(const volatile uint32_t *)DEVICE_ID2;
   uint32_t uid2 = *(const volatile uint32_t *)DEVICE_ID3;
   uint8_t pos = 2U;
+  uint8_t i;
 
-#if !USB_IDENTITY_PRODUCT
-  USBD_StringSerial[pos++] = 'B';
-  USBD_StringSerial[pos++] = 0U;
-  USBD_StringSerial[pos++] = '2';
-  USBD_StringSerial[pos++] = 0U;
-#endif
+  for (i = 0U; i < (uint8_t)JUXI_SERIAL_PREFIX_CHARS; i++)
+  {
+    USBD_StringSerial[pos++] = (uint8_t)prefix[i];
+    USBD_StringSerial[pos++] = 0U;
+  }
 
   IntToUnicode(uid2, &USBD_StringSerial[pos], 8);
   pos += 16U;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""juxi_canfd: WeAct USB2CANFD 二进制批量模式主机工具。
+"""juxi_canfd: Juxi USB2CANFD 二进制批量模式主机工具。
 
 线格式与固件 firmware/Source/App/slcan_bin.h / slcan_bulk.h 一致：
   - 所有多字节整数为小端序 (LE)
@@ -2734,7 +2734,7 @@ class LoopbackDevice:
         self.device_info = {
             "reset_cause": 0x08,  # IWDG
             "iwdg_enabled": True,
-            "fw_version": "0.7.0",
+            "fw_version": "1.0.0",
             "heap_free": 12345,
             "heap_min": 8000,
             "stack_canrx": 300,
@@ -3527,7 +3527,7 @@ def self_test() -> int:
 
     # 设备信息 0x8A：复位原因位掩码、IWDG、固定 8 字节版本
     info_rec = StreamDecoder(PROTO_V2).feed(
-        encode_device_info(0x09, True, "0.7.0", 12345, 8000, 300, 280,
+        encode_device_info(0x09, True, "1.0.0", 12345, 8000, 300, 280,
                            1000, PROTO_V2)
     )[0]
     check(info_rec["type"] == "device_info", "device info decoded")
@@ -3536,7 +3536,7 @@ def self_test() -> int:
     check(info_rec["reset_cause_primary"] == "iwdg",
           f"device info reset primary, got {info_rec['reset_cause_primary']!r}")
     check(info_rec["iwdg_enabled"] is True, "device info iwdg flag")
-    check(info_rec["fw_version"] == "0.7.0", "device info fw version")
+    check(info_rec["fw_version"] == "1.0.0", "device info fw version")
     check(info_rec["heap_free"] == 12345
           and info_rec["stack_canrx"] == 300
           and info_rec["uptime_ms"] == 1000,
@@ -3604,7 +3604,7 @@ def self_test() -> int:
         check(sync["rtt_ms"] >= 0.0, f"v{proto} loopback timesync rtt")
 
         info = link.query_device_info()
-        check(info["fw_version"] == "0.7.0"
+        check(info["fw_version"] == "1.0.0"
               and info["iwdg_enabled"] is True
               and info["reset_cause_primary"] == "iwdg"
               and info["stack_canrx"] == 300,
@@ -3725,7 +3725,7 @@ def _run_record_loop(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="WeAct USB2CANFD 二进制批量模式主机工具",
+        description="Juxi USB2CANFD 二进制批量模式主机工具",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )

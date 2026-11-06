@@ -107,7 +107,7 @@ static void slcan_parse_line(slcan_ascii_parser_t *parser)
         frame.brs = 1u;
         break;
     default:
-        /* 非帧行（例如 "WeAct Studio V1.0.0.0\r"）不当作协议错误。 */
+        /* 非帧行（例如 "Juxi USB2CANFD V1.0.0\r"）不当作协议错误。 */
         parser->texts++;
         return;
     }
@@ -290,7 +290,7 @@ int main(void)
         "b12381122334455667788\r"
         "r1234\r"
         "R001ABCDE8\r"
-        "WeAct Studio V1.0.0.0\r"
+        "Juxi USB2CANFD V1.0.0\r"
         "t1239AABB\r"
         "t12\r"
         "\r"

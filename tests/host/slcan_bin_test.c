@@ -1424,7 +1424,7 @@ static void test_device_info(void)
     memset(&info, 0, sizeof(info));
     info.reset_cause = SLCAN_BIN_RESET_CAUSE_PIN | SLCAN_BIN_RESET_CAUSE_IWDG;
     info.iwdg_enabled = 1U;
-    memcpy(info.fw_version, "0.7.0", 5U);
+    memcpy(info.fw_version, "1.0.0", 5U);
     info.heap_free = 12345U;
     info.heap_min = 8000U;
     info.stack_canrx = 300U;

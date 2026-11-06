@@ -8,10 +8,14 @@ extern "C"
 
 #include <stdint.h>
 
+#include "juxi_brand.h"
 #include "slcan_bin.h"
 
-/* 固件版本通过 0x8A 的 fw_version[8] 上报（ASCII，NUL 填充）。 */
-#define JUXI_FW_VERSION "0.7.0"
+/*
+ * 0x8A 的 fw_version[8] 使用 JUXI_REPORTED_FW_VERSION（App/juxi_brand.h）：
+ *   product -> "1.0.0"
+ *   compat  -> "1.0.0.0"（与上游 WeAct V 响应一致）
+ */
 
 /*
  * 在 main() 最开头、HAL_Init() 之前调用：读取 RCC->CSR 的复位标志，

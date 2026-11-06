@@ -9,22 +9,40 @@
 #   macOS:         brew install --cask gcc-arm-embedded
 #
 # Usage:
-#   make                        # build/build/firmware.elf/.hex/.map
-#   make size                   # arm-none-eabi-size
+#   make                        # compat identity -> build/firmware.elf/.hex/.map
+#   make compat                 # same as make
+#   make product                # product identity -> build-product/firmware-product.*
+#   make size                   # size of the current identity
+#   make USB_IDENTITY=product size
 #   make clean
-#   make USB_IDENTITY=product   # 0x1209:0x0001 placeholder identity
 #   make IWDG=0                 # compile out the independent watchdog
-#   make BUILD_DIR=build-product USB_IDENTITY=product
+#   make BUILD_DIR=out USB_IDENTITY=product
+#
+# USB_IDENTITY selects the brand/USB identity at compile time:
+#   compat  (default) WeAct strings, ST 0x0483:0x5740, serial prefix "B2"
+#   product           Juxi strings, placeholder 0x1209:0x0001, bare UID96
+# See Source/App/juxi_brand.h and docs/10 for the compliance implications.
 #
 # HAL timebase: Source/Core/Src contains stm32g4xx_hal_timebase_tim.c and no
 # stm32g4xx_hal_timebase_rtc.c. CubeIDE therefore compiles the TIM15 variant
 # only; this Makefile does the same. Do not add the RTC variant: both define
 # HAL_InitTick()/HAL_SuspendTick() and would conflict at link time.
 
-SRC_DIR   := Source
+SRC_DIR      := Source
+USB_IDENTITY ?= compat
+PREFIX       ?= arm-none-eabi-
+
+ifeq ($(USB_IDENTITY),product)
+BUILD_DIR ?= build-product
+TARGET    := firmware-product
+C_DEFS_IDENTITY := -DUSB_IDENTITY_PRODUCT=1
+else ifeq ($(USB_IDENTITY),compat)
 BUILD_DIR ?= build
 TARGET    := firmware
-PREFIX    ?= arm-none-eabi-
+C_DEFS_IDENTITY := -DUSB_IDENTITY_PRODUCT=0
+else
+$(error USB_IDENTITY must be 'compat' or 'product', got '$(USB_IDENTITY)')
+endif
 
 CC      := $(PREFIX)gcc
 AS      := $(PREFIX)gcc -x assembler-with-cpp
@@ -32,18 +50,12 @@ OBJCOPY := $(PREFIX)objcopy
 SIZE    := $(PREFIX)size
 
 # Debug configuration from Source/.cproject. DEBUG is defined there as well.
-C_DEFS := -DUSE_HAL_DRIVER -DSTM32G431xx -DDEBUG
+C_DEFS := -DUSE_HAL_DRIVER -DSTM32G431xx -DDEBUG $(C_DEFS_IDENTITY)
 
 ifeq ($(IWDG),0)
 C_DEFS += -DJUXI_IWDG_ENABLE=0
 else
 C_DEFS += -DJUXI_IWDG_ENABLE=1
-endif
-
-ifeq ($(USB_IDENTITY),product)
-C_DEFS += -DUSB_IDENTITY_PRODUCT=1
-else
-C_DEFS += -DUSB_IDENTITY_PRODUCT=0
 endif
 
 CPU := -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard
@@ -109,9 +121,17 @@ ASM_SOURCES := $(SRC_DIR)/Core/Startup/startup_stm32g431cbtx.s
 OBJECTS := $(addprefix $(BUILD_DIR)/,$(C_SOURCES:.c=.o) $(ASM_SOURCES:.s=.o))
 DEPS    := $(OBJECTS:.o=.d)
 
-.PHONY: all clean size
+.PHONY: all clean size product compat
 
 all: $(BUILD_DIR)/$(TARGET).elf $(BUILD_DIR)/$(TARGET).hex
+
+# Recursive so that the identity-specific BUILD_DIR/TARGET defaults above
+# apply. Command-line variables (IWDG, BUILD_DIR, ...) are inherited.
+product:
+	$(MAKE) USB_IDENTITY=product
+
+compat:
+	$(MAKE) USB_IDENTITY=compat
 
 $(BUILD_DIR)/%.o: %.c Makefile
 	@mkdir -p $(dir $@)

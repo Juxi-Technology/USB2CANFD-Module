@@ -5,12 +5,16 @@
 #include "slcan.h"
 
 #include <string.h>
+#include "juxi_brand.h"
 #include "can.h"
 #include "error.h"
 #include "usbd_cdc_if.h"
 
 // Private variables
-char *fw_id = "WeAct Studio V1.0.0.0\r";
+// [Phase 9] 版本字符串由 App/juxi_brand.h 统一选择：
+//   compat -> "WeAct Studio V1.0.0.0\r"（cangaroo 兼容）
+//   product -> "Juxi USB2CANFD V1.0.0\r"
+char *fw_id = JUXI_VERSION_STRING;
 
 // Private methods
 static uint32_t __std_dlc_code_to_hal_dlc_code(uint8_t dlc_code);
@@ -475,7 +479,7 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 			else
 			{
 				snprintf(slcan_version, sizeof(slcan_version),
-				         "WeAct Studio V1.0.0.0 ERR=%08X\r",
+				         "%s ERR=%08X\r", JUXI_VERSION_TEXT,
 				         (unsigned int)error_reg());
 				cdc_transmit((uint8_t *)slcan_version,
 				             strlen(slcan_version));

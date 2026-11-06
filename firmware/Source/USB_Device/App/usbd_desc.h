@@ -30,7 +30,7 @@
 #include "usbd_def.h"
 
 /* USER CODE BEGIN INCLUDE */
-
+#include "juxi_brand.h"
 /* USER CODE END INCLUDE */
 
 /** @addtogroup STM32_USB_OTG_DEVICE_LIBRARY
@@ -52,60 +52,36 @@
 
 /* USER CODE BEGIN EXPORTED_CONSTANTS */
 /*
- * [Phase 7] USB 身份双模式。
+ * USB identity is selected by USB_IDENTITY_PRODUCT in App/juxi_brand.h.
+ * All mode-dependent strings, VID/PID and the serial prefix live there; this
+ * header only maps them onto the USB_* names used by usbd_desc.c.
  *
- * USB_IDENTITY_PRODUCT=0（默认，compat）:
- *   ST 0x0483:0x5740 + WeAct 字符串 + 序列号 "B2" + UID96。
- *   cangaroo 的 WeAct V2 识别只要求 VID/PID 与该前缀。
- * USB_IDENTITY_PRODUCT=1（product）:
- *   pid.codes 0x1209:0x0001 占位 + Juxi 字符串 + 纯 UID96。
+ * USB_VID/USB_PID/USB_MANUFACTURER/USB_PRODUCT remain overridable with -D
+ * (for example CI or a production build injecting its own allocated VID/PID).
  *
- * 0x1209:0x0001 仅供开发/测试；量产前必须申请自有 VID/PID，
- * 不能把 pid.codes 占位符用于商业产品。见 docs/10。
- *
- * 宏可用 -D 覆盖（例如 CI 或产品构建注入自己的 VID/PID）。
+ * The product VID/PID is a pid.codes placeholder. Compat uses ST's
+ * 0x0483:0x5740. Neither may be used for a shipped product; see docs/10.
  */
-#ifndef USB_IDENTITY_PRODUCT
-#define USB_IDENTITY_PRODUCT 0
-#endif
-
-#if USB_IDENTITY_PRODUCT
 #ifndef USB_VID
-#define USB_VID 0x1209U
+#define USB_VID JUXI_USB_VID
 #endif
 #ifndef USB_PID
-#define USB_PID 0x0001U
+#define USB_PID JUXI_USB_PID
 #endif
 #ifndef USB_MANUFACTURER
-#define USB_MANUFACTURER "Juxi"
+#define USB_MANUFACTURER JUXI_MANUFACTURER
 #endif
 #ifndef USB_PRODUCT
-#define USB_PRODUCT "Juxi USB2CANFD"
-#endif
-#else
-#ifndef USB_VID
-#define USB_VID 0x0483U
-#endif
-#ifndef USB_PID
-#define USB_PID 0x5740U
-#endif
-#ifndef USB_MANUFACTURER
-#define USB_MANUFACTURER "WeAct Studio"
-#endif
-#ifndef USB_PRODUCT
-#define USB_PRODUCT "USB2CANV2 ComPort"
-#endif
+#define USB_PRODUCT JUXI_PRODUCT
 #endif
 
 /*
- * 96-bit UID 编码为 24 个十六进制字符；compat 模式另加 "B2" 前缀。
- * 每个字符在 USB 字符串描述符中占 2 字节（UTF-16LE）。
+ * 96-bit UID encoded as 24 upper-case hex characters. The compat identity
+ * prepends the upstream "B2" marker used by cangaroo's WeAct V2 detection;
+ * the product identity uses the bare UID. Each character occupies 2 bytes
+ * (UTF-16LE) in the USB string descriptor.
  */
-#if USB_IDENTITY_PRODUCT
-#define USB_IDENTITY_SERIAL_CHARS 24U
-#else
-#define USB_IDENTITY_SERIAL_CHARS 26U
-#endif
+#define USB_IDENTITY_SERIAL_CHARS (24U + JUXI_SERIAL_PREFIX_CHARS)
 #define USB_SIZ_STRING_SERIAL (2U + 2U * USB_IDENTITY_SERIAL_CHARS)
 /* USER CODE END EXPORTED_CONSTANTS */
 

@@ -3,8 +3,10 @@
 # Build from the firmware/ directory (this file's parent):
 #   docker build -f Dockerfile -t juxi-usb2canfd-firmware:local .
 #
-# The image bakes build/firmware.elf/.hex/.map. scripts/build_arm.sh copies
-# them out with docker cp.
+# The image bakes the identity-specific artifacts:
+#   compat  -> build/firmware.elf/.hex/.map
+#   product -> build-product/firmware-product.elf/.hex/.map
+# scripts/build_arm.sh copies them out with docker cp.
 FROM ubuntu:22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -26,8 +28,14 @@ ARG IWDG=1
 ARG USB_IDENTITY=compat
 
 RUN make -j"$(nproc)" IWDG="${IWDG}" USB_IDENTITY="${USB_IDENTITY}" \
-    && test -f build/firmware.elf \
-    && test -f build/firmware.hex \
-    && test -f build/firmware.map
+    && if [ "${USB_IDENTITY}" = "product" ]; then \
+         test -f build-product/firmware-product.elf \
+         && test -f build-product/firmware-product.hex \
+         && test -f build-product/firmware-product.map; \
+       else \
+         test -f build/firmware.elf \
+         && test -f build/firmware.hex \
+         && test -f build/firmware.map; \
+       fi
 
 CMD ["/bin/sh"]

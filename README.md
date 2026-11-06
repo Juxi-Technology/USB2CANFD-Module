@@ -1,6 +1,6 @@
 # USB2CANFD-Module
 
-USB 转 CAN FD 模块（自研）—— 当前处于**固件 Phase 7 完成（host 验证 + ARM 目标构建）**阶段；产品规格与硬件设计仍需拍板，尚未在实物上验证。
+USB 转 CAN FD 模块（自研）—— 当前处于**固件 Phase 9 完成（host 验证 + ARM 双身份构建）**阶段；产品规格与硬件设计仍需拍板，尚未在实物上验证。
 
 ## 一句话定位
 
@@ -14,7 +14,7 @@ USB 转 CAN FD 模块（自研）—— 当前处于**固件 Phase 7 完成（ho
 | 参考实现分析 | ✅ 完成 | 见 `docs/01-参考项目分析.md` |
 | 产品规格冻结 | ⏳ 等待决策 | 需回答 `docs/03-待确认问题.md` |
 | 硬件设计 | ⬜ 未开始 | `hardware/` 为空 |
-| 固件开发 | ✅ Phase 0–7 完成（host 验证 + ARM 目标构建） | 基线修复、二进制批量模式、时间戳、CRC16 v2、自动波特率、过滤器、错误事件/总线统计、时间同步、触发录制、cangaroo 协议复核、回放/实时/JSON 工具；Phase 6 全盘复核并修复确认问题；Phase 7 增加 Makefile/Docker/CI 目标构建、IWDG/复位原因/设备信息、USB 身份双模式；串口协议见 `docs/08`、构建与量产见 `docs/10`、复核报告见 `docs/09` |
+| 固件开发 | ✅ Phase 0–9 完成（host 验证 + ARM 双身份构建） | 基线修复、二进制批量模式、时间戳、CRC16 v2、自动波特率、过滤器、错误事件/总线统计、时间同步、触发录制、cangaroo 协议复核、回放/实时/JSON 工具；Phase 6 全盘复核并修复确认问题；Phase 7 增加 Makefile/Docker/CI 目标构建、IWDG/复位原因/设备信息、USB 身份双模式；Phase 9 品牌配置集中化（Juxi/WeAct）、`make product`/`make compat` 构建变体与产品化文档；串口协议见 `docs/08`、构建与量产见 `docs/10`、复核报告见 `docs/09` |
 | 样机与验证 | ⬜ 未开始 | `out/` 用于构建产物与测试记录；尚无实物测试 |
 | 许可证路线 | ✅ 已确认 | GPL-3.0：可基于参考固件修改，衍生固件 GPL-3.0（2026-11-06，见 `docs/05`） |
 
@@ -69,6 +69,7 @@ USB2CANFD-Module/
 - **串口协议文档与例程（Phase 5 后）**：`docs/08-串口协议解析与例程.md` 逐字段说明 ASCII SLCAN、`H1` 增强模式与二进制批量模式（命令/长度/DLC/CRC/错误码/时间戳/典型时序），并标注源码位置与待实机项。`examples/python/` 提供两个仅依赖标准库的例程（内存假设备 `--self-test`），`examples/c/` 提供可移植 C99 ASCII 行解析器与自测。
 - **全盘复核（Phase 6）**：对比上游逐文件复核 Phase 0–6 改动；修复 ERROR_PASSIVE 中断未使能、CDC DeInit 在 ISR 内调用非 ISR 安全队列 API、USB TX 超时路径删除/重建消息池的 UAF 风险、RX 池满时 DeInit 双重释放与 NULL 端点武装、持续 RX 时 USB 任务被饿死的优先级问题、CAN 池稳态占用、ASCII ID/过滤器范围检查、Release 工程漏编 `App/Bsp` 等；详见 `docs/09-全盘复核报告.md`。仍未做目标编译与实机验证。`[未验证]`
 - **目标构建与可靠性（Phase 7）**：新增 `firmware/Makefile`、Dockerfile、`scripts/build_arm.sh` 与 GitHub Actions；在本机 Docker（Ubuntu 22.04 + arm-none-eabi-gcc 10.3）实际构建成功：`text=55000, data=540, bss=31496`，RAM 32040/32768 B（97.78%），Flash 55580/131072 B（42.40%）。初次链接因新增功能溢出 RAM 296 B，FreeRTOS heap 20480→19456 后通过。新增 IWDG（32 kHz LSI，/32，RLR=4999，5 s；默认开启、编译期可关）、复位原因捕获（先读 RCC_CSR 后清、`.noinit` 保存）、设备信息记录 `0x0A/0x8A`（复位原因/IWDG/版本/heap/栈/uptime）、HAL/OS 返回值检查（失败不再 `while(1)`）。USB 身份支持 compat（0x0483:0x5740 + WeAct + `B2`+UID96）与 product（pid.codes 0x1209:0x0001 占位 + Juxi + UID96）两模式，附 Windows INF 模板。详见 `docs/10-构建与量产配置.md`。**目标构建成功不等于实机验证**。`[未上板]`
+- **品牌配置与构建变体（Phase 9）**：品牌/版本/USB 身份集中到 `firmware/Source/App/juxi_brand.h`；`make -C firmware product` 输出 `build-product/firmware-product.elf/.hex/.map`，`make -C firmware` / `make compat` 输出 `build/firmware.*`。compat 保留 `WeAct Studio` / `USB2CANV2 ComPort`、ST `0x0483:0x5740`、序列号 `B2`+UID96 与 `V` 响应 `WeAct Studio V1.0.0.0\r`；product 使用 `Juxi` / `Juxi USB2CANFD`、pid.codes `0x1209:0x0001` 占位、纯 UID96 与 `Juxi USB2CANFD V1.0.0\r`。实测 compat `text=55708, data=532, bss=31528`（RAM 32064/32768 B，97.85%），product `text=55672, data=528, bss=31528`（RAM 32056/32768 B，97.83%）；`strings` 验证两模式无交叉品牌。product 不被原版 cangaroo 识别；量产前必须申请自有 VID/PID、更新/签名 INF，并完成 GPL-3.0 与 ST USB 库 SLA0044 法务审查。详见 `docs/10`。`[未上板]`
 - **许可证**：参考仓库整体为 **GPL-3.0**。已确认接受 GPL 路线：可基于参考固件修改，衍生固件按 GPL-3.0 发布并提供完整源码；详见 `docs/05`。
 
 ## 许可证路线
@@ -80,5 +81,5 @@ USB2CANFD-Module/
 1. 阅读 `docs/03-待确认问题.md`，逐项拍板（P0 问题优先）。
 2. 冻结 `docs/02-产品定位与需求草案.md` 中的候选规格。
 3. 启动原理图设计与关键器件询价（CA-IS2062A、STM32G431CBT6 供货）。
-4. 用 `firmware/scripts/build_arm.sh`（或 `make -C firmware`）产出 `firmware/build/firmware.elf/.hex/.map`，烧录后按 `docs/10 §6` 与 `docs/08 §7.4` 验证：IWDG 5 s 复位与复位原因、设备信息 heap/栈余量、USB 身份两模式枚举、目标构建后的真实吞吐/时间戳/自动波特率/错误事件/触发录制；host 测试与目标构建通过不等于固件集成正确。
-5. 同时建立 `docs/05` 的源码/发布合规流程；product 身份量产前申请自有 VID/PID 并完成 Windows 驱动签名。
+4. 用 `firmware/scripts/build_arm.sh`（或 `make -C firmware` / `make -C firmware product`）产出 `firmware/build/firmware.elf/.hex/.map` 或 `firmware/build-product/firmware-product.elf/.hex/.map`，烧录后按 `docs/10 §6` 与 `docs/08 §7.4` 验证：IWDG 5 s 复位与复位原因、设备信息 heap/栈余量、USB 身份两模式枚举、目标构建后的真实吞吐/时间戳/自动波特率/错误事件/触发录制；host 测试与目标构建通过不等于固件集成正确。
+5. 同时建立 `docs/05` 的源码/发布合规流程；product 身份量产前申请自有 VID/PID、更新并签名 Windows INF，按 `docs/10 §4.7` 完成发布前检查，并取得 ST USB 库 SLA0044 与 GPL-3.0 兼容性的法务结论。

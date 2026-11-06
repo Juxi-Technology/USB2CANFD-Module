@@ -9,6 +9,12 @@
 > tarball SHA-256：`935e702bc5156e595b86f9af9d906fb3753c680853ec1599da374da6cf4121b3`。
 > 许可证：GPL-2.0（`LICENSE`）。本次只读取协议行为，未复制其代码。
 > 本地解包路径：`/tmp/cangaroo/src/cangaroo-master`（不进入仓库）。
+>
+> **Phase 9 前提**：本文的设备识别结论只适用于 **compat 构建**
+> （`make -C firmware`，`0x0483:0x5740` + `B2` 前缀）。product 构建
+> （`make -C firmware product`，Juxi 字符串 + 占位 `0x1209:0x0001` +
+> 无 `B2` 前缀）不会被原版 cangaroo 识别；需要修改 cangaroo 探测，或
+> 继续向 cangaroo 用户发布 compat 包。详见 `docs/10 §4.3`。
 
 ## 0. 结论先行
 
@@ -65,11 +71,15 @@ cangaroo，也没有把其代码复制进本仓库。Phase 5 额外做了一次�
 | WeAct USB2CANFD V1 | VID `1155`（0x0483）/ PID `22336`（0x5740），序列号以 `AA` 开头 | 序列号以 `B2` 开头，按 V2 处理 |
 | WeAct USB2CANFD V2 | 同上，序列号以 `B2` 开头 | **匹配** |
 
-本固件 `usbd_desc.c`：
+本固件 `usbd_desc.c`（compat 构建）：
 
-- `USBD_VID 1155`、`USBD_PID 22336`（`usbd_desc.c:65-69`）；
-- `USBD_CDC_SerialStrDescriptor()` 把序列号前两个字符覆盖为 `B2`
-  （`usbd_desc.c:290-292`），满足 `startsWith("B2")`。`[KNOWN，HIGH]`
+- `USB_VID/USB_PID` 由 `App/juxi_brand.h` 选择，compat 为 1155/22336；
+- `Get_SerialNum()` 在 compat 下前置 `B2`，满足 `startsWith("B2")`。
+  `[KNOWN，HIGH]`
+
+上表的“本固件”指 compat 构建。product 构建的 VID/PID、厂商/产品字符串
+和序列号都不同，不匹配以上任何 WeAct 分支；原版 cangaroo 不会把它识别为
+SLCAN 设备。`[KNOWN]`
 
 cangaroo 把该设备标记为 `SLCANInterface::WeActStudio` + `USB2CANFDV2`，
 `supports_canfd = true`（`SLCANDriver.cpp:73-95`）。`[KNOWN]`
@@ -268,7 +278,7 @@ tx_errors/...`），不查询设备。`[KNOWN，HIGH]`
 | 命令 | cangaroo 实际发送 | 本固件解析/行为 | 返回 | 结论 |
 |---|---|---|---|---|
 | `C` | `C\r` | `len==1`，`can_disable()`；可在 OFF_BUS 重复 | `\r` | 兼容 |
-| `V` | `V\r` | `len==1`，`cdc_transmit(fw_id)` | `"WeAct Studio V1.0.0.0\r"` | 兼容（CR-only，见 §7） |
+| `V` | `V\r` | `len==1`，`cdc_transmit(fw_id)` | compat `"WeAct Studio V1.0.0.0\r"` / product `"Juxi USB2CANFD V1.0.0\r"` | 兼容（CR-only，见 §7）；product 文本不同，但原版 cangaroo 不用它做设备识别 |
 | `S` 短 | `S0`..`S8`、`S9`..`SD` | `len==2`，索引 0..13 | `\r` / `\a` | 兼容 |
 | `S` 自定义 | `S` + 6 hex，例如 `S01591E\r` | `len==7`，`div/seg1/seg2` → `can_set_bitrate3()` | `\r` / `\a` | 兼容 |
 | `Y` 短 | `Y1`..`Y5` | `len==2`，索引 1..5 | `\r` / `\a` | 兼容 |
