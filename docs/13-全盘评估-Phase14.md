@@ -1,0 +1,707 @@
+# 13 全盘固件评估（Phase 14）
+
+> 评估日期：2026-11-06
+> 评估对象：仓库 `USB2CANFD-Module`，git `main`，HEAD `b8f3884`（17 次提交）
+> 上游基线：`reference/WeAct-USB2CANFDV2-SLCAN/Source`（本地只读快照，未修改）
+> 构建与测试环境：macOS + Docker `juxi-usb2canfd-firmware:local`
+> （Ubuntu 22.04 + arm-none-eabi-gcc 10.3.1，`-O2 -g3`）；host 测试用
+> Apple clang + ASan/UBSan。
+> 方式：全部内联完成；未使用 workflow/子 agent/后台任务；未修改
+> `reference/`；未修改固件代码。
+>
+> **结论先行：当前固件不能上板，更不能出货。** 静态栈分析发现
+> `ledrdyTask` 的 128 B 栈在首次阻塞时必然越过任务栈块边界（P0，见
+> §5.3），会破坏 FreeRTOS heap。host 测试与 ARM 构建全部通过，只证明
+> “编解码逻辑和目标构建正确”，不证明运行时正确。
+>
+> 标签与置信度：`[KNOWN]` 训练/规范/源码事实；`[COMPUTED]` 本次计算或
+> 实测；`[INFERRED]` 推断；`[未上板]/[未实测]` 明确未验证。置信度：
+> 高 ≥80%、中 50–80%、低 20–50%。本报告不使用 `[GUESS]`。
+
+---
+
+## 0. 结论摘要
+
+| 项目 | 结论 | 证据/置信度 |
+|---|---|---|
+| 成熟度 | **原型可用（host 逻辑 + 目标构建）；上板不安全；不可量产** | P0 栈溢出 + 未上板 + 合规未闭环 `[COMPUTED/KNOWN，高]` |
+| 能否出货 | **不能** | P0；VID/PID 占位；SLA0044/GPL 未确认；无 HIL `[KNOWN，高]` |
+| ARM 构建 | product/compat 均通过；Flash 使用 41.66%/41.68%；静态 RAM 85.62%/85.64% | 本次 Docker 实测 `[COMPUTED，高]` |
+| host 测试 | 5 个 C 测试 + 4 个 Python 自测 + C 例程全部 PASS | 本次实测 `[COMPUTED，高]` |
+| 最大风险 | `ledrdyTask` 128 B 栈 → 首次阻塞即堆越界（P0） | `.su` + 反汇编静态计算 `[COMPUTED，高；未上板]` |
+| 第二风险 | `usbrxTask` 512 B 栈在 `E`/`V(error)` 的 newlib-nano `snprintf` 链上约 492 B，叠加 64 B 上下文帧后 556 B > 504 B 可用 | `.su` + 反汇编 `[COMPUTED，高；未上板]` |
+| 内存 | FreeRTOS heap 19456 B，静态估算需求 16872 B，余量 2576 B（13.2%） | `docs/12 §8.3`，未实测 `[COMPUTED，中高；未上板]` |
+| 测试覆盖 | `slcan_bin`/`slcan_bulk` 真实实现覆盖好；USB 解析器、`can.c`、watchdog、device_info 无真实集成测试 | `[KNOWN，高]` |
+| 合规 | GPL-3.0 文件齐全；NOTICE 修改列表停在 Phase 10；VID/PID 为不可用占位 | `[KNOWN，高]` |
+
+---
+
+## 1. 现状盘点
+
+### 1.1 git 阶段列表（17 次提交）
+
+| # | 提交 | 主题 | 主要文件 |
+|---:|---|---|---|
+| 1 | `2bd379d` | 项目立项 | `docs/01–04`、`reference/README` |
+| 2 | `d0d67e2` | fork + Phase 0 基线修复 | `App/slcan.c`、`Bsp/can.c`、`USB_Device/App/usbd_cdc_if.c`、`tests/host/*` |
+| 3 | `6998605` | Phase 1 TX 事件驱动 + 批量协议骨架 | `App/slcan_bin.c/.h`、`Bsp/can.c`、`tests/host/slcan_bin_test.c` |
+| 4 | `5ae229b` | Phase 2 批量模式接入 USB + 时间戳 | `slcan_bulk.c/.h`、`can.c`、`usbd_cdc_if.c`、`tools/juxi_canfd.py` |
+| 5 | `5d751cd` | Phase 3 稳健性 + CRC v2 + autobaud + filters | `slcan_bin.c/.h`、`slcan_bulk.c`、`can.c`、`usbd_cdc_if.c` |
+| 6 | `7ac482f` | Phase 4 错误事件/总线统计/时间同步 | `can.c`、`slcan_bin.c/.h`、`usbd_cdc_if.c` |
+| 7 | `7813913` | Phase 5 cangaroo 兼容收尾 | `tools/juxi_canfd.py`、docs |
+| 8 | `1591ec4` | 协议文档与例程 | `docs/08`、`examples/c`、`examples/python` |
+| 9 | `86100f5` | Phase 6 全盘复核修复 | `can.c`、`usbd_cdc_if.c`、`slcan.c`、`.cproject`、`NOTICE` |
+| 10 | `8f02970` | Phase 7 ARM 构建 + IWDG/复位原因/设备信息 | `Makefile`、`Dockerfile`、`ci.yml`、`watchdog.c/.h`、`device_info.c/.h`、`main.c`、`.ld` |
+| 11 | `df20920` | Phase 8 查表优化 + ACK 批量化 | `slcan.c`、`can.c`、`tests/host/stubs/*`、`bench_ascii.c` |
+| 12 | `8c8533f` | Phase 9 品牌集中化 + 构建变体 | `App/juxi_brand.h`、`usbd_desc.c/.h`、`Makefile`、`build_arm.sh` |
+| 13 | `2472482` | Phase 10 默认 product 身份 + 合规清单 | `juxi_brand.h`、`Makefile`、`Dockerfile`、`ci.yml`、docs |
+| 14 | `4e229cc` | Phase 11 VID/PID 手册 + 一致性工具 | `docs/11`、`tools/usb_identity.py` |
+| 15 | `49c4cac` | Phase 12 静态 RAM 优化 | `FreeRTOSConfig.h`、`usbd_conf.h`、`docs/12` |
+| 16 | `dc38e94` | Phase 13 关闭 newlib reent | `FreeRTOSConfig.h`、`docs/12` |
+| 17 | `b8f3884` | Phase 14 TX ACK 计数化 | `can.c`、`usbd_cdc_if.c`、`docs/12` |
+
+> 说明：Phase 6 对应 `86100f5`；没有单独的 “Phase 11 固件” 提交，
+> `4e229cc` 是工具/文档提交。`[KNOWN，git log]`
+
+### 1.2 相对上游的改动摘要
+
+`diff -rq reference/WeAct-USB2CANFDV2-SLCAN/Source firmware/Source`：
+
+| 类别 | 数量 | 说明 |
+|---|---:|---|
+| 共享文件有差异 | 13 | `slcan.c/.h`、`can.c/.h`、`main.c`、`FreeRTOSConfig.h`、`.ld`、`usbd_cdc_if.c/.h`、`usbd_desc.c/.h`、`usbd_conf.h`、`.cproject` |
+| 仅 firmware 新增 | 9 | `slcan_bin.c/.h`、`slcan_bulk.c/.h`、`juxi_brand.h`、`device_info.c/.h`、`watchdog.c/.h` |
+| 仅 reference 有 | 0 | 上游文件未被删除 |
+
+逐文件改动行数（`diff -u` 的 `+/-` 行）：
+
+| 文件 | + | − | 文件 | + | − |
+|---|---:|---:|---|---:|---:|
+| `App/slcan.c` | 199 | 169 | `Bsp/can.c` | 1307 | 101 |
+| `App/slcan.h` | 5 | 2 | `Bsp/can.h` | 47 | 4 |
+| `Core/Inc/FreeRTOSConfig.h` | 57 | 7 | `Core/Src/main.c` | 21 | 4 |
+| `STM32G431CBTX_FLASH.ld` | 12 | 0 | `USB_Device/App/usbd_cdc_if.c` | 649 | 55 |
+| `USB_Device/App/usbd_cdc_if.h` | 6 | 2 | `USB_Device/App/usbd_desc.c` | 30 | 26 |
+| `USB_Device/App/usbd_desc.h` | 32 | 1 | `USB_Device/Target/usbd_conf.h` | 8 | 1 |
+| `.cproject` | 6 | 0 | | | |
+
+新增文件规模：`slcan_bin.c` 1565 行、`slcan_bin.h` 582 行、
+`slcan_bulk.c` 452 行、`slcan_bulk.h` 104 行、`juxi_brand.h` 75 行、
+`device_info.c` 117 行、`watchdog.c` 91 行（含头文件合计 3068 行）。
+`[COMPUTED，diff/源码行数]`
+
+### 1.3 当前功能清单
+
+| 能力 | 状态 | 入口/证据 |
+|---|---|---|
+| ASCII SLCAN `O/C/S/Y/M/A/H/f/F/t/T/r/R/d/D/b/B` | 已实现 | `App/slcan.c:171-707` |
+| ASCII `V` / `E` / `X` | `V` 可用；`E` 可用但无 CR；`X` 恒 BEL | `slcan.c:470-524` |
+| 增强模式 `H1`（`0x80+cmd` 二进制帧） | 已实现 | `slcan.c:709-936`；`usbd_cdc_if.c:1015-1024,1134-1169` |
+| 二进制批量协议 v1/v2 | 已实现 | `slcan_bin.c/.h`、`slcan_bulk.c/.h` |
+| TX 批量 `0x01` / RX 上报 `0x02` | 已实现 | `usbd_cdc_if.c:646-713`、`can.c:1591-1610` |
+| 统计 `0x03/0x83`、TX 完成 `0x82`、错误 `0x84` | 已实现 | `can.c:876-929,1615-1666` |
+| 自动波特率 `0x05/0x85` | 已实现 | `can.c:992-1099` |
+| 过滤器 `0x06/0x86` | 已实现（仅 OFF_BUS） | `can.c:1388-1406`、`usbd_cdc_if.c:748-780` |
+| 错误事件 `0x07/0x87`、总线统计 `0x08/0x88` | 已实现 | `can.c:1853-1960`、`can.c:891-929` |
+| 时间同步 `0x09/0x89` + 32 位扩展时间戳 | 已实现 | `can.c:933-958,1786-1795` |
+| 设备信息 `0x0A/0x8A` | 已实现 | `device_info.c:95-117`、`slcan_bin.c:1404-1474` |
+| IWDG 5 s + 复位原因 + `.noinit` | 已实现（未上板） | `watchdog.c`、`device_info.c`、`.ld:168-180` |
+| USB 双身份（product/compat） | 已实现 | `juxi_brand.h`、`usbd_desc.c/.h` |
+| Makefile/Docker/CI/CubeIDE 工程 | 已实现 | `Makefile`、`Dockerfile`、`ci.yml`、`.cproject` |
+| 主机工具/例程/文档 | 已实现 | `tools/juxi_canfd.py`、`tools/usb_identity.py`、`examples/`、`docs/06–12` |
+
+---
+
+## 2. 正确性复审（重点 Phase 7–14）
+
+### 2.1 `Bsp/watchdog.c`
+
+| 检查项 | 结论 | 证据/标签 |
+|---|---|---|
+| IWDG 时钟与超时 | LSI 32 kHz、PR=3（/32）、RLR=4999 → 5.000 s；编译期 `#error` 校验公式 | `watchdog.c:18-32` `[KNOWN/COMPUTED，高]` |
+| 启动顺序 | `0x5555` → 等 PVU → PR → 等 PVU → RLR → 等 RVU → `0xAAAA` → `0xCCCC`；顺序与 RM 一致 | `watchdog.c:44-58` `[KNOWN，高]` |
+| 喂狗条件 | 仅 `StartDefaultTask` 调用；要求 `canrxTask` 心跳 ≤1000 ms | `watchdog.c:74-90`、`main.c:370-371` `[KNOWN，高]` |
+| 心跳位置 | `can_rx_process()` 顶层与内层 RX 循环每帧更新，空闲 50 ms 超时也更新 | `can.c:1677-1714` `[KNOWN，高]` |
+| 复位原因时机 | `device_info_init()` 在 `main()` 第一行、`HAL_Init()` 之前读 `RCC->CSR`，读完清 `RMVF` | `main.c:91-95`、`device_info.c:62-83` `[KNOWN，高]` |
+| `.noinit` 保持 | `.noinit (NOLOAD)` 位于 `.bss` 之后；启动代码只清 `_sbss.._ebss`；hex 未包含该段 | `.ld:168-180`、`startup_stm32g431cbtx.s:86-88`、`firmware.map:8287-8291` `[COMPUTED，高]` |
+| 覆盖率 | **不覆盖** 早期初始化（`HAL_Init`/`SystemClock_Config`/`MX_USB_Device_Init`）、`usbrxTask`、`usbtxTask`、`cantxTask` | `main.c:339-354`、`usb_device.c:73-85` `[KNOWN，高]` |
+| 早期失败 | `Error_Handler()` 关中断死循环；若发生在 `can_init()`（IWDG 启动）之前，无看门狗复位 | `main.c:402-411`、`usb_device.c:73-85` `[KNOWN，高]` |
+| LSI 偏差 | 5 s 是 32 kHz 标称值；实际超时需上板测 | `[未上板]` |
+
+**结论**：IWDG 的公式、启动序列、心跳耦合在源码层面正确；主要缺口是
+覆盖范围（早期初始化/USB 任务）和早期 `Error_Handler` 无复位。`[COMPUTED，高]`
+
+### 2.2 `Bsp/device_info.c`
+
+| 检查项 | 结论 | 证据/标签 |
+|---|---|---|
+| 读取顺序 | 先读 `RCC->CSR` 到局部变量，再解码，再写 `.noinit`，最后清 `RMVF` | `device_info.c:62-83` `[KNOWN，高]` |
+| 字段编码 | `reset_cause` 位掩码与 `slcan_bin.h:345-352` 一致；`iwdg_enabled` 取 `watchdog_is_enabled()` | `device_info.c:37-59,95-106` `[KNOWN，高]` |
+| 版本字段 | `fw_version[8]`，product `"1.0.0"`、compat `"1.0.0.0"`，NUL 填充 | `juxi_brand.h:49-69`、`device_info.c:107-110` `[KNOWN，高]` |
+| 错误寄存器暴露 | 0x8A 不包含 `can_init_errors`；只能调试器读 `can_get_init_errors()`；`V` 附带 `error_reg()` | `can.h:127-134`、`slcan.c:470-493` `[KNOWN，高]` |
+| 潜在问题 | 上电时 `.noinit` 内容随机，magic 只有 32 位；概率 2^-32，可忽略 | `device_info.c:67-75` `[COMPUTED，高]` |
+| 潜在问题 | `boot_count` 只在 magic 命中时递增，最大 0xFF；无清零命令 | `device_info.c:69-75` `[KNOWN，中]` |
+
+**结论**：复位原因捕获顺序正确；`.noinit` 链接布局经 map/hex 核实。
+未发现新的内存安全问题。`[COMPUTED，高]`
+
+### 2.3 `Bsp/can.c`（Phase 7–14 重点）
+
+#### 2.3.1 Phase 14 ACK 计数与 `can_tx_ack_flush`
+
+| 检查项 | 结论 | 证据/标签 |
+|---|---|---|
+| ISR 是否还调用 `cdc_transmit` | TXC/错误 ISR 只累加计数并释放信号量；`cdc_transmit` 调用点全部在任务上下文 | `can.c:1962-2007,1900-1960`；`grep cdc_transmit` `[KNOWN，高]` |
+| ISR 临界区 | `taskENTER_CRITICAL_FROM_ISR()`；FDCAN IRQ 优先级 6 ≥ `configMAX_SYSCALL_INTERRUPT_PRIORITY=5` | `can.c:1994-1996`、`stm32g4xx_hal_msp.c:130-133`、`FreeRTOSConfig.h:195` `[KNOWN，高]` |
+| 并发保护 | `can_tx_ack_flushing` + `taskENTER_CRITICAL` 防 canrxTask/usbrxTask 并发使用同一 64 B 缓冲 | `can.c:149-161,228-230` `[KNOWN，高]` |
+| 失败回加 | 失败时把本块及剩余 CR 和全部 BEL 加回；只在 epoch 未变且非 bulk 时回加 | `can.c:181-195,215-223` `[KNOWN，高]` |
+| 代际清理 | `can_tx_ack_clear()` 清零计数并递增 `epoch`；在途 flush 每块检查 epoch/bulk | `can.c:236-254,167-174` `[KNOWN，高]` |
+| uint32 回绕 | 1 Mbps 经典 8 B 约 6.8 天、125 kbps 约 55 天；只影响主机 ACK 计数 | `can.c:111-114` `[COMPUTED，高]` |
+| BEL 计数 | 仅在 `can_tx_frame_count > 0` 时累加；每个协议错误回调一个 BEL | `can.c:1929-1946` `[KNOWN，高]` |
+| 模式切换在途块 | 最多一个 ≤64 B 块可能在切到 bulk 后完成；主机必须忽略非 `0x55` 字节 | `can.c:163-231`、`docs/12 §9.1` `[KNOWN，高]` |
+| **0x82 计数竞态** | `can_bulk_send_tx_done()` 读 `total/reported` 与写 `reported` 未同步；usbrxTask 在 autobaud/关通道时重置计数可造成下一次 `0x82` 的 `completed` 下溢成巨大值 | `can.c:52-54,1615-1641,764-816,825-857` `[COMPUTED，中]` |
+| **BEL/CR 记账漂移** | `can_tx_frame_count` 在 TXC 与错误回调分别递减；A1 自动重传下同一帧可能产生多次 BEL/CR；计数漂移后 BEL 的 gate 可能失准 | `can.c:1504-1552,1929-1946,1962-2007` `[INFERRED，中]` |
+| 安全结论 | 未发现新的内存越界/双重释放；ACK 缓冲 64 B ≤ `usb_tx_msg_buf_t.data[139]` | `usbd_cdc_if.c:42-46,1269-1315` `[KNOWN，高]` |
+
+**Phase 14 的正确性判断**：ISR 不再触碰 USB 池/队列，方向正确；
+`cdc_transmit` 失败重试与代际清理逻辑自洽。残余风险在 USB 消费端
+（F-08，见 §4.4）和 `0x82` 计数竞态（低危）。
+
+#### 2.3.2 模式切换、暂停/恢复、错误队列
+
+| 检查项 | 结论 | 证据/标签 |
+|---|---|---|
+| `can_disable()` 顺序 | 先置 `OFF_BUS` → 暂停 TX 任务 → 关 NVIC → 清错误队列 → Stop/DeInit → 切 bulk 0 → 清 TX/RX 队列 → 恢复 TX 任务 | `can.c:764-816` `[KNOWN，高]` |
+| 暂停期间持有 tx_msg | cantxTask 恢复后检查 `bus_state != ON_BUS`，释放并计数；不会带进下一次会话 | `can.c:1494-1501` `[KNOWN，高]` |
+| RX 队列并发消费 | canrxTask 与 `can_drain_rx_queue()` 可能并发，但每条消息只被一个消费者取到；不会双重释放 | `can.c:746-761` `[KNOWN，中高]` |
+| 关闭后残留帧 | canrxTask 可能已取走消息，`C` 响应后才上报；顺序问题，不是内存安全问题 | `can.c:1704-1738` `[INFERRED，中]` |
+| 错误队列 ISR 安全 | `xQueueSendToBackFromISR`；队列满只增 `can_err_drop_count`；`can_err_drain_queue()` 检测 IPSR | `can.c:283-289,391-420` `[KNOWN，高]` |
+| 自动波特率 | OFF_BUS 下逐速率 `can_enable()`→监听 `timeout`→`can_disable()`；`can_rx_suppress` 阻止上报；最多 9×500 ms = 4.5 s | `can.c:992-1099` `[KNOWN，高]` |
+| 过滤器 | 1 标准 + 1 扩展 mask 过滤器；`can_set_*_filter()` 仅 OFF_BUS 保存；`can_enable()` 写入硬件 | `can.c:615-637,1388-1406` `[KNOWN，高]` |
+| 全局过滤器 | `FDCAN_REJECT` 非匹配 + `FDCAN_FILTER_REMOTE`（接受远程帧）；默认 id/mask=0 的语义需上板确认 | `can.c:634-637`、`docs/08 §2.5` `[KNOWN，中；mask 极性未实测]` |
+
+#### 2.3.3 RX 路径
+
+| 检查项 | 结论 | 证据/标签 |
+|---|---|---|
+| 池耗尽 | 读走丢弃并 `can_rx_pool_drop_count++`；不会堵死 FIFO | `can.c:1821-1828` `[KNOWN，高]` |
+| 软件队列满 | 释放块并 `can_rx_enqueue_drop_count++` | `can.c:1837-1841` `[KNOWN，高]` |
+| FIFO 溢出 | 启用 `RX_FIFO0_MESSAGE_LOST` 并计数 | `can.c:642-647,1800-1805` `[KNOWN，高]` |
+| 时间戳扩展 | HAL 先 RX 回调后 TSW；`slcan_bin_extend_timestamp()` 三分支；已有 host 测试 | `can.c:1786-1795`、`slcan_bin_test.c` `[KNOWN，高]` |
+| **FIFO 只读一帧** | HAL 每个 IRQ 只回调一次，回调只 `HAL_FDCAN_GetRxMessage()` 一次；若 FIFO 已累积多帧且 RF0N 是事件标志，剩余帧可能等到下一帧才读 | `can.c:1797-1851`、HAL `stm32g4xx_hal_fdcan.c:2985-2998` `[INFERRED，中；需上板]` |
+| **RX 上报 USB 入队失败** | `can_rx_encode_bin()`/ASCII 路径忽略 `cdc_transmit()` 返回值；帧已释放，无逐帧重试/计数；仅 `ERR_FULLBUF_USBTX` 全局位 | `can.c:1591-1610,1730-1735`、`usbd_cdc_if.c:1269-1315` `[KNOWN，高]` |
+
+### 2.4 `USB_Device/App/usbd_cdc_if.c`
+
+| 检查项 | 结论 | 证据/标签 |
+|---|---|---|
+| 任务优先级 | usbtx/usbrx = `AboveNormal2`（34），高于 canrx/cantx（33）；原因：持续 RX 时 USB 任务不能被饿死 | `usbd_cdc_if.c:63-79`、`docs/09 F-04` `[KNOWN，高]` |
+| TX 超时池处理 | 100 ms 超时只清空队列并归还块，不再删除/重建池 | `usbd_cdc_if.c:592-611` `[KNOWN，高]` |
+| **TX 消费端丢包** | `USBD_CDC_TransmitPacket()` 返回值未检查；BUSY/FAIL 时整批丢失；100 ms 超时清空最多 32 条已入队消息；ACK 的“重试”只保证入队，不保证送达 | `usbd_cdc_if.c:563-611` `[KNOWN，高]` |
+| RX 端点重挂 | 池满/分配失败时显式 `SetRxBuffer(NULL)` 并释放 lock 信号量；usbrxTask 处理完再 re-arm；避免 DeInit 双重释放 | `usbd_cdc_if.c:421-462,1180-1199` `[KNOWN，高]` |
+| `CDC_DeInit_FS` | USB ISR 上下文；`can_set_bulk_mode(0)` 的 flush 返回、clear 用 ISR 临界区、错误队列清空跳过；`osMemoryPoolFree` 对 NULL/静态缓冲安全 | `usbd_cdc_if.c:309-330`、`can.c:143-145,236-254,283-289` `[KNOWN，高]` |
+| 批量解析器 | 进入协商 v1/v2、50 ms 超时、CRC、半帧 100 ms 超时；`slcan_bulk` 缓冲 301 B，最长记录 301 B | `usbd_cdc_if.c:1033-1105,1201-1238`、`slcan_bulk.h:44-48` `[KNOWN，高]` |
+| `cdc_transmit` 返回值 | 池/队列满返回 0；调用方大多忽略（RX/ACK 除外）；ACK 路径会重试 | `usbd_cdc_if.c:1269-1315`、`can.c:181,215,1635` `[KNOWN，高]` |
+| **未检查 pvPortMalloc** | usbtx `tx_buf = pvPortMalloc(1390)`、usbrx `data = pvPortMalloc(139)` 未判 NULL；heap 不足时 memcpy 到 NULL → HardFault | `usbd_cdc_if.c:557,983` `[KNOWN，高]` |
+| **解析状态 ISR 竞态** | `CDC_DeInit_FS()`（USB ISR）复位 `usbrx_parse_state`、`bulk_proto`、`bulk_enter_v2_len`、`bulk_enter_pending_ms` 和 `slcan_bulk` 静态状态，而 usbrxTask 可能正在使用；这些变量未加 `volatile`/临界区 | `usbd_cdc_if.c:122-133,309-330,972-1240`、`slcan_bulk.c:25-41` `[INFERRED，中；F-31 仍开]` |
+| **bulk 进入竞态** | `bulk_enter()` 先 `can_set_bulk_mode(1)`，再置 `bulk_mode_active=1`；USB ISR 可在两步之间执行 `can_set_bulk_mode(0)`，造成“USB 侧 bulk、CAN 侧 ASCII”的不一致，设备可能忽略 ASCII 直到 0x7F/重插 | `usbd_cdc_if.c:866-890,309-330`、`can.c:825-857` `[INFERRED，中]` |
+| 死代码 | `CDC_Transmit_FS()` 忙等 `while (hcdc->TxState);` 无调用者；`UserRx/TxBufferFS` 未引用；`#if 0` 测试任务 | `usbd_cdc_if.c:475-490,517-614` `[KNOWN，高]` |
+
+### 2.5 FreeRTOS 与内存配置
+
+| 检查项 | 结论 | 证据/标签 |
+|---|---|---|
+| `configUSE_TIMERS=0` | 全工程无 `osTimer*`；配套关闭 `configUSE_OS2_TIMER`/`INCLUDE_xTimerPendFunctionCall`/`configUSE_OS2_EVENTFLAGS_FROM_ISR` | `FreeRTOSConfig.h:106-119,146-167` `[KNOWN，高]` |
+| `configUSE_NEWLIB_REENTRANT=0` | 6 个动态任务省 6384 B heap；代价：stdio/errno 全局共享；当前只有 usbrxTask 的 `snprintf`（`V(error)`/`E`） | `FreeRTOSConfig.h:121-143`、`slcan.c:481,504` `[KNOWN，高]` |
+| `configMAX_PRIORITIES=56` | CMSIS-RTOS2 包装层强制；实际最高 34；降优先级不可行 | `FreeRTOSConfig.h:69-74` `[KNOWN，高]` |
+| `configQUEUE_REGISTRY_SIZE=0` | 未使用队列注册表 | `FreeRTOSConfig.h:90-92` `[KNOWN，高]` |
+| 栈溢出检测 | 未定义 `configCHECK_FOR_STACK_OVERFLOW`，默认 0 | `FreeRTOS.h:397-398` `[KNOWN，高]` |
+| malloc 失败钩子 | 未定义 `configUSE_MALLOC_FAILED_HOOK`，默认 0 | `FreeRTOS.h:737-738` `[KNOWN，高]` |
+| `configASSERT` | 关中断死循环；IWDG 已启动时会 5 s 复位，未启动时永久挂起 | `FreeRTOSConfig.h:203-207` `[KNOWN，高]` |
+| 任务栈（字节） | default 512、ledrdy **128**、cantx 512、canrx 512、usbtx 512、usbrx 512 | `main.c:56-66`、`can.c:443-455`、`usbd_cdc_if.c:63-79` `[KNOWN，高]` |
+| `USBD_MAX_STR_DESC_SIZ` | 512→128；当前最长 compat product 36 B，安全；`USBD_GetString()` 无边界检查 | `usbd_conf.h:70-80` `[KNOWN，高]` |
+
+### 2.6 品牌/USB 身份一致性
+
+| 检查项 | 结论 | 证据/标签 |
+|---|---|---|
+| 单一事实源 | `juxi_brand.h` 选择 VID/PID、字符串、版本、序列号前缀 | `juxi_brand.h:37-75` `[KNOWN，高]` |
+| product 默认 | VID:PID `0x1209:0x0001`（pid.codes 占位）、`Juxi`/`Juxi USB2CANFD`、裸 UID96、V `Juxi USB2CANFD V1.0.0\r` | `juxi_brand.h:51-59` `[KNOWN，高]` |
+| compat 显式 | `0x0483:0x5740`（ST）、`WeAct Studio`/`USB2CANV2 ComPort`、`B2`+UID96、V `WeAct Studio V1.0.0.0\r` | `juxi_brand.h:60-69` `[KNOWN，高]` |
+| 0x8A 版本 | product `"1.0.0"`、compat `"1.0.0.0"` | `juxi_brand.h:57,66`、`device_info.c:107-110` `[KNOWN，高]` |
+| serial 长度 | product 50 B、compat 54 B；`Get_SerialNum()` 写入 24/26 个 UTF-16 字符，无越界 | `usbd_desc.h:84-85`、`usbd_desc.c:339-362` `[COMPUTED，高]` |
+| strings 隔离 | product：`Juxi` 7 次、`WeAct` 0 次；compat：`Juxi` 0 次、`WeAct` 5 次 | 本次 `strings` 实测 `[COMPUTED，高]` |
+| INF | `USB\VID_1209&PID_0001[&MI_00]`；4 条硬件 ID；未签名；`CatalogFile` 占位 | `juxi_usb2canfd.inf` `[KNOWN，高]` |
+| 一致性工具 | `usb_identity.py --check --strict` 返回 2，并警告 `0x0001` 位于 pid.codes 保留段 | 本次实测 `[COMPUTED，高]` |
+
+---
+
+## 3. 内存与构建
+
+### 3.1 目标构建（Docker ARM，实测）
+
+命令：
+
+```sh
+firmware/scripts/build_arm.sh                 # product
+USB_IDENTITY=compat firmware/scripts/build_arm.sh
+```
+
+环境：Docker `juxi-usb2canfd-firmware:local`，Ubuntu 22.04，
+arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
+
+| 身份 | text | data | bss(size) | RAM（data+bss） | RAM 余量 | Flash（linker） |
+|---|---:|---:|---:|---:|---:|---:|
+| product | 54040 | 528 | 27528 | **28056 / 32768（85.62%）** | **4712 B** | **54608 / 131072（41.66%）** |
+| compat | 54060 | 532 | 27532 | **28064 / 32768（85.64%）** | **4704 B** | **54632 / 131072（41.68%）** |
+
+- `bss(size) = .bss + .noinit(12) + ._user_heap_stack(2048/2052)`；
+  与 `arm-none-eabi-size -A` 的 section 和一致。`[COMPUTED，高]`
+- 静态 RAM 余量 4712/4704 B 是 32 KB 区域减去 used size 后的空闲；
+  used size 中已包含链接脚本固定预留的 `._user_heap_stack` 2048/2052 B
+  （1 KiB C heap + 1 KiB MSP 栈检查）。FreeRTOS 任务栈在 `ucHeap` 内，
+  不占这块。`[COMPUTED，高]`
+- Flash 余量充足（约 76 KB）；RAM/heap 才是约束。`[COMPUTED，高]`
+- `.noinit` 在 hex 中未出现（最后数据记录到 `0x0800D54F`），
+  `NOLOAD` 生效。`[COMPUTED，高]`
+
+### 3.2 Top RAM 符号（product，`nm -S --size-sort`）
+
+| # | 符号 | 段 | 大小 | 说明 |
+|---:|---|---|---:|---|
+| 1 | `ucHeap` | .bss | 19456 | FreeRTOS heap_4 |
+| 2 | `pxReadyTasksLists` | .bss | 1120 | 56 优先级 × 20 B |
+| 3 | `hpcd_USB_FS` | .bss | 732 | USB PCD 句柄 |
+| 4 | `hUsbDeviceFS` | .bss | 720 | USB Device 句柄 |
+| 5 | `mem.0` | .bss | 544 | `USBD_static_malloc()` CDC 类数据 |
+| 6 | `Idle_Stack.2` | .bss | 512 | CMSIS 静态 idle 栈 |
+| 7 | `bulk_tx_frames` | .bss | 304 | 批量 TX 4 帧暂存 |
+| 8 | `bulk_buf` | .bss | 301 | 批量 RX 记录缓冲 |
+| 9 | `hfdcan1` | .bss | 256 | FDCAN 句柄 |
+| 10 | `can_rx_ascii_buf` | .bss | 139 | ASCII RX 编码缓冲 |
+| 11 | `USBD_StrDesc` | .bss | 128 | 字符串描述符转换缓冲 |
+| 12 | `impure_data` | .data | 96 | newlib 全局状态 |
+
+### 3.3 FreeRTOS heap 估算（未实测）
+
+沿用 `docs/12 §8.3` 的 DWARF/heap_4 口径：
+
+| 对象 | 数量 | 实际占用 | 小计 |
+|---|---:|---:|---:|
+| 任务 TCB（`TCB_t` 92 + 头/对齐） | 6 | 104 | 624 |
+| 任务栈（5×512 + 1×128 + 头） | 6 | 520 / 136 | 2736 |
+| 队列（5 个） | 5 | 216×4 + 344 | 1208 |
+| 信号量（4 个） | 4 | 88 | 352 |
+| 内存池控制块（4 个） | 4 | 128 | 512 |
+| 内存池数组（USB TX 32×140、USB RX 32×64、CAN TX 16×100、CAN RX 16×108） | 4 | 4488+2056+1608+1736 | 9888 |
+| usbtx `tx_buf` / usbrx `data` | 2 | 1400 / 152 | 1552 |
+| **合计** | | | **16872** |
+
+- 可用初值 19456 − 8 = 19448 B；余量 **2576 B（13.2%）**。
+  `[COMPUTED，中高；未上板]`
+- 初始化阶段所有分配单调递增、无中间释放，碎片风险低；
+  运行期消息池只操作预分配数组，不再进 heap。`[INFERRED，中]`
+- **未实测**：必须用 0x8A 的 `heap_free/heap_min` 验证；健康判据建议
+  两者 ≥1.5–2 KB。`[未上板]`
+- 若按 §5.3/§5.4 加大任务栈（ledrdy 128→256、usbrx 512→768），
+  heap 需求增加约 384 B，余量约 2192 B；若 usbrx→1024，余量约 1936 B。
+  必要时把 `configTOTAL_HEAP_SIZE` 加到 20480（静态 RAM 余量
+  4712→3688 B），再复测。`[COMPUTED，中]`
+
+### 3.4 任务栈静态分析（本次新增的关键发现）
+
+以实际 `-O2` 构建的 `.su` 与 ELF 反汇编为准：
+
+| 任务 | 分配栈（字节） | 最深静态调用链 | 链上帧 | 加 64 B 上下文帧 | 结论 |
+|---|---:|---|---:|---:|---|
+| `ledrdyTask` | **128** | `ledrdyTask`→`osThreadFlagsWait`→`xTaskNotifyWait` | 16+48+40 = **104** | **168** | **P0：可用约 120 B，溢出约 48 B** |
+| `usbrxTask`（E/V-error） | 512 | `usbrxTask`→`slcan_parse_str`→`sniprintf`→`_svfiprintf_r`→`_printf_i`→`_printf_common` | 88+32+128+152+52+40 = **492** | **556** | **P1：可用约 504 B，临界/溢出** |
+| `canrxTask` | 512 | `can_rx_process`→`can_tx_ack_flush`→`cdc_transmit` | 56+40+32 = 128 | 192 | 余量充足 |
+| `cantxTask` | 512 | `can_tx_process_once`→HAL FDCAN | 80+20+4 = 104 | 168 | 余量充足 |
+| `usbtxTask` | 512 | `usbtxTask`→memcpy/USBD | 48+… | <256 | 余量充足 |
+| `StartDefaultTask` | 512 | `StartDefaultTask`→`can_init`/`cdc_task_init`/USB init | 8+32+24+… | <300 | 余量充足 |
+
+`[COMPUTED，高；基于实际 .su 与反汇编；未上板]`
+
+**ledrdyTask 计算细节**：
+- 栈块 128 B；`pxPortInitialiseStack()` 初始帧 17 words = 68 B，
+  8 B 对齐后任务起始 SP 距栈底约 120 B。`[COMPUTED]`
+- 任务第一句 `osThreadFlagsWait(0xff, osFlagsWaitAny, 100)` 在无
+  pending flag 时进入 `xTaskNotifyWait` 阻塞；调用帧 104 B 已把 SP
+  推到距栈底约 16 B。`[COMPUTED]`
+- 阻塞时 `portYIELD_WITHIN_API()` 触发 PendSV：硬件异常帧 32 B +
+  R4–R11 32 B = 64 B，SP 越过栈底约 48 B。`[COMPUTED]`
+- 该栈块由 `pvPortMalloc(128)` 分配，越界写入 heap 块头/相邻块；
+  `configCHECK_FOR_STACK_OVERFLOW=0` 不会拦截。`[KNOWN]`
+
+**usbrxTask 计算细节**：
+- 512 B 栈，8 B 对齐后可用约 504 B。`[COMPUTED]`
+- `E` 命令无条件走 `snprintf`；`V` 在 `error_reg()!=0` 时走
+  `snprintf`。`[KNOWN]`
+- newlib-nano `sniprintf` 帧 128 B、`_svfiprintf_r` 152 B、
+  `_printf_i` 52 B、`_printf_common` 40 B；与 usbrxTask/`slcan_parse_str`
+  叠加 492 B。`[COMPUTED]`
+- 1 kHz SysTick 或 USB ISR 在 `snprintf` 期间抢占即再加 64 B；512 B
+  栈不可能长期承受。`[COMPUTED]`
+
+### 3.5 构建体系差异/漂移
+
+| 维度 | Makefile/Docker | CubeIDE Debug | CubeIDE Release |
+|---|---|---|---|
+| 优化 | `-O2` | `-O3`（`.cproject:53-54`） | `-Os`（`.cproject:159-160`） |
+| 源集合 | Core/Src、App、Bsp（filter-out `perf_counter.c`/`printf.c`）、USB、Drivers、FreeRTOS、USB 库 | sourceEntries 含 App/Bsp（`.cproject:100-107,205-212`）；`Bsp/perf_counter.c`、`printf.c` 仍编译 | 同 Debug |
+| 宏 | `USE_HAL_DRIVER`、`STM32G431xx`、`DEBUG`、`USB_IDENTITY_PRODUCT`、`JUXI_IWDG_ENABLE` | 只有 `DEBUG`/`USE_HAL_DRIVER`/`STM32G431xx`；identity 默认 product、IWDG 默认 1 | 只有 `USE_HAL_DRIVER`/`STM32G431xx` |
+| 链接 | `--gc-sections`、`nano.specs`、`nosys.specs` | `.cproject` 未显式列出；依赖 CubeIDE 默认 | 同 Debug |
+| 工具链 | Docker 固定 gcc 10.3.1 | 本机 CubeIDE 工具链 | 同 Debug |
+| 产物 | `firmware/build*/` | `Source/Debug/`（还跟踪了上游 hex） | `Source/Release/` |
+
+- 两套构建都能生成可链接 ELF，但**不是逐字节可复现的同一二进制**；
+  栈/heap 分析（尤其 newlib 版本与 `snprintf` 帧）只对 Docker 构建成立。
+  `[KNOWN，高]`
+- CubeIDE 两个配置都已包含 App/Bsp 源目录与 include 路径（Phase 6 修复
+  保持有效）；未在 CubeIDE 中实际构建，无法确认其默认 `nano.specs`/
+  `gc-sections` 行为。`[KNOWN/INFERRED，中]`
+- `Source/Debug/WeAct-USB2CANFDV2.hex` 是上游预编译 hex（F-18），
+  不是本仓库固件，绝不能用于烧录。`[KNOWN，高]`
+- CI 使用 `ubuntu-latest` 的 `gcc-arm-none-eabi`，未固定版本；与 Docker
+  10.3.1 可能不同，size/栈帧会漂移。`[INFERRED，中]`
+
+---
+
+## 4. 测试与验证覆盖
+
+### 4.1 本次实际运行结果
+
+| 测试 | 命令要点 | 结果 |
+|---|---|---|
+| `slcan_bin_test` | clang ASan/UBSan，真实 `slcan_bin.c` | **PASS**（含 100000 次解码/往返 fuzz） |
+| `slcan_bulk_test` | clang ASan/UBSan，真实 `slcan_bulk.c`+`slcan_bin.c` | **PASS**（含 100000 次字节流/2000 条合法流 fuzz） |
+| `slcan_overflow_test` | clang ASan/UBSan，**解析器镜像** | **PASS**（含 100000 次 fuzz） |
+| `slcan_ascii_test`（compat） | clang ASan/UBSan，真实 `slcan.c` + stubs | **PASS** |
+| `slcan_ascii_test`（product） | 同上 | **PASS** |
+| `bench_ascii` | clang -O2，输出一致性 + 计时 | **PASS**；hex 3.98×、classic 1.26×、FD 64 B **0.28×** |
+| `juxi_canfd.py --self-test` | Python 标准库 | **PASS** |
+| `slcan_ascii_min.py --self-test` | 例程 | **PASS** |
+| `bulk_binary_min.py --self-test` | 例程 | **PASS** |
+| `usb_identity.py --self-test` | 工具自测 | **PASS** |
+| C 例程 | `cc -std=c99 -Werror` | **PASS** |
+| `usb_identity.py --check --strict` | product 身份 | **FAIL（exit 2）**，按设计：占位 VID/PID + 保留段警告 |
+
+### 4.2 覆盖与缺口
+
+| 模块/路径 | 覆盖情况 | 缺口/风险 |
+|---|---|---|
+| `slcan_bin.c` 编解码/CRC/设备信息 | 真实实现，ASan/UBSan + fuzz | 无 |
+| `slcan_bulk.c` 状态机 | 真实实现，ASan/UBSan + fuzz | 无 |
+| `slcan.c` ASCII 命令解析 | 真实实现 + stubs | stubs 不模拟 ON_BUS 下 setter 的 no-op，F-10 不会被测出 |
+| USB RX 解析器（`usbrxTask`） | **逐行镜像** `slcan_overflow_test.c` | 真实 `usbd_cdc_if.c` 未编译/未测试；改一处忘另一处会假 PASS |
+| 批量分发/进入协商（`bulk_enter`/`bulk_exit`） | 镜像 + `slcan_bulk` 真实状态机 | 真实 `bulk_handle_event`/`bulk_enter` 未测 |
+| `watchdog.c` | **无 host 测试** | 只能上板测 IWDG 复位/复位原因 |
+| `device_info.c` | **无 host 测试** | 只能上板测 RCC->CSR/.noinit |
+| `can.c` ACK/ISR/池/autobaud | **无 host 测试** | 依赖 FreeRTOS/HAL，未 mock；Phase 14 逻辑靠代码审查 |
+| FreeRTOS 集成/heap/栈 | **无测试** | 本次静态发现 P0/P1 |
+| USB 描述符/序列号 | `slcan_ascii_test` 只测 V 字符串；`usb_identity.py` 只查源码/INF | `usbd_desc.c` 的 serial 生成未测 |
+| IWDG/复位/错误注入 | 无 | HIL 清单见 §6.4 |
+| cangaroo 实机 | 无 | 只做源码核查（docs/07） |
+
+**结论：host PASS ≠ 固件正确。** 现有测试证明的是编解码/状态机
+边界安全与 ASCII 命令语义，不证明 HAL/FreeRTOS/USB 集成、时序、
+栈/heap、IWDG 或 USB 热插拔。`[KNOWN，高]`
+
+### 4.3 bench 口径问题
+
+- `bench_ascii` 是 **host x86/arm64 微基准**，不是 Cortex-M4 周期。
+  FD 64 B 在原生 `-O2` 下为 **0.28×**，原因是旧的两遍循环被 host
+  clang 自动向量化，而查表循环不能；Cortex-M4 无此路径。
+  `[COMPUTED，高]`
+- 同一机器附加 `-fno-vectorize -fno-slp-vectorize` 时 FD 64 B 为
+  2.29×；这只是补充口径，不是 MCU 结论。`[COMPUTED，中]`
+- bench 不进 CI（运行时间依赖宿主）；`tests/README.md:248` 已说明
+  0.28× 的向量化原因。`[KNOWN，高]`
+- 结论：hex 查表是明确收益；帧编码在 MCU 上预期受益于单遍写入，
+  但需要 DWT/实机复核。`[INFERRED，中]`
+
+### 4.4 CI 覆盖
+
+`.github/workflows/ci.yml` 覆盖：
+
+- host C 测试（ASan/UBSan）、ASCII 双身份测试；
+- Python 自测、C 例程；
+- ARM product/compat 构建、size、strings 品牌隔离；
+- 上传 ELF/HEX/MAP。
+
+未覆盖：
+
+- `bench_ascii`（有意不进 CI）；
+- `usb_identity.py --check`（strict 会按设计失败）；
+- `make IWDG=0`；
+- CubeIDE Debug/Release 构建；
+- 真实 USB 解析器/`can.c`/watchdog/device_info 的集成测试；
+- HIL；CI 未在本机实际执行（本地按相同命令复跑通过）。`[KNOWN，高]`
+
+---
+
+## 5. 残留缺陷/风险清单
+
+> 级别：P0 = 内存破坏/死机/无法启动；P1 = 功能错误、丢帧、协议失步、
+> 构建失败；P2 = 兼容性/健壮性/合规；P3 = 可维护性/文档/风格。
+> “新”表示本次评估首次量化或首次提出；“已知”表示 docs/04/09/10/12
+> 已记录但仍未关闭。
+
+### 5.1 P0
+
+| ID | 问题 | 证据 | 影响 | 建议 | 上板? |
+|---|---|---|---|---|---|
+| **P0-01** | `ledrdyTask` 128 B 栈不足以容纳 `osThreadFlagsWait`/`xTaskNotifyWait` 调用链 + Cortex-M4F 上下文帧；首次阻塞即越过栈块约 48 B | `main.c:63-66,290`；`.su`：16+48+40；CM4F 初始帧 68 B/可用 120 B；阻塞时 PendSV +64 B；`configCHECK_FOR_STACK_OVERFLOW=0` | FreeRTOS heap 块头/相邻块被覆盖；每次启动都可能随机 HardFault 或静默 heap 损坏；**阻断上板** | ledrdy 栈改 256–512 B；启用 `configCHECK_FOR_STACK_OVERFLOW=2`；或改成 `osDelay`/信号量等待并复核 `.su` | 修复后必须 |
+
+### 5.2 P1
+
+| ID | 问题 | 证据 | 影响 | 建议 | 上板? |
+|---|---|---|---|---|---|
+| **P1-01** | `usbrxTask` 512 B 栈在 `E`/`V(error)` 的 newlib-nano `snprintf` 链上约 492 B，叠加 64 B 上下文帧约 556 B > 504 B 可用 | `usbd_cdc_if.c:74-79,972`；`slcan.c:481,504`；`.su`：88+32+128+152+52+40；反汇编 `sniprintf`/`_svfiprintf_r`/`_printf_i`/`_printf_common` | 栈溢出→heap 损坏；E 命令必触发，V(error) 触发；随命令数/中断概率累积 | usbrx 栈 768/1024 B，或把 V/E 改为有界十六进制格式化（不用 snprintf）；HIL 读 `stack_usbrx` | 修复后必须 |
+| **P1-02** | heap 需求 16872 B / 可用 19448 B 为静态估算，未上板；两块 `pvPortMalloc` 未判 NULL；无 malloc 失败钩子 | `FreeRTOSConfig.h:85`；`usbd_cdc_if.c:557,983`；`FreeRTOS.h:737-738`；`docs/12 §8.3` | 若估算偏差/碎片，`memcpy(NULL)` HardFault；USB 任务启动前失败，0x8A 也无法使用 | 上板读 `heap_free/heap_min`；加 NULL 检查 + `configUSE_MALLOC_FAILED_HOOK` | 必须 |
+| **P1-03** | USB TX 消费端 100 ms 超时清空队列；`USBD_CDC_TransmitPacket()` 返回值未检查；BUSY/FAIL 整批丢失；Phase 14 的 ACK 重试只保证入队，不保证送达 | `usbd_cdc_if.c:563-611`；`docs/04` Phase 14 残余；`docs/07 §5.3` 的“不会静默丢失”需收窄 | host 暂停读取/USB 拥塞时丢 ACK、RX、响应；cangaroo 可能少 CR/丢帧 | 检查 `TransmitPacket` 返回值；BUSY 时保留队列/重试；增加消费端丢弃计数；HIL 主机暂停读取测试 | 必须 |
+| **P1-04** | USB ISR 的 `CDC_DeInit_FS()` 复位非 volatile 解析/bulk 状态；`bulk_enter()` 的 `can_bulk_mode`/`bulk_mode_active` 两步写可被 ISR 插入，造成模式不一致 | `usbd_cdc_if.c:122-133,309-330,866-890,972-1240`；`slcan_bulk.c:25-41`；F-31 仍开 | 断链/重枚举边界可能解析错位；极端时 USB 侧 bulk、CAN 侧 ASCII，ASCII 命令被忽略到 0x7F/重插 | ISR 只置 `deinit_pending`，由 usbrxTask 在任务上下文复位；或用临界区/原子状态机 | 必须（HIL 热插拔） |
+
+### 5.3 P2
+
+| ID | 问题 | 证据 | 影响 | 建议 |
+|---|---|---|---|---|
+| **P2-01** | F-10：`S`/`Y` 在 ON_BUS 返回 `\r`，但 `can_set_bitrate*()` 直接 return，速率未变；`H0/H1` 也允许 ON_BUS 切换（F-15） | `slcan.c:235-311,376-402`；`can.c:1101-1207` | 主机误以为配置成功；流式 ASCII 中途切换误解析 | 命令层检查 `OFF_BUS`，否则 BEL；更新 docs |
+| **P2-02** | F-16：`E` 响应无 CR；且 E 走 `snprintf`（与 P1-01 同一路径） | `slcan.c:498-514` | 行解析主机挂起/超时 | 加 `\r`，同时改用有界格式化 |
+| **P2-03** | `0x82` 的 `total/reported` 跨任务读写无同步；autobaud/关通道重置可与 `can_bulk_send_tx_done()` 交错，导致下一次 `completed` 下溢成巨大值 | `can.c:52-54,1615-1641,764-816,825-857` | 主机看到一条错误 0x82；不影响内存 | 用 epoch/临界区保护，或让 send_tx_done 在代际变化时放弃 |
+| **P2-04** | RX FIFO 回调每次只读一帧；HAL 每 IRQ 只回调一次 | `can.c:1797-1851`；HAL `stm32g4xx_hal_fdcan.c:2985-2998` | 突发多帧时后几帧可能延迟到下一帧才读；极端下丢帧 | 回调内 `while (HAL_FDCAN_GetRxFifoFillLevel(...) > 0)` 读取；HIL 3 帧突发 |
+| **P2-05** | RX 上报/ASCII RX 的 `cdc_transmit()` 返回值被忽略，帧已释放，无逐帧重试/计数 | `can.c:1591-1610,1730-1735` | USB TX 拥塞时静默丢 RX；0x83 只统计“收到”，不统计“已交付” | 增加“交付丢弃”计数；或对 RX 记录做有限重试 |
+| **P2-06** | IWDG 只覆盖 defaultTask + canrx 心跳；早期初始化/USB 任务/cantx 不覆盖；`Error_Handler()` 在 IWDG 启动前会永久挂起 | `watchdog.c:74-91`；`main.c:339-354,402-411`；`usb_device.c:73-85` | USB/HAL 初始化失败、早期死循环无法自恢复 | 更早启动 IWDG（或在 Error_Handler 中 `NVIC_SystemReset`）；给 USB 任务加心跳；HIL 复位矩阵 |
+| **P2-07** | TX ACK/BEL 记账：`can_tx_frame_count` 在 TXC/错误回调分别递减；A1 自动重传同一帧可产生多次 BEL/CR；计数漂移后 BEL gate 失准 | `can.c:1504-1552,1929-1946,1962-2007` | 主机看到多余/缺失 BEL/CR；cangaroo tx_errors 偏差 | 维护每帧台账或按 buffer index 跟踪；HIL 无 ACK/A1 |
+| **P2-08** | 每条 ASCII 命令（含 S/Y/M/A/H/f/F/V/E/X）在 switch 前先分配 `tx_msg`；CAN TX 池耗尽时这些非发帧命令返回 BEL | `slcan.c:216-218` | 高 TX 负载下版本/配置查询失败 | 只对帧命令分配；或为命令路径保留块 |
+| **P2-09** | 构建漂移：Makefile -O2（gc/nano/排除死文件）vs CubeIDE Debug -O3/Release -Os；CubeIDE 无 identity/IWDG 宏；CI 工具链未固定 | `Makefile:54-118`、`.cproject:53-54,159-160,204-212`、`ci.yml` | 同一提交可能生成不同 size/栈行为的二进制；栈分析不一定适用于 CubeIDE | 以 Makefile/Docker 为发布构建；固定 CI 工具链；CubeIDE 显式宏/选项 |
+| **P2-10** | `NOTICE` 修改列表停在 Phase 10，未列 Phase 8/11–14；根 README/firmware README 状态停在 Phase 10 | `firmware/NOTICE:21-180`；`README.md`；`firmware/README.md` | GPL-3.0 §5(a) 修改声明汇总不完整；文档与代码不一致 | 补 NOTICE Phase 8/11–14；更新 README（本报告已更新根 README） |
+| **P2-11** | product VID/PID `0x1209:0x0001` 位于 pid.codes 保留段；INF 未签名；SLA0044/GPL 未法务确认；cangaroo 只识别 compat | `juxi_brand.h:52-54`；`tools/usb_identity.py --check --strict`；`docs/10 §4.7`；`docs/07` | 不能量产/出货；默认 product 不被原版 cangaroo 识别 | 申请自有 VID/PID；签名 INF；法务结论；cangaroo 发 compat 包 |
+| **P2-12** | 无 CRS（HSI48 未与 USB SOF 同步）；USB 描述符 `bMaxPower=100 mA`，而隔离收发器典型 105 mA/最大 150 mA | `main.c:184-186`、`usbd_conf.c:84-89`；`usbd_def.h:64-66`；docs/04 F-20/F-21 | 极端温度/批次枚举不稳；USB 供电合规风险 | 启用 CRS 或 HSE 派生 48 MHz；评估 bMaxPower/负载开关；HIL/合规测试 |
+| **P2-13** | 5 Mbps 数据段 TDC 偏移按 `DataPrescaler*DataTimeSeg1` 估算，未读 `PSR.TDCV`；收发器环回延迟未实测 | `can.c:607-613`；docs/04 F-23 | 5 Mbps 高温/低压角 BER 风险 | 实机测 loop delay/`TDCV`，做眼图/BER |
+| **P2-14** | `Source/Debug/WeAct-USB2CANFDV2.hex` 是上游预编译 hex，不是本仓库固件 | `firmware/Source/Debug/`、docs/09 F-18 | 误烧后行为与源码不符 | 移出构建目录或删除；发布脚本禁止使用 |
+
+### 5.4 P3
+
+| ID | 问题 | 证据 | 建议 |
+|---|---|---|---|
+| P3-01 | `error_assert()` 的 `err_reg |= bit` 非原子；任务/ISR 可丢位 | `error.c:15-29` | 临界区或每 bit 独立标志 |
+| P3-02 | `can_get_stats()`/`can_get_bus_stats()` 逐字段读 volatile，快照不一致 | `can.c:876-929` | 关中断/临界区取快照 |
+| P3-03 | `can_tx()` 用 `uxQueueSpacesAvailable` 预检再入队；当前单生产者下安全，未来多生产者会竞态 | `can.c:1430-1460` | 直接入队并处理失败 |
+| P3-04 | `cdc_transmit()` 队列满时 `error_assert`，但调用方多忽略返回值 | `usbd_cdc_if.c:1295-1313` | 统一返回值处理/计数 |
+| P3-05 | `CDC_Receive_FS()` 忽略 `xQueueSendToBackFromISR()` 返回值；当前池/队列不变量下不可达 | `usbd_cdc_if.c:427-432` | 失败计数/丢弃，防御未来改动 |
+| P3-06 | `USBD_MAX_STR_DESC_SIZ=128` + `USBD_GetString()` 无边界检查；未来字符串 >63 字符会溢出 | `usbd_conf.h:70-80` | 加静态断言/编译期长度检查 |
+| P3-07 | `configASSERT` 关中断死循环；IWDG 未启动时永久挂起 | `FreeRTOSConfig.h:203-207` | 改为记录+复位，或确保 IWDG 已启动 |
+| P3-08 | 死代码：`MX_FDCAN1_Init()`、`CDC_Transmit_FS()` 忙等、`printf.c`/`perf_counter.c`、`can_task_monitor()`/`cdc_task_monitor()`、`UserRx/TxBufferFS` | `main.c:219-255`、`usbd_cdc_if.c:475-614`、`Bsp/printf.c`、`Bsp/perf_counter.c` | 删除或明确保留；CubeIDE/Makefile 保持一致 |
+| P3-09 | 启动先闪灯 1 s 再初始化 USB/CAN（F-19）；USB 枚举延迟约 1 s | `main.c:339-346` | 先初始化再闪灯 |
+| P3-10 | `can_enable()` 在 `HAL_FDCAN_Start()` 后再次清零统计；首帧/首次 bus-off 的窄窗口可能丢失 | `can.c:684-698` | 统一在 Start 前清零 |
+| P3-11 | 关闭通道后 canrxTask 可能已取走消息，`C` 响应后才上报；顺序问题 | `can.c:1704-1738` | 接受或加代际标记 |
+| P3-12 | USB DeInit 后 `usb_rx_Queue` 中旧会话字节仍会被 usbrxTask 解析 | `usbd_cdc_if.c:309-330,986-1200` | 代际标记/清队列 |
+| P3-13 | `FDCAN/USB IRQ` 优先级为 6/5（USB 更高）；RX FIFO 仅 3 元素，USB ISR 可延迟 CAN RX | `stm32g4xx_hal_msp.c:130-133`、`usbd_conf.c:95` | 若要降 RX 抖动可交换为 FDCAN=5/USB=6；HIL 验证 |
+| P3-14 | 无 FIFO1/多过滤器；单标准+单扩展过滤器 | `can.c:582-637` | 按产品需求扩展 |
+| P3-15 | 无 ASCII 时间戳/错误帧语法；错误事件仅二进制模式 | docs/07、can.c | 文档明确，或后续扩展 |
+
+### 5.5 已知项对照（用户点名）
+
+| 已知项 | 当前状态 | 结论 |
+|---|---|---|
+| F-08 USB TX 消费端 100 ms 清队列 | **仍存在** | P1-03；Phase 14 只修了 ISR/入队失败重试，消费端未修 |
+| F-10 ON_BUS 短 `S`/`Y` 回 `\r` 但不生效 | **仍存在** | P2-01 |
+| F-16 `E` 响应无 CR | **仍存在** | P2-02 |
+| ACK 模式切换在途块 | **设计接受** | 最多一个 ≤64 B 块；主机忽略非 `0x55`；docs/12 §9.1 |
+| heap/栈未实测 | **仍存在**，且本次静态发现 P0/P1 | 必须上板 0x8A + 修复栈 |
+| IWDG 覆盖范围 | **仍有限** | 只覆盖 defaultTask+canrx；早期初始化/USB 任务不覆盖（P2-06） |
+| reent 约束 | **仍存在** | 只允许 usbrxTask 的 `snprintf`；新增 stdio 必须加锁/恢复 reent（docs/12 §8.4） |
+| cangaroo 200 ms 窗口 | **仍存在** | 正常负载可满足；USB 拥塞/仲裁失败可能超时；消费端丢包会使其更差（P1-03/P2-11） |
+
+---
+
+## 6. 合规与产品化
+
+### 6.1 GPL/NOTICE/LICENSE
+
+| 项 | 状态 | 证据 |
+|---|---|---|
+| GPL-3.0 全文 | 根 `LICENSE` 与 `firmware/LICENSE` 字节一致 | `md5` 相同 `[COMPUTED，高]` |
+| 上游归属 | `firmware/NOTICE` 保留 WeAct 上游、GPL-3.0、修改声明 | `NOTICE:1-20` `[KNOWN，高]` |
+| 修改列表 | 覆盖 Phase 0–10；**缺 Phase 8、Phase 11–14** | `NOTICE:21-180` `[KNOWN，高]` |
+| 源码内修改标记 | 各文件有 `[Phase N]`/`[FIX-*]` 注释 | 源码 `[KNOWN，高]` |
+| 完整对应源码 | 本仓库包含 firmware/tests/tools/docs/构建脚本；发布交付方式未定 | `docs/10 §4.7 d` `[KNOWN，中]` |
+| 第三方声明 | HAL BSD-3、CMSIS Apache-2.0、FreeRTOS MIT、ST USB SLA0044、printf MIT、perf_counter Apache-2.0 | `NOTICE` 末尾 `[KNOWN，高]` |
+| SLA0044 与 GPL 兼容性 | **未确认**，需法务 | `docs/05 L-01`、`docs/10 §4.7 b` `[KNOWN，高]` |
+
+**结论**：GPL 文件与归属完整；NOTICE 的修改声明汇总不完整，属于发布前
+必须补齐的合规文档工作。`[KNOWN，高]`
+
+### 6.2 VID/PID、INF、cangaroo
+
+| 项 | 状态 | 证据 |
+|---|---|---|
+| product VID/PID | `0x1209:0x0001`（pid.codes 占位；工具警告位于保留段 0xxx） | `juxi_brand.h:52-54`；`usb_identity.py --check --strict` `[KNOWN，高]` |
+| compat VID/PID | `0x0483:0x5740`（ST，不可销售） | `juxi_brand.h:61-63` `[KNOWN，高]` |
+| INF | 匹配 `VID_1209&PID_0001[&MI_00]`；4 条硬件 ID；未签名；`CatalogFile`/`DriverVer` 占位 | `juxi_usb2canfd.inf` `[KNOWN，高]` |
+| Windows 驱动 | 未签名 INF 不能作为量产驱动；开发期可用 compat + 系统 CDC 或 Zadig/TESTSIGNING | `docs/10 §4.5` `[KNOWN，高]` |
+| cangaroo | 原版只识别 compat（`0x0483:0x5740` + `B2` 前缀）；默认 product 不被识别 | `docs/07` `[KNOWN，高]` |
+| 品牌隔离 | product ELF 无 `WeAct`；compat ELF 无 `Juxi` | 本次 `strings` 实测 `[COMPUTED，高]` |
+| 商标 | `WeAct` 仅用于归属/compat；`Juxi` 商标未检索 | `docs/10 §4.7 e` `[KNOWN，中]` |
+
+**结论**：合规与产品化均未闭环；即使固件修好，也不能出货。`[KNOWN，高]`
+
+---
+
+## 7. 结论与下一步
+
+### 7.1 成熟度评级
+
+| 维度 | 评级 | 理由 |
+|---|---|---|
+| host 逻辑/协议 | **原型可用** | 编解码/状态机测试充分，fuzz 通过 |
+| 目标构建 | **原型可用** | product/compat 可链接，Flash/RAM 放得下 |
+| 上板运行 | **不安全** | P0 `ledrdyTask` 栈溢出；P1 `usbrxTask` 栈临界；heap 未实测 |
+| 产品化 | **不可量产/不可出货** | P0/P1 + HIL 缺失 + VID/PID/INF/SLA0044/GPL 未闭环 |
+| cangaroo 兼容 | **有条件可用** | 只能用显式 compat；200 ms 窗口/消费端丢包需 HIL |
+
+**一句话**：这是“host 测试和交叉构建做得不错的原型”，不是“准产品”，
+更不是“可量产”。P0 是算术问题，不是概率问题；修复前不要上板做长测。
+`[COMPUTED，高]`
+
+### 7.2 能否出货
+
+**不能。** 最低出货门槛（按优先级）：
+
+1. 修复 P0-01（ledrdy 栈），重跑 `.su`/反汇编复核；
+2. 修复/加固 P1-01（usbrx 栈），HIL 读 `stack_usbrx` 高水位；
+3. 上板验证 heap（`0x8A heap_free/heap_min`）、`can_init_errors==0`；
+4. 完成 §6.4 的 HIL 清单（IWDG、USB 热插拔、ACK 数=帧数、错误注入、
+   持续 RX/TX、电源循环）；
+5. 解决 P1-03 的 USB 消费端丢包与 P1-04 的断链竞态；
+6. 完成 VID/PID、INF 签名、SLA0044/GPL 法务、GPL 源码交付；
+7. 补齐 NOTICE Phase 8/11–14 与 README 状态。
+
+### 7.3 优先级排序的下一步（最多 8 条）
+
+1. **P0-01**：`ledrdyTask` 栈 128→256/512 B；启用
+   `configCHECK_FOR_STACK_OVERFLOW=2`；用 `.su`/反汇编复核；
+   若改栈后 heap 紧张，按 §3.3 加 `configTOTAL_HEAP_SIZE`。
+2. **P1-01**：`usbrxTask` 栈 512→768/1024 B，或把 `V`/`E` 改为
+   有界十六进制格式化；HIL 读 `stack_usbrx`，确认 ≥25% 余量。
+3. **P1-02**：上板读 0x8A `heap_free/heap_min`、`stack_canrx/usbrx`、
+   `can_get_init_errors()`；加两块 `pvPortMalloc` 的 NULL 检查与
+   `configUSE_MALLOC_FAILED_HOOK`。
+4. **P1-03**：检查 `USBD_CDC_TransmitPacket()` 返回值；BUSY/FAIL 时
+   保留队列并重试；不要 100 ms 无条件清空；增加消费端丢弃计数；
+   HIL“主机暂停读取 200 ms/2 s”测试。
+5. **P1-04**：把 USB DeInit 的解析/bulk 复位移到任务上下文
+   （`deinit_pending` 标志），或临界区保护；HIL 反复插拔/枚举 +
+   进入 bulk 边界测试。
+6. **P2-01/02/03/04**：修 F-10（S/Y ON_BUS 回 BEL）、F-16（E 加 CR）、
+   0x82 计数 epoch、RX FIFO 回调 drain-loop；同步更新 docs/07/08/12。
+7. **P2-06/09/10**：IWDG 早期启动/Error_Handler 复位/USB 心跳；
+   固定 CI 工具链；补 NOTICE Phase 8/11–14；更新 firmware/README。
+8. **合规/HIL 收尾**：自有 VID/PID + INF 签名 + SLA0044/GPL 法务 +
+   GPL 源码交付；按 §6.4 完成全量 HIL；cangaroo 发 compat 包。
+
+---
+
+## 8. 附录
+
+### 8.1 本次实测命令与关键输出
+
+```sh
+# ARM 构建（Docker，Ubuntu 22.04 + arm-none-eabi-gcc 10.3.1）
+firmware/scripts/build_arm.sh
+USB_IDENTITY=compat firmware/scripts/build_arm.sh
+
+# 产物
+arm-none-eabi-size build/firmware.elf          # 54040 528 27528
+arm-none-eabi-size build-compat/firmware-compat.elf  # 54060 532 27532
+# 链接器：
+# product RAM 28056/32768 (85.62%), FLASH 54608/131072 (41.66%)
+# compat  RAM 28064/32768 (85.64%), FLASH 54632/131072 (41.68%)
+
+# host 测试
+clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+  -I firmware/Source/App -o /tmp/slcan_bin_test \
+  tests/host/slcan_bin_test.c firmware/Source/App/slcan_bin.c
+/tmp/slcan_bin_test        # PASS
+
+clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+  -I firmware/Source/App -o /tmp/slcan_bulk_test \
+  tests/host/slcan_bulk_test.c firmware/Source/App/slcan_bulk.c \
+  firmware/Source/App/slcan_bin.c
+/tmp/slcan_bulk_test       # PASS
+
+clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+  -I firmware/Source/App -o /tmp/slcan_overflow_test \
+  tests/host/slcan_overflow_test.c firmware/Source/App/slcan_bin.c
+/tmp/slcan_overflow_test   # PASS
+
+for id in 0 1; do
+  clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+    -DUSB_IDENTITY_PRODUCT=$id -I tests/host/stubs -I firmware/Source/App \
+    -o /tmp/slcan_ascii_test_$id tests/host/slcan_ascii_test.c \
+    firmware/Source/App/slcan.c tests/host/stubs/slcan_stub.c
+  /tmp/slcan_ascii_test_$id   # PASS
+done
+
+clang -O2 -I tests/host/stubs -I firmware/Source/App \
+  -o /tmp/bench_ascii tests/host/bench_ascii.c \
+  firmware/Source/App/slcan.c tests/host/stubs/slcan_stub.c
+/tmp/bench_ascii   # PASS；hex 3.98×、classic 1.26×、FD 64 B 0.28×
+
+python3 -I tools/juxi_canfd.py --self-test              # PASS
+python3 -I examples/python/slcan_ascii_min.py --self-test  # PASS
+python3 -I examples/python/bulk_binary_min.py --self-test  # PASS
+python3 -I tools/usb_identity.py --self-test            # PASS
+cc -std=c99 -Wall -Wextra -Werror -DSLCAN_EXAMPLE_MAIN \
+  examples/c/slcan_ascii_parser.c -o /tmp/slcan_ascii_parser
+/tmp/slcan_ascii_parser    # PASS
+python3 -I tools/usb_identity.py --check --strict       # exit 2（按设计）
+```
+
+构建告警：15 条，均为 `-Wall -Wextra` 级别；13 条未使用参数，
+另 1 条 `-Wmissing-field-initializers`（`usbd_desc.c:140`）和 1 条
+`-Wtype-limits`（`usbd_desc.c:348`，product 前缀长度为 0 时
+`i < 0` 恒假）。无编译错误；未使用 `-Werror`。`[COMPUTED，高]`
+
+### 8.2 关键源码位置索引
+
+| 内容 | 位置 |
+|---|---|
+| `ledrdyTask` 栈/等待 | `Core/Src/main.c:63-66,279-323` |
+| `usbrxTask` 栈/`pvPortMalloc` | `USB_Device/App/usbd_cdc_if.c:74-79,557,972-983` |
+| Phase 14 ACK | `Bsp/can.c:104-254,1962-2007` |
+| 0x82 计数 | `Bsp/can.c:42-57,1615-1641` |
+| 模式切换 | `Bsp/can.c:764-857` |
+| USB TX 消费端 | `USB_Device/App/usbd_cdc_if.c:550-613` |
+| USB RX 解析器/DeInit | `USB_Device/App/usbd_cdc_if.c:122-133,309-330,972-1240` |
+| IWDG | `Bsp/watchdog.c:37-91`、`Core/Src/main.c:339-371` |
+| 复位原因 | `Bsp/device_info.c:62-117` |
+| 栈配置 | `Core/Inc/FreeRTOSConfig.h:76-85`；各任务 `osThreadAttr_t` |
+| 品牌/身份 | `App/juxi_brand.h:37-75`、`USB_Device/App/usbd_desc.c/.h` |
+| 构建 | `firmware/Makefile`、`Dockerfile`、`.cproject`、`ci.yml` |
+
+### 8.3 未实测项（明确）
+
+1. IWDG 实际复位时间、LSI 偏差、复位源位组合；
+2. `.noinit` 在各复位源下的保持；
+3. 0x8A 的 heap/stack 数值与 `can_get_init_errors()`；
+4. P0/P1 栈溢出的实机表现与修复后的高水位；
+5. USB 双身份在 Windows/Linux/macOS 的枚举、COM 号、INF；
+6. cangaroo 实机兼容与 200 ms ACK 窗口；
+7. Phase 14 ACK 数=帧数、USB 拥塞重试、BEL 计数、模式切换边界；
+8. RX FIFO 多帧突发、FIFO 溢出、时间戳回绕；
+9. 自动波特率、过滤器 mask 极性、5 Mbps TDC/BER；
+10. 热插拔/反复枚举、主机暂停读取、24 h 满负载；
+11. CI 的 GitHub Actions 实际运行（本机按相同命令复跑）。
+
+---
+
+## 9. 规则遵守声明
+
+- 本报告未修改任何固件代码或 `reference/`；仅新增本文件并更新根
+  `README.md` 状态/索引。
+- 所有“必须上板”的结论均标注未实测；所有数值均给出构建/测试口径。
+- `[RULES I BROKE]`：无。未使用 `[GUESS]`；未把 `[FRAME]` 结论翻译成
+  现实结论；未编造法规/引用。

@@ -1,6 +1,6 @@
 # USB2CANFD-Module
 
-USB 转 CAN FD 模块（自研）—— 当前处于**固件 Phase 10 完成（默认 product 身份 + host 验证 + ARM 双变体构建）**阶段；产品规格与硬件设计仍需拍板，尚未在实物上验证。
+USB 转 CAN FD 模块（自研）—— 当前处于**固件 Phase 14 完成、全盘评估发现 P0/P1 待修**阶段；产品规格与硬件设计仍需拍板，尚未在实物上验证。**评估结论：当前固件不能上板/出货，先修 `ledrdyTask` 栈溢出（P0）与 `usbrxTask` 栈临界（P1），见 `docs/13-全盘评估-Phase14.md`。**
 
 ## 一句话定位
 
@@ -14,7 +14,7 @@ USB 转 CAN FD 模块（自研）—— 当前处于**固件 Phase 10 完成（�
 | 参考实现分析 | ✅ 完成 | 见 `docs/01-参考项目分析.md` |
 | 产品规格冻结 | ⏳ 等待决策 | 需回答 `docs/03-待确认问题.md` |
 | 硬件设计 | ⬜ 未开始 | `hardware/` 为空 |
-| 固件开发 | ✅ Phase 0–10 完成（host 验证 + ARM 双变体构建） | 基线修复、二进制批量模式、时间戳、CRC16 v2、自动波特率、过滤器、错误事件/总线统计、时间同步、触发录制、cangaroo 协议复核、回放/实时/JSON 工具；Phase 6 全盘复核并修复确认问题；Phase 7 增加 Makefile/Docker/CI 目标构建、IWDG/复位原因/设备信息、USB 身份双模式；Phase 9 品牌配置集中化（Juxi/WeAct）与构建变体；Phase 10 默认身份切换为 Juxi product，compat 改为显式变体，并新增发布前合规清单；串口协议见 `docs/08`、构建与量产见 `docs/10`、复核报告见 `docs/09` |
+| 固件开发 | ✅ Phase 0–14 完成（host 验证 + ARM 双变体构建）；⚠️ 全盘评估发现 P0/P1 | 基线修复、二进制批量模式、时间戳、CRC16 v2、自动波特率、过滤器、错误事件/总线统计、时间同步、触发录制、cangaroo 协议复核、回放/实时/JSON 工具；Phase 6 全盘复核并修复确认问题；Phase 7 增加 Makefile/Docker/CI 目标构建、IWDG/复位原因/设备信息、USB 身份双模式；Phase 9 品牌配置集中化（Juxi/WeAct）与构建变体；Phase 10 默认身份切换为 Juxi product，compat 改为显式变体，并新增发布前合规清单；Phase 12 静态 RAM 优化、Phase 13 关闭 newlib reent、Phase 14 TX ACK 计数化；串口协议见 `docs/08`、构建与量产见 `docs/10`、Phase 6 复核见 `docs/09`、内存审计见 `docs/12`、**Phase 14 全盘评估见 `docs/13`（P0 `ledrdyTask` 栈溢出，当前不可上板/出货）** |
 | 样机与验证 | ⬜ 未开始 | `out/` 用于构建产物与测试记录；尚无实物测试 |
 | 许可证路线 | ✅ 已确认 | GPL-3.0：可基于参考固件修改，衍生固件 GPL-3.0（2026-11-06，见 `docs/05`） |
 
@@ -34,7 +34,9 @@ USB2CANFD-Module/
 │   ├── 08-串口协议解析与例程.md   # 逐字段协议解析、hexdump、集成时序、例程索引
 │   ├── 09-全盘复核报告.md         # Phase 6 全盘复核：发现、修复、测试与遗留风险
 │   ├── 10-构建与量产配置.md       # ARM 构建、IWDG/复位原因、设备信息、USB 身份/INF/合规
-│   └── 11-VID-PID申请与产品化操作手册.md # 自有 VID/PID 申请、替换、驱动签名、GPL 交付与法务清单
+│   ├── 11-VID-PID申请与产品化操作手册.md # 自有 VID/PID 申请、替换、驱动签名、GPL 交付与法务清单
+│   ├── 12-内存占用优化.md          # 静态 RAM 审计、heap/栈估算、Phase 12–14 内存变化
+│   └── 13-全盘评估-Phase14.md      # Phase 14 全盘评估：P0/P1 风险、构建/测试实测、出货结论
 ├── examples/                     # 可运行例程（标准库 Python + 可移植 C）
 │   ├── python/slcan_ascii_min.py # ASCII SLCAN 收发 + 内存假设备自测
 │   ├── python/bulk_binary_min.py # 二进制批量模式 + CRC + 完整会话自测
@@ -75,6 +77,7 @@ USB2CANFD-Module/
 - **默认身份切换与发布合规（Phase 10）**：`make -C firmware` 默认构建 product（Juxi），产物 `firmware/build/firmware.elf/.hex/.map`；`make -C firmware compat` 是显式 WeAct 变体，产物 `firmware/build-compat/firmware-compat.elf/.hex/.map`；`make size` 默认 product，`make size-compat` 查看 compat。默认 product 的 `V` 响应为 `Juxi USB2CANFD V1.0.0\r`、`0x8A fw_version` 为 `1.0.0`；compat 仍为四段 `1.0.0.0`。原版 cangaroo 只识别 compat，需要 cangaroo 时必须显式构建 compat。**默认品牌改为 Juxi + 保留 WeAct 归属本身不新增 GPL 风险，但不等于"零法律风险"**：发布前必须完成 `docs/10 §4.7` 的 a–e（自有 VID/PID、ST USB 库 SLA0044 法务确认、Windows INF 签名、GPL-3.0 源码/安装信息交付、商标）。`[未上板]`
 - **VID/PID 产品化（Phase 11）**：新增 `docs/11-VID-PID申请与产品化操作手册.md` 与 `tools/usb_identity.py`。当前 product 仍是 pid.codes 占位 `0x1209:0x0001`（位于保留段，明确不可用），`python3 -I tools/usb_identity.py --check --strict` 会按设计返回非零；申请、替换、Windows INF 签名、GPL 源码交付、SLA0044/商标/CE/FCC 法务清单和验收时间线见 `docs/11`。**申请与法务项均未完成，不能据此对外发货。** `[未完成]`
 - **内存审计与静态 RAM 优化（Phase 12）**：关闭全工程未使用的软件定时器（`configUSE_TIMERS=0`，同时关闭 CMSIS 的 `configUSE_OS2_TIMER` / `configUSE_OS2_EVENTFLAGS_FROM_ISR` / `INCLUDE_xTimerPendFunctionCall`）、队列注册表（8→0），并把 `USBD_MAX_STR_DESC_SIZ` 512→128。product `text=54280, data=528, bss=28600`（RAM **29128/32768 B，88.89%**，余量 **3640 B**），compat `text=54316, data=532, bss=28600`（RAM **29132/32768 B，88.90%**，余量 **3636 B**）；静态 RAM 净减 2928 B、Flash 净减 1392 B。`configMAX_PRIORITIES` 因 CMSIS-RTOS2 无条件要求 56 而**未降**。**新发现（未改代码）**：按 DWARF 推算 FreeRTOS 运行时分配约 21.7 KB，可能超过 19,456 B heap 约 2.25 KB，需上板用 `0x8A` 的 `heap_free/heap_min` 确认；审计表、理由与后续建议见 `docs/12-内存占用优化.md`。`[未上板]`
+- **Phase 13/14 与全盘评估（2026-11-06）**：Phase 13 关闭 `configUSE_NEWLIB_REENTRANT`，按 DWARF/heap_4 静态估算 6 个任务 TCB 省约 6.4 KB heap；Phase 14 把 TX ACK 改为“TXC ISR 计数 + canrxTask 分块发送、失败回加重试”，消除 ISR 内 `cdc_transmit()`。本次 Docker 实测 product `text=54040, data=528, bss=27528`（RAM 28056/32768 B，85.62%，余量 4712 B；Flash 54608/131072 B，41.66%），compat `text=54060, data=532, bss=27532`（RAM 28064/32768 B，85.64%，余量 4704 B；Flash 54632/131072 B，41.68%）。**Phase 14 全盘评估发现 P0：`ledrdyTask` 仅 128 B 栈，`osThreadFlagsWait`→`xTaskNotifyWait` 链 104 B + CM4F 上下文帧 64 B，首次阻塞即越过栈块约 48 B；另有 P1：`usbrxTask` 512 B 栈在 `E`/`V(error)` 的 newlib-nano `snprintf` 链上约 556 B、heap 未实测、USB TX 消费端丢包等。当前固件不能上板/出货，详见 `docs/13-全盘评估-Phase14.md`。** `[未上板]`
 - **许可证**：参考仓库整体为 **GPL-3.0**。已确认接受 GPL 路线：可基于参考固件修改，衍生固件按 GPL-3.0 发布并提供完整源码；详见 `docs/05`。
 
 ## 许可证路线
@@ -86,5 +89,5 @@ USB2CANFD-Module/
 1. 阅读 `docs/03-待确认问题.md`，逐项拍板（P0 问题优先）。
 2. 冻结 `docs/02-产品定位与需求草案.md` 中的候选规格。
 3. 启动原理图设计与关键器件询价（CA-IS2062A、STM32G431CBT6 供货）。
-4. 用 `firmware/scripts/build_arm.sh`（或 `make -C firmware`）产出默认 product 的 `firmware/build/firmware.elf/.hex/.map`；需要 cangaroo 兼容时显式 `make -C firmware compat` 产出 `firmware/build-compat/firmware-compat.elf/.hex/.map`。烧录后按 `docs/10 §6` 与 `docs/08 §7.4` 验证：IWDG 5 s 复位与复位原因、设备信息 heap/栈余量、USB 身份两模式枚举、目标构建后的真实吞吐/时间戳/自动波特率/错误事件/触发录制；host 测试与目标构建通过不等于固件集成正确。
+4. **上板前先按 `docs/13-全盘评估-Phase14.md` 修复 P0/P1**：`ledrdyTask` 栈 128→256/512 B、`usbrxTask` 栈 512→768/1024 B（或去掉 V/E 的 `snprintf`）、启用栈溢出检测；否则不要烧录做长测。修复后用 `firmware/scripts/build_arm.sh`（或 `make -C firmware`）产出默认 product 的 `firmware/build/firmware.elf/.hex/.map`；需要 cangaroo 兼容时显式 `make -C firmware compat` 产出 `firmware/build-compat/firmware-compat.elf/.hex/.map`。烧录后按 `docs/10 §6` 与 `docs/08 §7.4` 验证：IWDG 5 s 复位与复位原因、设备信息 heap/栈余量、USB 身份两模式枚举、目标构建后的真实吞吐/时间戳/自动波特率/错误事件/触发录制；host 测试与目标构建通过不等于固件集成正确。
 5. 同时建立 `docs/05` 的源码/发布合规流程；product 身份量产前按 `docs/11-VID-PID申请与产品化操作手册.md` 申请自有 VID/PID、用 `tools/usb_identity.py` 替换并校验、更新并签名 Windows INF、完成 GPL 源码交付与法务/商标/CE/FCC 检查，并按 `docs/10 §4.7` 完成发布前检查；取得 ST USB 库 SLA0044 与 GPL-3.0 兼容性的法务结论。
