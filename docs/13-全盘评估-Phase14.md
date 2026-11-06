@@ -40,6 +40,14 @@
 > （会话 drain 不置 `ERR_USBTX_DROP`，但热插拔 merge→submit 窗口例外）。
 > 目标构建与 host 回归通过，**仍未上板**；HIL 见 §11.6 与 §12。
 >
+> **Phase 19 更新（2026-11-06）**：P2-01/P2-02/P2-03/P2-04 与 P3
+> token 加固已在源码修复：所有 `S`/`Y` 形式在 ON_BUS 下回 BEL 且不调用
+> setter（F-10，F-15 未改）；`E` 响应补 CR（F-16）；0x82 的
+> total/reported 增加计数代际与临界区快照/提交（P2-03）；RX FIFO0
+> 回调改为 drain-loop（P2-04）；`SetRxBuffer()` 失败分支归还 rearm
+> token。NOTICE 修改列表补至 Phase 19。目标构建与 host 回归通过，
+> **仍未上板**；host 不覆盖 0x82/RX FIFO/token 路径，详见 §13。
+>
 > 标签与置信度：`[KNOWN]` 训练/规范/源码事实；`[COMPUTED]` 本次计算或
 > 实测；`[INFERRED]` 推断；`[未上板]/[未实测]` 明确未验证。置信度：
 > 高 ≥80%、中 50–80%、低 20–50%。本报告不使用 `[GUESS]`。
@@ -59,7 +67,7 @@
 | Phase 15 修复 | ledrdy 512 B、usbrx 1024 B、`configCHECK_FOR_STACK_OVERFLOW=2` + hook、两处 `pvPortMalloc` 判空；静态栈余量约 336/448 B | §9 `[COMPUTED，高；未上板]` |
 | 内存（Phase 15） | FreeRTOS heap 19456 B，静态估算需求 17768 B，余量 1680 B（8.6%）；heap 大小未改 | `docs/12 §8.3/§10`，未实测 `[COMPUTED，中高；未上板]` |
 | 测试覆盖 | `slcan_bin`/`slcan_bulk` 真实实现覆盖好；USB 解析器、`can.c`、watchdog、device_info 无真实集成测试 | `[KNOWN，高]` |
-| 合规 | GPL-3.0 文件齐全；NOTICE 修改列表停在 Phase 10；VID/PID 为不可用占位 | `[KNOWN，高]` |
+| 合规 | GPL-3.0 文件齐全；NOTICE 修改列表已补至 Phase 19；VID/PID 为不可用占位 | `[KNOWN，高]` |
 
 ---
 
@@ -122,7 +130,7 @@
 | 能力 | 状态 | 入口/证据 |
 |---|---|---|
 | ASCII SLCAN `O/C/S/Y/M/A/H/f/F/t/T/r/R/d/D/b/B` | 已实现 | `App/slcan.c:171-707` |
-| ASCII `V` / `E` / `X` | `V` 可用；`E` 可用但无 CR；`X` 恒 BEL | `slcan.c:470-524` |
+| ASCII `V` / `E` / `X` | `V` 可用；`E` 可用（Phase 19 起响应带 CR）；`X` 恒 BEL | `slcan.c:484-541` |
 | 增强模式 `H1`（`0x80+cmd` 二进制帧） | 已实现 | `slcan.c:709-936`；`usbd_cdc_if.c:1015-1024,1134-1169` |
 | 二进制批量协议 v1/v2 | 已实现 | `slcan_bin.c/.h`、`slcan_bulk.c/.h` |
 | TX 批量 `0x01` / RX 上报 `0x02` | 已实现 | `usbd_cdc_if.c:646-713`、`can.c:1591-1610` |
@@ -430,7 +438,7 @@ arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
 |---|---|---|
 | `slcan_bin.c` 编解码/CRC/设备信息 | 真实实现，ASan/UBSan + fuzz | 无 |
 | `slcan_bulk.c` 状态机 | 真实实现，ASan/UBSan + fuzz | 无 |
-| `slcan.c` ASCII 命令解析 | 真实实现 + stubs | stubs 不模拟 ON_BUS 下 setter 的 no-op，F-10 不会被测出 |
+| `slcan.c` ASCII 命令解析 | 真实实现 + stubs | Phase 19 起覆盖 ON_BUS 下 S/Y 拒绝与 OFF_BUS 生效、E 响应 CR；stub 仍不模拟真实 FDCAN setter/HAL |
 | USB RX 解析器（`usbrxTask`） | **逐行镜像** `slcan_overflow_test.c` | 真实 `usbd_cdc_if.c` 未编译/未测试；改一处忘另一处会假 PASS |
 | 批量分发/进入协商（`bulk_enter`/`bulk_exit`） | 镜像 + `slcan_bulk` 真实状态机 | 真实 `bulk_handle_event`/`bulk_enter` 未测 |
 | `watchdog.c` | **无 host 测试** | 只能上板测 IWDG 复位/复位原因 |
@@ -540,6 +548,26 @@ arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
 | **P2-14** | `Source/Debug/WeAct-USB2CANFDV2.hex` 是上游预编译 hex，不是本仓库固件 | `firmware/Source/Debug/`、docs/09 F-18 | 误烧后行为与源码不符 | 移出构建目录或删除；发布脚本禁止使用 |
 | **P2-15** | 断链/重枚举后 `usb_tx_Queue`/`usb_rx_Queue` 中旧会话消息保留；重连后补发旧 `\r`/BEL、V/E 文本与断链期间 RX，旧 CR 可能被 cangaroo 误记为 ACK | `usbd_cdc_if.c` Phase 16 `usbtxTask()`/`usbrxTask()`；独立复核 2026-11-06 | 主机收到不属于当前会话的数据/ACK；自动化脚本计数失真 | **Phase 17 已修复（待上板）**：消息带会话代际，任务上下文逐条 drain；入队端拒绝未配置会话 | HIL 热插拔 |
 
+> **Phase 19 状态（2026-11-06，源码修复、待上板）** `[COMPUTED，高；
+> 未上板]`：
+> - **P2-01**：F-10 已修复——`S`/`Y` 的短码、5 字符、7 字符形式在
+>   ON_BUS 下统一回 BEL 且不调用 setter。同行的 **F-15（`H0/H1` 允许
+>   ON_BUS 切换）仍开放**，本次未改。
+> - **P2-02**：F-16 已修复——`E` 响应改为
+>   `"CANable Error Register: %X\r"`，查询语义不变；仍走有界
+>   `snprintf`（usbrxTask 栈 Phase 15 已增至 1024 B）。
+> - **P2-03**：已修复——0x82 的 total/drop/reported 增加计数代际，
+>   快照与提交都在临界区内；重置与在途上报交错不会再让
+>   `completed`/`dropped` 下溢。
+> - **P2-04**：已修复——RX FIFO0 回调循环读到 `FillLevel == 0`，
+>   保留池耗尽/软件队列满/FIFO 溢出计数。
+> - **P2-10**：NOTICE 已补 Phase 8 与 Phase 11–19；根 README/
+>   firmware README 的阶段状态未在本次范围内更新，仍属开放文档项。
+> - **仍开放**：P2-05（producer 侧 `cdc_transmit()` 返回值/交付丢弃
+>   计数）、P2-06（IWDG 早期覆盖、USB 任务心跳、Error_Handler）、
+>   P2-07、P2-08、P2-09、P2-11（VID/PID/INF/SLA0044/法务）、
+>   P2-12、P2-13、P2-14。
+
 ### 5.4 P3
 
 | ID | 问题 | 证据 | 建议 |
@@ -565,8 +593,8 @@ arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
 | 已知项 | 当前状态 | 结论 |
 |---|---|---|
 | F-08 USB TX 消费端 100 ms 清队列 | **仍存在** | P1-03；Phase 14 只修了 ISR/入队失败重试，消费端未修 |
-| F-10 ON_BUS 短 `S`/`Y` 回 `\r` 但不生效 | **仍存在** | P2-01 |
-| F-16 `E` 响应无 CR | **仍存在** | P2-02 |
+| F-10 ON_BUS 短 `S`/`Y` 回 `\r` 但不生效 | **Phase 19 已修复（待上板）**：所有 S/Y 形式 ON_BUS 回 BEL，不调用 setter | P2-01 |
+| F-16 `E` 响应无 CR | **Phase 19 已修复（待上板）**：响应补 CR；查询语义不变 | P2-02 |
 | ACK 模式切换在途块 | **设计接受** | 最多一个 ≤64 B 块；主机忽略非 `0x55`；docs/12 §9.1 |
 | heap/栈未实测 | **仍存在**，且本次静态发现 P0/P1 | 必须上板 0x8A + 修复栈 |
 | IWDG 覆盖范围 | **仍有限** | 只覆盖 defaultTask+canrx；早期初始化/USB 任务不覆盖（P2-06） |
@@ -583,7 +611,7 @@ arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
 |---|---|---|
 | GPL-3.0 全文 | 根 `LICENSE` 与 `firmware/LICENSE` 字节一致 | `md5` 相同 `[COMPUTED，高]` |
 | 上游归属 | `firmware/NOTICE` 保留 WeAct 上游、GPL-3.0、修改声明 | `NOTICE:1-20` `[KNOWN，高]` |
-| 修改列表 | 覆盖 Phase 0–10；**缺 Phase 8、Phase 11–14** | `NOTICE:21-180` `[KNOWN，高]` |
+| 修改列表 | 覆盖 Phase 0–19（Phase 8/11–19 已补录）；README 阶段状态未同步 | `NOTICE` `[KNOWN，高]` |
 | 源码内修改标记 | 各文件有 `[Phase N]`/`[FIX-*]` 注释 | 源码 `[KNOWN，高]` |
 | 完整对应源码 | 本仓库包含 firmware/tests/tools/docs/构建脚本；发布交付方式未定 | `docs/10 §4.7 d` `[KNOWN，中]` |
 | 第三方声明 | HAL BSD-3、CMSIS Apache-2.0、FreeRTOS MIT、ST USB SLA0044、printf MIT、perf_counter Apache-2.0 | `NOTICE` 末尾 `[KNOWN，高]` |
@@ -635,7 +663,8 @@ arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
    持续 RX/TX、电源循环）；
 5. 解决 P1-03 的 USB 消费端丢包与 P1-04 的断链竞态；
 6. 完成 VID/PID、INF 签名、SLA0044/GPL 法务、GPL 源码交付；
-7. 补齐 NOTICE Phase 8/11–14 与 README 状态。
+7. ~~补齐 NOTICE Phase 8/11–14~~ **Phase 19 已补至 Phase 19**；根 README/
+   firmware README 的阶段状态仍未同步（开放文档项）。
 
 ### 7.3 优先级排序的下一步（最多 8 条）
 
@@ -654,10 +683,12 @@ arm-none-eabi-gcc 10.3.1，`-O2 -g3`。`[COMPUTED，高]`
 5. **P1-04**：把 USB DeInit 的解析/bulk 复位移到任务上下文
    （`deinit_pending` 标志），或临界区保护；HIL 反复插拔/枚举 +
    进入 bulk 边界测试。
-6. **P2-01/02/03/04**：修 F-10（S/Y ON_BUS 回 BEL）、F-16（E 加 CR）、
-   0x82 计数 epoch、RX FIFO 回调 drain-loop；同步更新 docs/07/08/12。
+6. ~~P2-01/02/03/04~~ **Phase 19 已修复（待上板）**：F-10（S/Y
+   ON_BUS 回 BEL）、F-16（E 加 CR）、0x82 计数 epoch、RX FIFO 回调
+   drain-loop；docs/08 已同步。
 7. **P2-06/09/10**：IWDG 早期启动/Error_Handler 复位/USB 心跳；
-   固定 CI 工具链；补 NOTICE Phase 8/11–14；更新 firmware/README。
+   固定 CI 工具链；~~补 NOTICE Phase 8/11–14~~ **Phase 19 已补至
+   Phase 19**；更新 firmware/README 仍开放。
 8. **合规/HIL 收尾**：自有 VID/PID + INF 签名 + SLA0044/GPL 法务 +
    GPL 源码交付；按 §6.4 完成全量 HIL；cangaroo 发 compat 包。
 
@@ -1206,10 +1237,103 @@ newlib 帧由同一 Docker `arm-none-eabi-gcc 10.3.1` 的 `libc_nano.a`
 
 ---
 
-## 13. 规则遵守声明
+## 13. Phase 19 修复记录：剩余 P2/P3 收尾（2026-11-06）
+
+### 13.1 状态
+
+| 项 | 级别 | 状态 | 验证 |
+|---|---|---|---|
+| F-10 ON_BUS 下短 `S`/`Y` 假成功 | P2-01 | **已修复（待上板）**：所有 S/Y 形式命令层检查 OFF_BUS，否则 BEL 且不调用 setter | host 新增用例 |
+| F-16 `E` 响应无 CR | P2-02 | **已修复（待上板）**：响应改为 `"CANable Error Register: %X\r"`，查询/不清除语义不变 | host 尾字节断言 |
+| 0x82 `total/reported` 竞态 | P2-03 | **已修复（待上板）**：计数代际 + 临界区快照/提交，重置与上报交错不再下溢 | 代码审查；无 host |
+| RX FIFO0 每次中断只读一帧 | P2-04 | **已修复（待上板）**：回调 drain 到 `FillLevel == 0` | 代码审查；无 host |
+| RX rearm token 失败分支不归还 | P3（Phase 18 复核建议） | **已修复（待上板）**：`SetRxBuffer()` 失败时归还池块和 token | 代码审查；无 host |
+| F-15 `H0/H1` ON_BUS 切换 | P2-01 同行 | **仍开放**：本次只处理 S/Y | — |
+| P2-05/06/07/08/09/11/12/13/14 | P2 | **仍开放**，见 §5.3 状态说明 | — |
+| NOTICE 修改列表 | P2-10 | **已修复**：补至 Phase 19；根 README/firmware README 阶段状态未同步 | 文档审查 |
+
+### 13.2 代码改动
+
+- `Source/App/slcan.c`
+  - `S`/`Y` 分支在 `can_is_enable() != OFF_BUS` 时直接返回
+    `SLCAN_ERROR`，不再进入短码/5 字符/7 字符分支；短码的 `void`
+    setter 不再有机会“静默成功”。
+  - `E` 的格式化串补 `\r`；仍使用有界 `snprintf`（64 B 缓冲）。
+- `Source/Bsp/can.c`
+  - 新增 `can_bulk_tx_counters_epoch` 与
+    `can_bulk_tx_counters_reset()`；`can_enable()`/`can_disable()`/
+    `can_set_bulk_mode()` 的所有重置点统一走该 helper（临界区内清零
+  + epoch++）。
+  - `can_bulk_send_tx_done()` 在临界区内同时快照 total/drop/reported/
+    epoch；发送前复查 epoch 与批量模式，成功入队后在临界区内仅当
+    epoch 未变时提交 reported。
+  - `HAL_FDCAN_RxFifo0Callback()` 改为 `while (FillLevel > 0)` 读取；
+    OFF_BUS、池耗尽、软件队列满三条路径的计数语义不变。
+- `Source/USB_Device/App/usbd_cdc_if.c`
+  - `usb_rx_rearm_from_token()` 的 `SetRxBuffer()` 失败分支补
+    `osSemaphoreRelease(usb_rx_full_lock_Semaphore)`。
+- `tests/host/slcan_ascii_test.c`
+  - 新增 `test_config_rejected_on_bus()`、
+    `test_config_applied_off_bus()`、`test_e_response_cr()`；
+    原有 S/Y 范围测试改为显式 OFF_BUS。
+- `tools/juxi_canfd.py`
+  - `--bitrate`/`--data-bitrate` 前自动补 `C`（S/Y 要求 OFF_BUS），
+    随后 `--open` 再发 `O`；docstring 说明该前置条件。
+- `firmware/NOTICE`：补 Phase 8 与 Phase 11–19 修改声明。
+
+### 13.3 验证与尺寸
+
+2026-11-06，Docker Ubuntu 22.04 + arm-none-eabi-gcc 10.3.1，`-O2 -g3`：
+
+| 身份 | text | data | bss | RAM（data+bss） | RAM 余量 | Flash（bin） |
+|---|---:|---:|---:|---:|---:|---:|
+| product | 55960 | 528 | 27608 | 28136 / 32768（85.86%） | 4632 | 56528 / 131072（43.13%） |
+| compat | 55996 | 532 | 27612 | 28144 / 32768（85.89%） | 4624 | 56568 / 131072（43.16%） |
+
+- 相对 Phase 18：product/compat 的 text 与 Flash（bin）均 +416 B；
+  data 不变；bss product 不变、compat +8 B（epoch 变量与对齐）。
+- `.su`（同一 Docker 工具链）：`can_bulk_send_tx_done` 32→48 B
+  （canrxTask 512 B）；`HAL_FDCAN_RxFifo0Callback` 136→144 B
+  （ISR/MSP 栈 1 KB）；`slcan_parse_str` 32 B 不变。
+- host：`slcan_bin_test`、`slcan_bulk_test`、`slcan_overflow_test`、
+  双身份 `slcan_ascii_test`（含新增 S/Y/E 用例）、`bench_ascii`
+  （校验和一致）全部 PASS。
+- Python：`juxi_canfd.py`、`usb_identity.py`、两个例程的 `--self-test`
+  全部 PASS；C 例程 PASS；`git diff --check` PASS。
+
+### 13.4 host 覆盖边界
+
+- 新增的 S/Y/E 用例直接编译真实 `App/slcan.c`，stub 只记录 setter 调用；
+  能证明“ON_BUS 拒绝、OFF_BUS 生效、E 尾字节”，不能证明真实 FDCAN/USB
+  行为。
+- 0x82 epoch、RX FIFO drain-loop、rearm token 归还依赖 FreeRTOS 临界区、
+  HAL FDCAN 与 USB 类驱动，**host 无覆盖**，只做了编译与代码审查。
+- **未上板**：Phase 19 仍为“源码修复、待上板”。需要的 HIL 项：
+  - ON_BUS 下 `S6\r`/`Y2\r` 回 BEL 且 `0x8A`/实际速率不变；`C` 后配置
+    生效、`O` 后以新速率通信；
+  - `E\r` 响应以 CR 结束；
+  - 突发 3 帧以上 RX（FIFO0 一次中断 drain）与 0x82 计数在
+    `C`/`O`/autobaud/批量模式切换边界不出现巨大值或回退；
+  - RX 池满 + 快速插拔后 `V\r` 仍有响应（token 回归）。
+
+### 13.5 残余风险
+
+- 0x82：重置可能发生在“发送前 epoch 复查”与 `cdc_transmit()` 之间，
+  此时最多一条旧会话的 0x82 记录可能已入队；由于 reported 不会跨 epoch
+  提交，**不会**再造成下一次 `completed` 下溢。`[INFERRED，中]`
+- RX drain-loop 没有显式迭代上限：FDCAN RX FIFO0 在本 HAL 中固定 3 元素
+  （`SRAMCAN_RF0_NBR`），单帧 ISR 处理时间远小于 1 Mbps 经典帧的
+  约 110 µs，持续流量下循环会追平并退出；极端总线错误/时钟异常仍需
+  上板观察 `rx_fifo_lost`。`[COMPUTED/INFERRED，中]`
+- F-15（`H0/H1` 在 ON_BUS 切换）与 P2-05/06/07/08/09/11/12/13/14 仍开放，
+  不能因为 Phase 19 通过 host 测试就认为固件可上板/可量产。
+
+---
+
+## 14. 规则遵守声明
 
 - 本报告主体（Phase 14 评估）未修改任何固件代码或 `reference/`；
-  Phase 15/16/17/18 的源码修复见 §9/§10/§11/§12。
+  Phase 15/16/17/18/19 的源码修复见 §9/§10/§11/§12/§13。
 - 所有“必须上板”的结论均标注未实测；所有数值均给出构建/测试口径。
 - `[RULES I BROKE]`：无。未使用 `[GUESS]`；未把 `[FRAME]` 结论翻译成
   现实结论；未编造法规/引用。

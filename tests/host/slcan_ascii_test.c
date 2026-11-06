@@ -21,6 +21,9 @@
  *   - Extended FD 64-byte line at the SLCAN_MTU boundary.
  *   - DLC table values/bounds and exact ASCII frame encoding.
  *   - Y0/Y6 and invalid S codes are rejected without changing configuration.
+ *   - S/Y configuration commands are rejected while ON_BUS (F-10) and applied
+ *     while OFF_BUS (short, 5-char and 7-char forms).
+ *   - E error-register response is CR-terminated (F-16).
  *   - V response matches the selected identity (compat WeAct / product Juxi).
  */
 #include <stdio.h>
@@ -38,8 +41,22 @@ extern size_t stub_usb_len;
 extern enum can_bus_state stub_bus_state;
 extern int stub_set_bitrate_calls;
 extern enum can_bitrate stub_last_bitrate;
+extern int stub_set_bitrate2_calls;
+extern uint8_t stub_last_bitrate2_seg1;
+extern uint8_t stub_last_bitrate2_seg2;
+extern int stub_set_bitrate3_calls;
+extern uint8_t stub_last_bitrate3_div;
+extern uint8_t stub_last_bitrate3_seg1;
+extern uint8_t stub_last_bitrate3_seg2;
 extern int stub_set_data_bitrate_calls;
 extern enum can_data_bitrate stub_last_data_bitrate;
+extern int stub_set_data_bitrate2_calls;
+extern uint8_t stub_last_data_bitrate2_seg1;
+extern uint8_t stub_last_data_bitrate2_seg2;
+extern int stub_set_data_bitrate3_calls;
+extern uint8_t stub_last_data_bitrate3_div;
+extern uint8_t stub_last_data_bitrate3_seg1;
+extern uint8_t stub_last_data_bitrate3_seg2;
 void stub_reset(void);
 
 #define NO_PARSE (-99)
@@ -384,6 +401,8 @@ static void test_y_command_range(void)
 {
     stub_reset();
     mirror_reset();
+    /* S/Y setters only apply while OFF_BUS (Phase 19). */
+    stub_bus_state = OFF_BUS;
 
     /* Y0 used to fall through to the 5M default. */
     CHECK(feed_str("Y0\r") == SLCAN_ERROR);
@@ -409,6 +428,8 @@ static void test_s_command_range(void)
 {
     stub_reset();
     mirror_reset();
+    /* S/Y setters only apply while OFF_BUS (Phase 19). */
+    stub_bus_state = OFF_BUS;
 
     CHECK(feed_str("SD\r") == SLCAN_OK); /* code 13 = 5k */
     CHECK(stub_set_bitrate_calls == 1);
@@ -420,6 +441,111 @@ static void test_s_command_range(void)
     CHECK(feed_str("S0\r") == SLCAN_OK);
     CHECK(stub_set_bitrate_calls == 2);
     CHECK(stub_last_bitrate == CAN_BITRATE_10K);
+}
+
+/*
+ * F-10: while the channel is open, every S/Y form must return BEL and must not
+ * touch the configuration. The old short form returned CR while the void
+ * setter silently ignored the change.
+ */
+static void test_config_rejected_on_bus(void)
+{
+    stub_reset();
+    mirror_reset();
+
+    /* stub_reset() leaves the bus ON_BUS, matching a running channel. */
+    CHECK(feed_str("S6\r") == SLCAN_ERROR);
+    CHECK(feed_str("S0204\r") == SLCAN_ERROR);
+    CHECK(feed_str("S010204\r") == SLCAN_ERROR);
+    CHECK(feed_str("S0\r") == SLCAN_ERROR);
+    CHECK(feed_str("SE\r") == SLCAN_ERROR);
+    CHECK(stub_set_bitrate_calls == 0);
+    CHECK(stub_set_bitrate2_calls == 0);
+    CHECK(stub_set_bitrate3_calls == 0);
+    CHECK(stub_last_bitrate == CAN_BITRATE_INVALID);
+
+    CHECK(feed_str("Y1\r") == SLCAN_ERROR);
+    CHECK(feed_str("Y0A0F\r") == SLCAN_ERROR);
+    CHECK(feed_str("Y010A0F\r") == SLCAN_ERROR);
+    CHECK(feed_str("Y0\r") == SLCAN_ERROR);
+    CHECK(stub_set_data_bitrate_calls == 0);
+    CHECK(stub_set_data_bitrate2_calls == 0);
+    CHECK(stub_set_data_bitrate3_calls == 0);
+    CHECK(stub_last_data_bitrate == CAN_DATA_BITRATE_INVALID);
+
+    /* Rejected configuration commands must not allocate a CAN TX frame. */
+    CHECK(stub_tx_count == 0);
+}
+
+/*
+ * F-10: with the bus closed, all S/Y forms still work, and a later ON_BUS
+ * attempt cannot modify the stored configuration.
+ */
+static void test_config_applied_off_bus(void)
+{
+    stub_reset();
+    mirror_reset();
+    stub_bus_state = OFF_BUS;
+
+    /* Short forms. */
+    CHECK(feed_str("S6\r") == SLCAN_OK);
+    CHECK(stub_set_bitrate_calls == 1);
+    CHECK(stub_last_bitrate == CAN_BITRATE_500K);
+    CHECK(feed_str("Y2\r") == SLCAN_OK);
+    CHECK(stub_set_data_bitrate_calls == 1);
+    CHECK(stub_last_data_bitrate == CAN_DATA_BITRATE_2M);
+
+    /* 5-char custom forms (seg1, seg2). */
+    CHECK(feed_str("S0204\r") == SLCAN_OK);
+    CHECK(stub_set_bitrate2_calls == 1);
+    CHECK(stub_last_bitrate2_seg1 == 2U);
+    CHECK(stub_last_bitrate2_seg2 == 4U);
+    CHECK(feed_str("Y0A0F\r") == SLCAN_OK);
+    CHECK(stub_set_data_bitrate2_calls == 1);
+    CHECK(stub_last_data_bitrate2_seg1 == 10U);
+    CHECK(stub_last_data_bitrate2_seg2 == 15U);
+
+    /* 7-char custom forms (div, seg1, seg2). */
+    CHECK(feed_str("S010204\r") == SLCAN_OK);
+    CHECK(stub_set_bitrate3_calls == 1);
+    CHECK(stub_last_bitrate3_div == 1U);
+    CHECK(stub_last_bitrate3_seg1 == 2U);
+    CHECK(stub_last_bitrate3_seg2 == 4U);
+    CHECK(feed_str("Y010A0F\r") == SLCAN_OK);
+    CHECK(stub_set_data_bitrate3_calls == 1);
+    CHECK(stub_last_data_bitrate3_div == 1U);
+    CHECK(stub_last_data_bitrate3_seg1 == 10U);
+    CHECK(stub_last_data_bitrate3_seg2 == 15U);
+
+    /* Once the channel is open, the same commands are rejected and the
+     * recorded configuration stays at the last OFF_BUS values. */
+    stub_bus_state = ON_BUS;
+    CHECK(feed_str("S1\r") == SLCAN_ERROR);
+    CHECK(feed_str("Y1\r") == SLCAN_ERROR);
+    CHECK(stub_set_bitrate_calls == 1);
+    CHECK(stub_last_bitrate == CAN_BITRATE_500K);
+    CHECK(stub_set_data_bitrate_calls == 1);
+    CHECK(stub_last_data_bitrate == CAN_DATA_BITRATE_2M);
+}
+
+/* F-16: E is a text response and must end with CR like the other commands. */
+static void test_e_response_cr(void)
+{
+    static const char expected[] = "CANable Error Register: 0\r";
+    const size_t expected_len = sizeof(expected) - 1U;
+
+    stub_reset();
+    mirror_reset();
+
+    CHECK(feed_str("E\r") == SLCAN_OK_NOT_RESPONSE);
+    CHECK(stub_usb_len == expected_len);
+    CHECK(memcmp(stub_usb_bytes, expected, expected_len) == 0);
+    CHECK(stub_usb_bytes[stub_usb_len - 1U] == '\r');
+
+    /* E takes no argument: any extra byte is a parse error and sends nothing. */
+    stub_usb_len = 0;
+    CHECK(feed_str("E0\r") == SLCAN_ERROR);
+    CHECK(stub_usb_len == 0);
 }
 
 int main(void)
@@ -437,6 +563,9 @@ int main(void)
     test_hex_tables();
     test_y_command_range();
     test_s_command_range();
+    test_config_rejected_on_bus();
+    test_config_applied_off_bus();
+    test_e_response_cr();
 
     if (failures != 0)
     {

@@ -27,6 +27,10 @@
 
 默认协议版本是 v2；`--proto v1` 可切回旧线格式。
 
+S/Y 配置要求通道处于 OFF_BUS（Phase 19 起固件对 ON_BUS 下的 S/Y 回 BEL）；
+工具在发送 `--bitrate`/`--data-bitrate` 前会自动补一条 `C`，`--open` 随后
+再发 `O` 重新打开通道。
+
 本模块只依赖 Python 标准库；pyserial 在真正打开串口时才导入，
 因此 `--self-test` 不需要硬件或 pyserial。
 
@@ -3985,9 +3989,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             or std_filter is not None
             or ext_filter is not None
         )
-        if need_off_bus and not args.close_bus:
-            # 自动波特率与过滤器都要求 OFF_BUS；明确关闭而不是让设备回错误。
-            status(f"C -> {ascii_command(ser, 'C')!r} (auto for autobaud/filter)")
+        # Phase 19: S/Y are rejected (BEL) while ON_BUS in the firmware.
+        # They run before bulk entry, so close here and let a later --open
+        # reopen the channel; this does not affect defer_open below.
+        need_close_for_config = (
+            args.bitrate is not None or args.data_bitrate is not None
+        )
+        if (need_off_bus or need_close_for_config) and not args.close_bus:
+            # 自动波特率、过滤器与 S/Y 都要求 OFF_BUS；明确关闭而不是让设备回错误。
+            status(
+                f"C -> {ascii_command(ser, 'C')!r} "
+                "(auto for S/Y/autobaud/filter)"
+            )
         elif args.close_bus:
             status(f"C -> {ascii_command(ser, 'C')!r}")
 

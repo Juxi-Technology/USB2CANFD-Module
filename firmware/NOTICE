@@ -14,7 +14,7 @@
 仓库根 LICENSE 为 GPL-3.0 全文副本。
 
 本文件是修改声明（GPL-3.0 §5(a)）。所有修改日期均为 2026-11-06。
-代码注释使用 [FIX-*]（Phase 0 修复）与 [Phase N]（Phase 1–10 功能/审计）标注。
+代码注释使用 [FIX-*]（Phase 0 修复）与 [Phase N]（Phase 1–19 功能/审计）标注。
 
 修改列表（按阶段）
 --------------------------------
@@ -131,6 +131,22 @@ Phase 7（ARM 构建闭环 + 可靠性 + USB 身份，2026-11-06）
 35. 新增 docs/10-构建与量产配置.md；更新 README、firmware/README、docs/06/08、
     tests/README、tools/juxi_canfd.py 与 host 测试。
 
+Phase 8（ASCII 查表与批量 ACK，2026-11-06）
+8.1. Source/App/slcan.c：ASCII→nibble 与 nibble→hex 改为 const 查表
+     （.rodata/Flash），帧编码单遍完成；DLC 映射改为 const 表并保留
+     0..15 越界拒绝；Y 码限制为 1..5（Y0 不再落入 5M）；删除已证伪的
+     “Enter 重发上一帧” FIXME 与“walking off the end” TODO。
+8.2. Source/USB_Device/App/usbd_cdc_if.c：ASCII 空闲状态忽略 CR/LF，
+     修复空行污染下一条命令（docs/04 F-05）。
+8.3. Source/Bsp/can.c：TXC 回调改为批量 '\r' 计数 + canrxTask 冲刷；
+     RX/TXC/错误事件用二值信号量唤醒 canrxTask；持续 RX 时在 drain
+     循环内检查心跳/ACK/0x82，关通道与切模式清空 ACK。
+     （Phase 14 进一步改为 ISR 只计数、任务侧可重试发送。）
+8.4. Makefile：排除未被引用的 Bsp/printf.c、Bsp/perf_counter.c
+     （文件保留，CubeIDE 工程不变）。
+8.5. 新增 tests/host/slcan_ascii_test.c（真实 slcan.c + host stubs）与
+     bench_ascii.c，并接入 CI。
+
 Phase 9（品牌配置集中化与产品化构建，2026-11-06）
 36. 新增 Source/App/juxi_brand.h：品牌、版本、VID/PID、USB 字符串与
     序列号前缀的单一事实源；USB_IDENTITY_PRODUCT 选择 compat（WeAct，
@@ -177,6 +193,86 @@ Phase 10（默认身份切换与发布合规清单，2026-11-06）
     firmware/README、tests/README 与构建说明。
 48. 品牌声明不变：上游版权、GPL-3.0 许可证、NOTICE 与"修改自 WeAct"
     归属完整保留；"WeAct" 仅用于归属说明与显式 compat 构建。
+
+Phase 11（VID/PID 手册与身份一致性工具，2026-11-06）
+11.1. 新增 docs/11-VID-PID申请与产品化操作手册.md：pid.codes/USB-IF
+      申请、身份替换、INF 签名、GPL 源码交付与法务清单。
+11.2. 新增 tools/usb_identity.py：--show/--check[--strict]/--set/
+      --self-test；仅标准库，事务式写入（第二处失败回滚第一处）。
+      本阶段无固件 .c 改动。
+
+Phase 12（静态 RAM 优化，2026-11-06）
+12.1. Source/Core/Inc/FreeRTOSConfig.h：关闭软件定时器
+      （configUSE_TIMERS=0，配套 OS2 timer/eventflags 与
+      INCLUDE_xTimerPendFunctionCall=0）、configQUEUE_REGISTRY_SIZE
+      8→0；configMAX_PRIORITIES 保持 56（CMSIS-RTOS2 包装层要求）。
+12.2. Source/USB_Device/Target/usbd_conf.h：USBD_MAX_STR_DESC_SIZ
+      512→128（最长描述符 36 B；新增字符串须按 2 + 2N 复核）。
+12.3. 新增 docs/12-内存占用优化.md，记录 RAM 审计与余量。
+
+Phase 13（关闭 newlib reent，2026-11-06）
+13.1. Source/Core/Inc/FreeRTOSConfig.h：configUSE_NEWLIB_REENTRANT
+      1→0，去掉 6 个动态任务各 1064 B 的 struct _reent；约束为
+      stdio 只在 usbrxTask（V 错误后缀/E）使用，ISR 与其他任务不得
+      调用 newlib stdio/errno/malloc；heap 预算随之更新。
+
+Phase 14（TX ACK 计数化与可重试发送，2026-11-06）
+14.1. Source/Bsp/can.c/.h：TXC/错误 ISR 只递增
+      can_tx_ack_pending / can_tx_bel_pending，不再从 ISR 调用
+      cdc_transmit；canrxTask 按 ≤64 B 块发送，失败把余量加回并在
+      下一次唤醒/50 ms 兜底重试；epoch 防止关通道/切模式把旧 ACK
+      带进新会话。
+14.2. 同步更新 docs/04/07/08/10/12。
+
+Phase 15（栈与内存分配加固，2026-11-06）
+15.1. Source/Core/Src/main.c：ledrdyTask 栈 128→512 B；
+      Source/USB_Device/App/usbd_cdc_if.c：usbrxTask 栈 512→1024 B。
+15.2. Source/Core/Inc/FreeRTOSConfig.h、Core/Src/main.c：
+      configCHECK_FOR_STACK_OVERFLOW=2 +
+      vApplicationStackOverflowHook()（任务名/“STOV”写 .noinit 后
+      NVIC_SystemReset()）。
+15.3. Source/USB_Device/App/usbd_cdc_if.c、App/error.h：两处
+      pvPortMalloc 判空，失败置 ERR_NULLBUF_USBTX/USBRX 并每秒
+      重试；新增 ERR_NULLBUF_USBRX。
+
+Phase 16（USB TX 消费端与 ISR 状态竞态，2026-11-06）
+16.1. Source/USB_Device/App/usbd_cdc_if.c：usbtxTask 不再因锁超时
+      清空 TX 队列；检查 USBD_CDC_SetTxBuffer/TransmitPacket 返回值，
+      BUSY 时对同一缓冲 1 ms 退避重试（上限 5 s），统计丢弃字节/包；
+      USB 未配置时不消费队列；CDC_DeInit_FS 只置 pending，解析与
+      批量状态改由 usbrxTask 在任务上下文复位。
+16.2. Source/App/error.h 新增 ERR_USBTX_DROP；cdc_task_monitor()
+      暴露 TX busy/timeout/drop 计数（不上线协议）。
+
+Phase 17（USB 会话边界，2026-11-06）
+17.1. Source/USB_Device/App/usbd_cdc_if.c：TX/RX 队列消息携带 USB
+      会话代际；CDC_DeInit_FS 递增代际；usbtxTask/usbrxTask 在任务
+      上下文逐条 drain 旧代际消息并归还池块；cdc_transmit() 拒绝
+      未配置会话产生的新消息；未配置期间的 CAN ACK/BEL 被丢弃；
+      合并批次只在同一代际内进行；新增会话丢弃计数（仅调试快照）。
+
+Phase 18（RX rearm token 会话竞态，2026-11-06）
+18.1. Source/USB_Device/App/usbd_cdc_if.c：rearm token 仅作提示；
+      usb_rx_rearm_from_token() 在临界区内按 pClassData/dev_state/
+      RxBuffer 决定丢弃、立即重挂或保留重试；reset 分支、每条消息后
+      与 10 ms 空闲轮询统一调用，避免会话 reset 吞掉新会话 token
+      导致 OUT 端点永久 NAK。
+
+Phase 19（S/Y、E、0x82、RX FIFO 与文档收尾，2026-11-06）
+19.1. Source/App/slcan.c：所有 S/Y 形式在非 OFF_BUS 时返回 BEL 且
+      不调用 setter（F-10）；E 错误寄存器查询响应补 CR（F-16），
+      查询/文本语义不变。
+19.2. Source/Bsp/can.c：0x82 的 total/drop 与 reported 增加计数代际
+      和临界区快照/提交，消除重置与上报交错导致的 completed 下溢
+      （P2-03）；RX FIFO0 回调改为 drain-loop，保留池耗尽、软件队列
+      满与 FIFO 溢出计数（P2-04）。
+19.3. Source/USB_Device/App/usbd_cdc_if.c：SetRxBuffer() 失败分支
+      归还 rearm token，避免未来驱动变化后 token 永久丢失。
+19.4. tests/host/slcan_ascii_test.c：新增 ON_BUS 下 S/Y 拒绝且配置
+      不变、OFF_BUS 下短/5 字符/7 字符生效、E 响应尾字节断言。
+19.5. 同步 docs/08 命令/响应表、docs/13 评估状态与
+      tools/juxi_canfd.py 的 S/Y 前置 `C` 行为；本 NOTICE 补列
+      Phase 8 与 Phase 11–19。
 
 第三方组件
 ----------

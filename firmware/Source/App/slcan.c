@@ -234,7 +234,15 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 	// Set nominal bitrate
 	case 'S':
 	{
-		if (len == 2)
+		// [Phase 19] F-10: 所有 S 形式（短码/5 字符/7 字符）都要求 OFF_BUS。
+		// 旧实现只在长格式依赖 can_set_bitrate2/3() 的返回值；短码调用的是
+		// void setter，ON_BUS 时静默忽略却仍回 '\r'，主机误以为配置成功。
+		// 在命令层统一拒绝，响应与长格式一致（BEL），且不触碰配置。
+		if (can_is_enable() != OFF_BUS)
+		{
+			return_value = SLCAN_ERROR;
+		}
+		else if (len == 2)
 		{
 			// Check for valid bitrate
 			if (buf[1] >= CAN_BITRATE_INVALID)
@@ -272,7 +280,13 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 	// Set data bitrate
 	case 'Y':
 	{
-		if (len == 2)
+		// [Phase 19] F-10: 与 'S' 同理，Y1..Y5 及 5/7 字符形式都要求
+		// OFF_BUS；旧实现短码在 ON_BUS 下回 '\r' 但配置未变。
+		if (can_is_enable() != OFF_BUS)
+		{
+			return_value = SLCAN_ERROR;
+		}
+		else if (len == 2)
 		{
 			// [Phase 8] 合法码只有 Y1..Y5。旧实现只检查上界，Y0 会落入
 			// can_set_data_bitrate() 的 default 分支被当成 5M；现在下界也
@@ -493,8 +507,9 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 	}
 	break;
 
-	// NOTE(weact-ext): E 是厂商扩展（CANable 风格错误寄存器查询），响应
-	// 文本没有 CR；主机需按超时/已知长度读取。
+	// NOTE(weact-ext): E 是厂商扩展（CANable 风格错误寄存器查询，不是
+	// 清除）。[Phase 19] F-16: 响应补 CR，与 SLCAN 行协议及其它命令一致，
+	// 避免按行解析的主机等待超时；文本/十六进制内容不变。
 	case 'E':
 	{
 		if (len == 1)
@@ -502,7 +517,7 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 			// Report error register
 			memset(slcan_errstr, 0, sizeof(slcan_errstr));
 			snprintf(slcan_errstr, sizeof(slcan_errstr),
-			         "CANable Error Register: %X",
+			         "CANable Error Register: %X\r",
 			         (unsigned int)error_reg());
 			cdc_transmit((uint8_t *)slcan_errstr, strlen(slcan_errstr));
 			return_value = SLCAN_OK_NOT_RESPONSE;

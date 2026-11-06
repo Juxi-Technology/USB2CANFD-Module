@@ -782,8 +782,11 @@ static void usb_rx_rearm_from_token(void)
   else if (rearmed == 0U)
   {
     // SetRxBuffer() 失败（理论上已被 pClassData 检查排除）：归还刚分配
-    // 的块，避免泄漏。
+    // 的块，避免泄漏；[Phase 19] 同时归还 token。否则未来驱动/状态检查
+    // 变化使该分支可达时，端点保持未武装且 token 永久丢失，主机命令会
+    // 一直 NAK 到下一次插拔（与 P-17-1 同类）。
     osMemoryPoolFree(usb_rx_msg_MemPool, usb_rx_buf);
+    osSemaphoreRelease(usb_rx_full_lock_Semaphore);
   }
 }
 

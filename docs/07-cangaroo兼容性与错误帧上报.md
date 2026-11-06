@@ -368,9 +368,9 @@ tx_errors/...`），不查询设备。`[KNOWN，HIGH]`
    TX 成功；总线上持续高优先级帧或仲裁失败时，本固件的 TX 完成 ACK 可能
    晚于 200 ms，cangaroo 会把它计为 `tx_errors`。这不是协议错误，但实机
    测试时应记录。`[INFERRED，MED]`
-5. **`E` 响应没有 CR 终止符**：`"CANable Error Register: %X"` 直接发送，
-   沿用上游实现。cangaroo 不发送 `E`，不影响本兼容性；若未来主机使用
-   `E`，应先补 `\r`。`[KNOWN，HIGH]`
+5. **`E` 响应**：Phase 18 及更早的固件发送
+   `"CANable Error Register: %X"`（无 CR，沿用上游）；**Phase 19 起补
+   `\r`**。cangaroo 不发送 `E`，不影响本兼容性。`[KNOWN，HIGH]`
 
 ## 7. 需要实机验证的项目
 

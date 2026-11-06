@@ -56,6 +56,28 @@ static uint32_t can_bulk_tx_done_last_ms = 0;
 // 0x82 汇总周期：空闲分支与“持续 RX 时每帧检查”共用
 #define CAN_BULK_TX_DONE_PERIOD_MS 50U
 
+// [Phase 19] 0x82 计数代际。total/drop 由 ISR/任务递增，reported 只由
+// canrxTask 推进；旧实现直接 `done - reported` 再写 reported，若
+// can_enable()/can_disable()/can_set_bulk_mode() 在快照与提交之间重置
+// 计数，下一次 0x82 的 completed/dropped 会下溢成巨大值（P2-03）。
+// 现在所有重置点在同一临界区内清零并递增 epoch；can_bulk_send_tx_done()
+// 只在 epoch 未变时提交 reported，跨代际的在途上报直接放弃。
+static uint32_t can_bulk_tx_counters_epoch = 0U;
+
+// 重置 0x82 增量计数。调用点都在任务上下文（usbrxTask 的 O/C/autobaud
+// 与批量模式切换），不会被 ISR 重入；临界区只屏蔽 ISR 的递增。
+static void can_bulk_tx_counters_reset(void)
+{
+    taskENTER_CRITICAL();
+    can_bulk_tx_done_total = 0U;
+    can_bulk_tx_drop_total = 0U;
+    can_bulk_tx_done_reported = 0U;
+    can_bulk_tx_drop_reported = 0U;
+    can_bulk_tx_done_last_ms = HAL_GetTick();
+    can_bulk_tx_counters_epoch++;
+    taskEXIT_CRITICAL();
+}
+
 // [Phase 6] 消息池块数：上游在 can_disable() 后用 16 块重建，Phase 3 改为
 // 只创建一次时保留了 can_init() 的 32 块，稳态 heap 占用反而比上游多约
 // 3.3 KB。这里直接按 16 块创建，既避免运行期删除/重建，也保持上游稳态
@@ -698,11 +720,9 @@ int32_t can_enable(void)
         can_rx_enqueue_drop_count = 0;
         can_rx_fifo_lost_count = 0;
         can_bus_off_count = 0;
-        can_bulk_tx_done_total = 0;
-        can_bulk_tx_drop_total = 0;
-        can_bulk_tx_done_reported = 0;
-        can_bulk_tx_drop_reported = 0;
-        can_bulk_tx_done_last_ms = HAL_GetTick();
+        // [Phase 19] 计数清零与代际递增在同一临界区完成，避免与
+        // canrxTask 的在途 0x82 上报交错（P2-03）。
+        can_bulk_tx_counters_reset();
         // [Phase 8] 新会话不继承上一次的 ASCII TX ACK。
         can_tx_ack_clear();
     }
@@ -809,11 +829,9 @@ void can_disable(void)
     // 开通道时把旧的完成/丢帧计数或半截时间戳 epoch 带进来。
     can_set_bulk_mode(0);
     can_rx_ts_epoch = 0;
-    can_bulk_tx_done_total = 0;
-    can_bulk_tx_drop_total = 0;
-    can_bulk_tx_done_reported = 0;
-    can_bulk_tx_drop_reported = 0;
-    can_bulk_tx_done_last_ms = HAL_GetTick();
+    // [Phase 19] 与 canrxTask 的 0x82 上报互斥；epoch 递增让在途上报放弃
+    // 提交旧会话的 reported 基线（P2-03）。
+    can_bulk_tx_counters_reset();
 
     can_drain_tx_queue();
     can_drain_rx_queue();
@@ -845,11 +863,8 @@ void can_set_bulk_mode(uint8_t on)
         // 先切模式再清零：切换窗口内到达的 TXC 位已经按批量模式累计到
         // done，不会留下待发 CR；清零同时递增代际，让在途 flush 停手。
         can_tx_ack_clear();
-        can_bulk_tx_done_total = 0;
-        can_bulk_tx_drop_total = 0;
-        can_bulk_tx_done_reported = 0;
-        can_bulk_tx_drop_reported = 0;
-        can_bulk_tx_done_last_ms = HAL_GetTick();
+        // [Phase 19] 清零与代际递增原子完成（P2-03）。
+        can_bulk_tx_counters_reset();
     }
     else
     {
@@ -860,8 +875,10 @@ void can_set_bulk_mode(uint8_t on)
         can_tx_ack_clear();
         can_bulk_mode = 0U;
         can_err_drain_queue();
-        can_bulk_tx_done_reported = can_bulk_tx_done_total;
-        can_bulk_tx_drop_reported = can_bulk_tx_drop_total;
+        // [Phase 19] 退出即作废本代际计数；下一次进入会再次清零。旧实现
+        // 只把 reported 追平 total，若此时 canrxTask 正在上报仍可能交错，
+        // 用统一的重置/代际路径消除该窗口（P2-03）。
+        can_bulk_tx_counters_reset();
     }
 }
 
@@ -1623,12 +1640,24 @@ static void can_rx_encode_bin(can_rx_msg_t *rx_msg)
 // 无增量时不发送，避免空闲时每 50 ms 产生一条无意义记录。
 static void can_bulk_send_tx_done(void)
 {
-    uint32_t done = can_bulk_tx_done_total;
-    uint32_t drop = can_bulk_tx_drop_total;
-    uint32_t d_done = done - can_bulk_tx_done_reported;
-    uint32_t d_drop = drop - can_bulk_tx_drop_reported;
+    uint32_t done;
+    uint32_t drop;
+    uint32_t d_done;
+    uint32_t d_drop;
+    uint32_t epoch;
     slcan_bin_tx_done_t report;
     int32_t len;
+
+    // [Phase 19] total/drop 与 reported 的快照必须在同一临界区内完成：
+    // ISR 在两条读之间递增 total 只会留到下一次上报（reported 提交的是
+    // 快照值），而重置点会同时递增 epoch，使下面的提交放弃旧基线。
+    taskENTER_CRITICAL();
+    done = can_bulk_tx_done_total;
+    drop = can_bulk_tx_drop_total;
+    d_done = done - can_bulk_tx_done_reported;
+    d_drop = drop - can_bulk_tx_drop_reported;
+    epoch = can_bulk_tx_counters_epoch;
+    taskEXIT_CRITICAL();
 
     if ((d_done == 0U) && (d_drop == 0U))
         return;
@@ -1639,12 +1668,28 @@ static void can_bulk_send_tx_done(void)
                                    &report, can_bulk_proto);
     if (len > 0)
     {
+        // 重置/退出批量模式可能发生在编码之后；此时不要再把旧会话的
+        // 计数送进新会话（宿主按会话重置统计）。
+        taskENTER_CRITICAL();
+        if ((can_bulk_tx_counters_epoch != epoch) || (can_bulk_mode == 0U))
+        {
+            taskEXIT_CRITICAL();
+            return;
+        }
+        taskEXIT_CRITICAL();
+
         // 只有真正入队成功才推进“已上报”快照；USB 队列满时保留增量，
-        // 下一个 50 ms 周期重试。
+        // 下一个 50 ms 周期重试。提交前复查代际，防止重置与上报交错
+        // 导致下一次 completed 下溢（P2-03）。
         if (cdc_transmit(can_tx_done_buf, (uint16_t)len) != 0)
         {
-            can_bulk_tx_done_reported = done;
-            can_bulk_tx_drop_reported = drop;
+            taskENTER_CRITICAL();
+            if (can_bulk_tx_counters_epoch == epoch)
+            {
+                can_bulk_tx_done_reported = done;
+                can_bulk_tx_drop_reported = drop;
+            }
+            taskEXIT_CRITICAL();
         }
     }
 }
@@ -1815,45 +1860,53 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 
     if ((RxFifo0ITs & FDCAN_IT_RX_FIFO0_NEW_MESSAGE) == FDCAN_IT_RX_FIFO0_NEW_MESSAGE)
     {
-        can_rx_msg_t *rx_msg;
+        // [Phase 19] P2-04: HAL 每个 RX FIFO0 中断只回调一次，旧实现每次
+        // 只取一帧；突发多帧时剩余帧要等下一次中断（或直到 FIFO 溢出）。
+        // 这里在回调内把 FIFO 读空：HAL 在调用回调前已清 RF0N，drain 期间
+        // 新到的帧会重新置位并再次触发中断。FIFO 深度仅 3，单次 ISR 的
+        // 处理量有界，仍走既有的池分配/入队/丢弃计数。
+        while (HAL_FDCAN_GetRxFifoFillLevel(hfdcan, FDCAN_RX_FIFO0) > 0U)
+        {
+            can_rx_msg_t *rx_msg;
 
-        // [Phase 3] 通道已关闭：把 FIFO 中的帧读走丢弃，防止中断持续触发
-        // 或残留到下一次会话。计数并入 rx_enqueue_drop（未交付软件队列）。
-        if (bus_state == OFF_BUS)
-        {
-            can_rx_msg_t rx;
-            HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &rx.header, rx.data);
-            can_rx_enqueue_drop_count++;
-            return;
-        }
-
-        rx_msg = (can_rx_msg_t *)osMemoryPoolAlloc(can_rx_msg_MemPool, 0U);
-        if(rx_msg == NULL)
-        {
-            // [FIX-P1-RXDROP] 池耗尽：读走丢弃并计数，避免 FIFO 堵死
-            can_rx_msg_t rx;
-            HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &rx.header, rx.data);
-            can_rx_pool_drop_count++;
-        }
-        else
-        {
-            HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &(rx_msg->header), rx_msg->data);
-            // [Phase 2] 采集并扩展硬件时间戳
-            rx_msg->timestamp = can_rx_timestamp_extend(hfdcan,
-                                                        rx_msg->header.RxTimestamp);
-            // [FIX-P1-RXDROP] 删除"池只剩 0 块就主动丢弃当前帧"的启发式；
-            // 真正尝试入队，失败（软件队列满）才释放并计数
-            if (xQueueSendToBackFromISR(can_rx_Queue, &rx_msg, NULL) != pdPASS)
+            // [Phase 3] 通道已关闭：把 FIFO 中的帧读走丢弃，防止中断持续触发
+            // 或残留到下一次会话。计数并入 rx_enqueue_drop（未交付软件队列）。
+            if (bus_state == OFF_BUS)
             {
-                osMemoryPoolFree(can_rx_msg_MemPool, rx_msg);
+                can_rx_msg_t rx;
+                HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &rx.header, rx.data);
                 can_rx_enqueue_drop_count++;
+                continue;
+            }
+
+            rx_msg = (can_rx_msg_t *)osMemoryPoolAlloc(can_rx_msg_MemPool, 0U);
+            if(rx_msg == NULL)
+            {
+                // [FIX-P1-RXDROP] 池耗尽：读走丢弃并计数，避免 FIFO 堵死
+                can_rx_msg_t rx;
+                HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &rx.header, rx.data);
+                can_rx_pool_drop_count++;
             }
             else
             {
-                can_rx_frames_total++; // [Phase 2] 统计响应 rx_frames
-                // [Phase 8] 事件唤醒 canrxTask；二值信号量会合并连续帧。
-                if (can_rx_event_Semaphore != NULL)
-                    osSemaphoreRelease(can_rx_event_Semaphore);
+                HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &(rx_msg->header), rx_msg->data);
+                // [Phase 2] 采集并扩展硬件时间戳
+                rx_msg->timestamp = can_rx_timestamp_extend(hfdcan,
+                                                            rx_msg->header.RxTimestamp);
+                // [FIX-P1-RXDROP] 删除"池只剩 0 块就主动丢弃当前帧"的启发式；
+                // 真正尝试入队，失败（软件队列满）才释放并计数
+                if (xQueueSendToBackFromISR(can_rx_Queue, &rx_msg, NULL) != pdPASS)
+                {
+                    osMemoryPoolFree(can_rx_msg_MemPool, rx_msg);
+                    can_rx_enqueue_drop_count++;
+                }
+                else
+                {
+                    can_rx_frames_total++; // [Phase 2] 统计响应 rx_frames
+                    // [Phase 8] 事件唤醒 canrxTask；二值信号量会合并连续帧。
+                    if (can_rx_event_Semaphore != NULL)
+                        osSemaphoreRelease(can_rx_event_Semaphore);
+                }
             }
         }
     }
