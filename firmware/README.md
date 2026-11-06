@@ -35,37 +35,65 @@ firmware/
 
 1. STM32CubeIDE → `File` → `Open Projects from File System...`
 2. 选择 `firmware/Source` 目录导入工程 `WeAct-USB2CANFDV2`
-3. 选择 **Debug** 配置（`Source/.cproject` 的 Debug 配置包含 `App/`、`Bsp/` 源目录；Release 配置缺少这两个目录）
+3. 选择 **Debug** 配置。Phase 6 起 Debug 与 Release 的 `Source/.cproject` 都包含
+   `App/`、`Bsp/` 源目录和 include 路径（上游 Release 配置曾缺少这两个目录）
 4. `Project` → `Build Project`
 5. 产物：`Source/Debug/WeAct-USB2CANFDV2.hex`
 
+> 注意：仓库里预置的 `Source/Debug/WeAct-USB2CANFDV2.hex` 是**上游出货二进制**
+> （MD5 `533a426c762c405b310ec3b40da97993`），不是本仓库修改后的固件；首次构建
+> 会覆盖它。烧录前请确认构建时间/来源。
+
 工具链使用 STM32CubeIDE 自带的 GNU Arm Embedded Toolchain（`arm-none-eabi-gcc`）。
 
-> Phase 0 验证状态：开发机（macOS）未安装 arm-none-eabi-gcc / STM32CubeIDE（`brew install --cask gcc-arm-embedded` 尝试因下载速度约 100 KB/s、需数小时而中止），**未做目标编译/链接**。已完成的验证：主机侧解析器 ASan/UBSan 回归测试（见下），以及 `clang --target=arm-none-eabi -fsyntax-only`（配合工程头文件与临时 libc 头文件桩）对三个改动 C 文件的语法/类型检查，exit 0。首次目标构建必须在 CubeIDE 中完成并确认无警告。
+> 验证状态（Phase 6，2026-11-06）：开发机（macOS）未安装 arm-none-eabi-gcc /
+> STM32CubeIDE，**未做目标编译/链接，也未上板**。已完成：三个 host ASan/UBSan
+> 测试、Python 工具与两个例程自测全部 PASS；`clang --target=arm-none-eabi
+> -fsyntax-only`（配合工程头文件与临时 libc 头文件桩）对 5 个改动 C 文件通过；
+> `-fstack-usage` 静态栈帧估算见 `docs/09-全盘复核报告.md`。首次目标构建必须在
+> CubeIDE 中完成，并在实物上验证栈高水位、heap 余量与高负载收发。
 
 ## 主机侧回归测试
 
-`tests/host/slcan_overflow_test.c` 复刻 `Source/USB_Device/App/usbd_cdc_if.c` 中 `usbrxTask` 的解析状态机，覆盖短有效行、ASCII 超长行、增强模式非法长度（0xFE/0xFF）与 100000 次随机 fuzz：
+完整命令与覆盖范围见仓库根目录的 `tests/README.md`。在**仓库根目录**运行：
 
 ```sh
-clang -fsanitize=address,undefined -g -O0 \
-  -o /tmp/slcan_overflow_test tests/host/slcan_overflow_test.c
+clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+  -I firmware/Source/App -o /tmp/slcan_bin_test \
+  tests/host/slcan_bin_test.c firmware/Source/App/slcan_bin.c
+/tmp/slcan_bin_test
+
+clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+  -I firmware/Source/App -o /tmp/slcan_bulk_test \
+  tests/host/slcan_bulk_test.c firmware/Source/App/slcan_bulk.c \
+  firmware/Source/App/slcan_bin.c
+/tmp/slcan_bulk_test
+
+clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+  -I firmware/Source/App -o /tmp/slcan_overflow_test \
+  tests/host/slcan_overflow_test.c firmware/Source/App/slcan_bin.c
 /tmp/slcan_overflow_test
 ```
 
-测试通过时退出码为 0，输出 `PASS`。
+## 修改清单（Phase 0–6，2026-11-06）
 
-## 修改清单（Phase 0，2026-11-06）
+完整逐文件修改声明见 `NOTICE`，复核结论与遗留风险见
+`docs/09-全盘复核报告.md`。摘要：
 
-| 文件 | 修改 |
-|---|---|
-| `Source/USB_Device/App/usbd_cdc_if.c` | 修复 SLCAN 接收状态机越界：`PARSE_SLCAN` 写前检查并整行丢弃；`PARSE_RAW_LENGTH` 用 `uint16_t` 计算并校验长度；`PARSE_RAW` 写前检查容量 |
-| `Source/Bsp/can.c` | TX FIFO 满 requeue 后 `osDelay(1)`；TX 完成回调按位掩码逐帧 ACK；RX 丢帧计数与 `RX_FIFO0_MESSAGE_LOST` 中断 |
-| `Source/App/slcan.c` | `O`/`C` 不再预分配 `tx_msg`，避免内存池重建后跨池释放 |
-| `readme.md` → `readme.upstream.md` | 仅重命名，内容未改 |
-| `README.md` / `NOTICE` / `LICENSE` | 新增（`LICENSE` 复制自上游） |
+| 阶段 | 文件 | 修改 |
+|---|---|---|
+| 0 | `Source/USB_Device/App/usbd_cdc_if.c` | 修复 SLCAN 接收状态机越界（ASCII 超长行、增强模式 0xFE/0xFF 长度回绕） |
+| 0 | `Source/Bsp/can.c` | TX FIFO 满不再忙等；TX 完成按位掩码逐帧 ACK；RX 丢帧计数与 `RX_FIFO0_MESSAGE_LOST` |
+| 0 | `Source/App/slcan.c` | `O`/`C` 不再预分配 `tx_msg`，避免跨池释放 |
+| 1–2 | `Source/App/slcan_bin.c/.h`、`slcan_bulk.c/.h` | 新增二进制批量协议编解码与接收状态机 |
+| 1–2 | `Source/Bsp/can.c/.h` | TX 事件驱动、批量模式、硬件时间戳、RX 丢帧统计 |
+| 1–2 | `Source/USB_Device/App/usbd_cdc_if.c/.h` | 批量模式进入/退出/分发、半帧超时、`cdc_transmit()` 返回值 |
+| 3 | `Source/App/slcan.c`、`can.c/.h` | `can_tx()` 所有权、`can_disable()` 暂停/清队列、自动波特率、过滤器、CRC v2 |
+| 4 | `Source/Bsp/can.c/.h`、`usbd_cdc_if.c` | 错误事件 `0x07`、总线统计 `0x08/0x88`、时间同步 `0x09/0x89` |
+| 5 | （无固件 .c 改动） | cangaroo 核查、docs/08 协议文档、examples/ |
+| 6 | `Source/Bsp/can.c`、`usbd_cdc_if.c`、`slcan.c`、`slcan_bin.c`、`.cproject` | 全盘复核修复：ERROR_PASSIVE 中断、ISR 上下文队列、池块数 16、USB 任务优先级、USB TX 池超时路径、USB RX 端点武装/双重释放、栈静态化、ASCII ID/过滤器范围、Release 工程源目录 |
 
-所有修改点在代码中以 `// [FIX-*]` 注释标注。
+代码注释使用 `[FIX-*]`（Phase 0）与 `[Phase N]`（Phase 1–6）标注。
 
 ## GPL-3.0 发布义务（摘要）
 
@@ -73,7 +101,7 @@ clang -fsanitize=address,undefined -g -O0 \
 
 1. 随附 GPL-3.0 许可证全文与版权声明（`LICENSE`、`NOTICE`）；
 2. 提供**完整对应源码**：本目录全部源码、修改、链接脚本与构建说明；发布二进制需能由对应源码复现；
-3. 修改过的文件带显著修改说明（本仓库：`NOTICE` + 代码内 `[FIX-*]` 注释）；
+3. 修改过的文件带显著修改说明（本仓库：`NOTICE` + 代码内 `[FIX-*]`/`[Phase N]` 注释）；
 4. 面向消费者的产品提供**安装信息**（如何烧录/运行修改版固件），不得用读保护/安全启动把设备锁死；
 5. 不得对 GPL 代码附加额外限制（闭源 EULA、专利报复、使用领域限制等）；
 6. 保留上游及第三方组件的版权/许可证声明（HAL、CMSIS、FreeRTOS、ST USB Device Library 等）。

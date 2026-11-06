@@ -43,6 +43,8 @@ static uint32_t bulk_crc_errors;
 static void bulk_reset_state(void)
 {
     bulk_len = 0U;
+    // 复位后不再存在“最近一条完整记录”；record_length() 必须返回 0，
+    // 否则调用方可能把已被半帧覆盖的 bulk_buf 当成上一条记录复制出去。
     bulk_record_len = 0U;
     bulk_state = BULK_ST_WAIT_MAGIC;
     bulk_type = 0U;

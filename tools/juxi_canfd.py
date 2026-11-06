@@ -3757,6 +3757,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         # 1) 把设备拉回 ASCII，2) 配置总线，3) 需要时开通道，4) H1，5) 进入批量
         ensure_ascii(ser, timeout=0.25)
+        # 退出 bulk 不会复位 H1；先发 H0，避免后面的 ASCII 命令响应
+        # 与增强模式 RX 帧交错（设备停在 H1 时）。
+        ascii_command(ser, "H0")
 
         need_off_bus = (
             args.autobaud is not None
@@ -3808,6 +3811,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 warn("未检测到波特率，保持通道关闭；未发送 O")
             else:
                 link.exit()
+                # 退出 bulk 后设备仍是 H1；先 H0 再发 ASCII 配置命令。
+                ascii_command(ser, "H0")
                 if detected_rate is not None:
                     status(
                         f"S{detected_rate} -> "

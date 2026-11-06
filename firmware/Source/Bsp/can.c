@@ -53,6 +53,13 @@ static uint32_t can_bulk_tx_done_last_ms = 0;
 // 0x82 汇总周期：空闲分支与“持续 RX 时每帧检查”共用
 #define CAN_BULK_TX_DONE_PERIOD_MS 50U
 
+// [Phase 6] 消息池块数：上游在 can_disable() 后用 16 块重建，Phase 3 改为
+// 只创建一次时保留了 can_init() 的 32 块，稳态 heap 占用反而比上游多约
+// 3.3 KB。这里直接按 16 块创建，既避免运行期删除/重建，也保持上游稳态
+// 占用；队列仍为 32 项，池耗尽会计入 0x83/0x88 的丢帧统计。
+#define CAN_TX_POOL_BLOCKS 16U
+#define CAN_RX_POOL_BLOCKS 16U
+
 // [Phase 2] FDCAN 16 位硬件时间戳计数器的回绕次数（TSW 中断维护）
 static volatile uint32_t can_rx_ts_epoch = 0;
 
@@ -63,6 +70,11 @@ static volatile uint32_t can_rx_ts_epoch = 0;
 static slcan_bin_frame_t can_rx_bin_frame;
 static uint8_t can_rx_bin_buf[CAN_RX_BIN_BUF_SIZE];
 static uint8_t can_tx_done_buf[10U + SLCAN_BIN_CRC_LEN];
+
+// [Phase 6] ASCII SLCAN 编码缓冲也放静态存储：canrxTask 栈只有 512 B，
+// 该缓冲 139 B 占原栈帧的大头（-fstack-usage 显示 can_rx_process 160 B）。
+// 只有 canrxTask 调用 can_rx_process()/slcan_parse_frame()。
+static uint8_t can_rx_ascii_buf[SLCAN_MTU];
 
 // [Phase 4] 错误事件队列与分类计数。
 // ISR 只做计数 + 非阻塞入队；错误事件由 canrxTask 在批量模式下编码上报。
@@ -103,11 +115,17 @@ static void can_err_reset_counts(void)
 }
 
 // 任务上下文或总线已关闭时清空队列。调用者负责保证没有 ISR 生产者。
+// [Phase 6] CDC_DeInit_FS() 会在 USB 中断上下文调用 can_set_bulk_mode(0)，
+// 而 xQueueReceive() 不是 ISR 安全 API。中断上下文直接跳过；事件留在队列里，
+// 下次任务上下文（can_enable / 再次进入批量模式）会清空，不会累积。
 static void can_err_drain_queue(void)
 {
     slcan_bin_error_event_t event;
 
     if (can_err_Queue == NULL)
+        return;
+
+    if (__get_IPSR() != 0U)
         return;
 
     while (xQueueReceive(can_err_Queue, &event, 0) == pdPASS)
@@ -298,8 +316,10 @@ void can_init(void)
     // osSemaphoreAcquire(NULL) 会立即返回错误并空转。
     can_tx_event_Semaphore = osSemaphoreNew(1U, 0U, NULL);
 
-    can_tx_msg_MemPool = osMemoryPoolNew(32, sizeof(can_tx_msg_t), NULL);
-    can_rx_msg_MemPool = osMemoryPoolNew(32, sizeof(can_rx_msg_t), NULL);
+    can_tx_msg_MemPool = osMemoryPoolNew(CAN_TX_POOL_BLOCKS,
+                                         sizeof(can_tx_msg_t), NULL);
+    can_rx_msg_MemPool = osMemoryPoolNew(CAN_RX_POOL_BLOCKS,
+                                         sizeof(can_rx_msg_t), NULL);
 
     cantxTaskHandle = osThreadNew(cantxTask, NULL, &cantxTask_attributes);
     canrxTaskHandle = osThreadNew(canrxTask, NULL, &canrxTask_attributes);
@@ -389,7 +409,10 @@ void can_enable(void)
         // [FIX-P1-RXDROP] 额外使能 FIFO0 溢出（message lost）通知，用于统计硬件丢帧
         HAL_FDCAN_ActivateNotification(&can_handle, FDCAN_IT_RX_FIFO0_NEW_MESSAGE | FDCAN_IT_RX_FIFO0_MESSAGE_LOST, 0);
 
-        HAL_FDCAN_ActivateNotification(&can_handle, FDCAN_IT_DATA_PROTOCOL_ERROR | FDCAN_IT_ARB_PROTOCOL_ERROR | FDCAN_IT_ERROR_WARNING | FDCAN_IT_BUS_OFF, 0);
+        // [Phase 6] 必须同时使能 ERROR_PASSIVE (IE.EPE)，否则
+        // HAL_FDCAN_ErrorStatusCallback 永远不会收到 EP 状态变化，
+        // 0x07 event=10 与 0x88 err_passive 将恒为 0。
+        HAL_FDCAN_ActivateNotification(&can_handle, FDCAN_IT_DATA_PROTOCOL_ERROR | FDCAN_IT_ARB_PROTOCOL_ERROR | FDCAN_IT_ERROR_WARNING | FDCAN_IT_ERROR_PASSIVE | FDCAN_IT_BUS_OFF, 0);
 
         HAL_FDCAN_ActivateNotification(&can_handle, FDCAN_IT_TX_COMPLETE, FDCAN_TX_BUFFER0 | FDCAN_TX_BUFFER1 | FDCAN_TX_BUFFER2);
 
@@ -502,7 +525,7 @@ void can_disable(void)
 
     HAL_FDCAN_Stop(&can_handle);
     HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_RX_FIFO0_NEW_MESSAGE | FDCAN_IT_RX_FIFO0_MESSAGE_LOST);
-    HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_DATA_PROTOCOL_ERROR | FDCAN_IT_ARB_PROTOCOL_ERROR | FDCAN_IT_ERROR_WARNING | FDCAN_IT_BUS_OFF);
+    HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_DATA_PROTOCOL_ERROR | FDCAN_IT_ARB_PROTOCOL_ERROR | FDCAN_IT_ERROR_WARNING | FDCAN_IT_ERROR_PASSIVE | FDCAN_IT_BUS_OFF);
     HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_TX_COMPLETE);
     HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_TIMESTAMP_WRAPAROUND);
     HAL_FDCAN_DeInit(&can_handle);
@@ -1158,7 +1181,7 @@ void can_tx_process_once(void)
     uint32_t status;
     can_tx_msg_t *tx_msg;
 
-    FDCAN_ProtocolStatusTypeDef ProtocolStatus;
+    FDCAN_ProtocolStatusTypeDef ProtocolStatus = {0};
     for (;;)
     {
         if (xQueueReceive(can_tx_Queue, &tx_msg, 0) != pdPASS)
@@ -1212,9 +1235,19 @@ void can_tx_process_once(void)
             {
                 // [FIX-P1-TXEVENT] FIFO 满：消息放回队首，结束本轮处理，
                 // 等 TX 完成事件；不在这里 osDelay 轮询。
-                xQueueSendToFront(can_tx_Queue, &tx_msg, 0);
-                BOARD_LEDTX_ON();
-                return;
+                // [Phase 6] usbrxTask 现在优先级高于 cantxTask，检查
+                // uxQueueSpacesAvailable() 与 SendToFront() 之间可能被
+                // 其他生产者填满；失败时必须释放，不能泄漏消息块。
+                if (xQueueSendToFront(can_tx_Queue, &tx_msg, 0) == pdPASS)
+                {
+                    BOARD_LEDTX_ON();
+                    return;
+                }
+
+                osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
+                can_note_tx_drop();
+                if (!can_bulk_mode)
+                    cdc_transmit(SLCAN_RET_ERR, SLCAN_RET_LEN);
             }
 
             BOARD_LEDTX_ON();
@@ -1334,7 +1367,6 @@ static void can_bulk_send_error_events(void)
 void can_rx_process(void)
 {
     can_rx_msg_t *rx_msg;
-    uint8_t msg_buf[SLCAN_MTU];
     int32_t msg_len;
     for (;;)
     {
@@ -1358,11 +1390,11 @@ void can_rx_process(void)
             }
             else
             {
-                msg_len = slcan_parse_frame((uint8_t *)&msg_buf, &rx_msg->header, rx_msg->data);
+                msg_len = slcan_parse_frame(can_rx_ascii_buf, &rx_msg->header, rx_msg->data);
                 // Transmit message via USB-CDC
                 if (msg_len > 0)
                 {
-                    cdc_transmit(msg_buf, msg_len);
+                    cdc_transmit(can_rx_ascii_buf, msg_len);
                 }
             }
             osMemoryPoolFree(can_rx_msg_MemPool, rx_msg);

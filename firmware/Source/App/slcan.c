@@ -19,6 +19,10 @@ static uint8_t __hal_dlc_code_to_std_dlc_code(uint32_t hal_dlc_code);
 static uint8_t is_need_to_update = 0;
 static uint8_t is_enhance_mode_on = 0;
 
+// [Phase 6] 'E' 响应缓冲改为静态：slcan_parse_str() 只在 usbrxTask 上下文
+// 调用，512 B 栈上不再需要 64 B 局部数组（-fstack-usage 原帧 104 B）。
+static char slcan_errstr[64];
+
 // FIXME: Pressing enter repeats the previous TX
 void slcan_init(void)
 {
@@ -393,7 +397,6 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 	{
 		if (len == 7 && (can_is_enable() == OFF_BUS))
 		{
-			return_value = SLCAN_OK;
 			// Set standard ID filter
 			uint16_t std_id = 0, std_mask = 0;
 			id_len = 3;
@@ -404,8 +407,16 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 				std_id <<= 4;
 				std_id |= buf[parse_loc++];
 			}
-			can_set_std_filter(std_id, std_mask);
-			return_value = SLCAN_OK;
+			// [Phase 6] 与二进制 0x06 过滤器记录保持一致的范围检查。
+			if ((std_id > 0x7FFU) || (std_mask > 0x7FFU))
+			{
+				return_value = SLCAN_ERROR;
+			}
+			else
+			{
+				can_set_std_filter(std_id, std_mask);
+				return_value = SLCAN_OK;
+			}
 		}
 		else
 		{
@@ -418,7 +429,6 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 	{
 		if (len == 17 && (can_is_enable() == OFF_BUS))
 		{
-			return_value = SLCAN_OK;
 			// Set extended ID filter
 			uint32_t ext_id = 0, ext_mask = 0;
 			id_len = 8;
@@ -429,8 +439,16 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 				ext_id <<= 4;
 				ext_id |= buf[parse_loc++];
 			}
-			can_set_ext_filter(ext_id, ext_mask);
-			return_value = SLCAN_OK;
+			// [Phase 6] 与二进制 0x06 过滤器记录保持一致的范围检查。
+			if ((ext_id > 0x1FFFFFFFU) || (ext_mask > 0x1FFFFFFFU))
+			{
+				return_value = SLCAN_ERROR;
+			}
+			else
+			{
+				can_set_ext_filter(ext_id, ext_mask);
+				return_value = SLCAN_OK;
+			}
 		}
 		else
 		{
@@ -461,9 +479,11 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 		if (len == 1)
 		{
 			// Report error register
-			char errstr[64] = {0};
-			snprintf(errstr, 64, "CANable Error Register: %X", (unsigned int)error_reg());
-			cdc_transmit((uint8_t *)errstr, strlen(errstr));
+			memset(slcan_errstr, 0, sizeof(slcan_errstr));
+			snprintf(slcan_errstr, sizeof(slcan_errstr),
+			         "CANable Error Register: %X",
+			         (unsigned int)error_reg());
+			cdc_transmit((uint8_t *)slcan_errstr, strlen(slcan_errstr));
 			return_value = SLCAN_OK_NOT_RESPONSE;
 		}
 		else
@@ -589,11 +609,31 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 		// standard ID
 		id_len = SLCAN_STD_ID_LEN;
 
+	// [Phase 6] 先检查逻辑长度（命令 + ID + DLC），避免短行时读取
+	// data[] 尾部未初始化字节；缓冲区本身是 SLCAN_MTU，不会越界，
+	// 但提前拒绝更明确。
+	if (len < (uint8_t)(1U + id_len + 1U))
+	{
+		return_value = SLCAN_ERROR;
+		goto return_now;
+	}
+
 	// Iterate through ID bytes
 	while (parse_loc <= id_len)
 	{
 		tx_msg->header.Identifier <<= 4;
 		tx_msg->header.Identifier |= buf[parse_loc++];
+	}
+
+	// [Phase 6] ASCII 路径也校验 11/29 位 ID 范围：超范围 ID 会被 FDCAN
+	// 硬件字段截断，导致主机以为发了 A、总线上却是 B。
+	if (((tx_msg->header.IdType == FDCAN_STANDARD_ID) &&
+	     (tx_msg->header.Identifier > 0x7FFU)) ||
+	    ((tx_msg->header.IdType == FDCAN_EXTENDED_ID) &&
+	     (tx_msg->header.Identifier > 0x1FFFFFFFU)))
+	{
+		return_value = SLCAN_ERROR;
+		goto return_now;
 	}
 
 	// Attempt to parse DLC and check sanity
@@ -838,6 +878,16 @@ int32_t slcan_eh_parse_str(uint8_t *buf)
 	return_now:
 		osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
 		return return_value;
+	}
+
+	// [Phase 6] 增强模式同样校验 11/29 位 ID 范围，避免硬件截断。
+	if (((tx_msg->header.IdType == FDCAN_STANDARD_ID) &&
+	     (tx_msg->header.Identifier > 0x7FFU)) ||
+	    ((tx_msg->header.IdType == FDCAN_EXTENDED_ID) &&
+	     (tx_msg->header.Identifier > 0x1FFFFFFFU)))
+	{
+		return_value = SLCAN_ERROR;
+		goto return_now;
 	}
 
 	// Set TX frame DLC according to HAL

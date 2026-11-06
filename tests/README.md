@@ -71,6 +71,7 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
   （错误事件确认）的逐字节 framing、长度与解码；`0x07` 由主机发送时被拒绝；
   三种新记录连续出现在同一流中。
 - 畸形 magic（静默扫描）、type、count、flags、DLC；出错字节本身是 magic 时的立即重同步。
+- ERROR/复位后 `record_length()`/`get_record()` 不再暴露被半帧覆盖的旧记录。
 - 半帧停滞后的 `slcan_bulk_reset()` 恢复。
 - 最大线长：4 × FD 64B + timestamp = v1 299 B、v2 301 B（`SLCAN_BULK_BUF_SIZE`）。
 - 随机字节流 fuzz 100000 次（v1/v2 随机切换）+ 合法记录流 fuzz 2000 条流

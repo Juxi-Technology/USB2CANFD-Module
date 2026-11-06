@@ -464,6 +464,18 @@ static void test_malformed_and_resync(void)
     check(slcan_bulk_get_record(copy, sizeof(copy)) == 2U,
           "post-reset record copy");
     check(memcmp(copy, valid_query, 2) == 0, "post-reset record content");
+
+    /* ERROR 复位后不能再暴露“上一条完整记录”的长度/内容 */
+    slcan_bulk_init();
+    check(feed_stream(valid_query, sizeof(valid_query), events, 8) == 1,
+          "valid query before error");
+    check(slcan_bulk_record_length() == 2U, "record visible before error");
+    check(feed_stream(bad_count, sizeof(bad_count), events, 8) == 1,
+          "bad count ERROR after valid record");
+    check(slcan_bulk_record_length() == 0U,
+          "error clears last-record length");
+    check(slcan_bulk_get_record(copy, sizeof(copy)) == 0U,
+          "error clears last-record copy");
 }
 
 /* --- buffer capacity --------------------------------------------------- */

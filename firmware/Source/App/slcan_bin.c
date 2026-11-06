@@ -209,6 +209,11 @@ int32_t slcan_bin_encode_enter(uint8_t *out, size_t out_cap, uint8_t proto,
     if (!slcan_bin_proto_valid(proto))
         return SLCAN_BIN_ERR_ARG;
 
+    // v2 进入记录带 flags 字段；当前协议要求必须为 0。编码器也做同样
+    // 校验，避免生成一条本模块解码器会拒绝的记录。
+    if ((proto == SLCAN_BIN_PROTO_V2) && (flags != 0U))
+        return SLCAN_BIN_ERR_FLAGS;
+
     if (proto == SLCAN_BIN_PROTO_V1)
     {
         if (out_cap < 2U)

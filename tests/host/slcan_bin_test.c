@@ -957,6 +957,10 @@ static void test_enter_exit(void)
     check_i32(slcan_bin_decode_enter(buf, (size_t)len, &proto, &flags),
               SLCAN_BIN_OK, "v2 enter accepted");
     check(proto == SLCAN_BIN_PROTO_V2 && flags == 0U, "v2 enter proto/flags");
+    check_i32(slcan_bin_encode_enter(buf, sizeof(buf), SLCAN_BIN_PROTO_V2,
+                                     1U),
+              SLCAN_BIN_ERR_FLAGS,
+              "v2 enter encoder rejects nonzero flags");
 
     buf[len - 1] ^= 0x01U;
     check_i32(slcan_bin_decode_enter(buf, (size_t)len, &proto, &flags),

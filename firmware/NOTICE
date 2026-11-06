@@ -3,43 +3,103 @@
 上游项目：WeAct Studio WeActStudio.USB2CANFDV2.SLCAN_Firmware
 上游仓库：https://github.com/WeActStudio/WeActStudio.USB2CANFDV2.SLCAN_Firmware
 上游快照：master 分支，快照日期 2026-11-06
-           （对应本仓库 reference/WeAct-USB2CANFDV2-SLCAN/，未修改）
+           （开发机本地副本 reference/WeAct-USB2CANFDV2-SLCAN/，未修改；
+             该目录按 .gitignore 不入库，不是构建依赖）
 上游许可证：GNU General Public License v3.0（GPL-3.0），全文见本目录 LICENSE
 上游版权：Copyright (c) WeAct Studio
 
 本衍生固件同样以 GPL-3.0 发布。
 修改部分版权：Copyright (c) 2026 USB2CANFD-Module project contributors。
-完整对应源码：本仓库（firmware/ 及配套 tests/、构建说明）。
+完整对应源码：本仓库（firmware/ 及配套 tests/、tools/、docs/06–09、构建说明）。
+仓库根 LICENSE 为 GPL-3.0 全文副本。
 
-本文件是修改声明（GPL-3.0 §5(a)）。修改文件均在代码处以 [FIX-*] 注释标注。
+本文件是修改声明（GPL-3.0 §5(a)）。所有修改日期均为 2026-11-06。
+代码注释使用 [FIX-*]（Phase 0 修复）与 [Phase N]（Phase 1–6 功能/审计）标注。
 
-修改列表（Phase 0，2026-11-06）
+修改列表（按阶段）
 --------------------------------
+Phase 0（基线修复）
 1. Source/USB_Device/App/usbd_cdc_if.c
    修复 SLCAN 接收状态机缓冲区越界：
    - PARSE_SLCAN 写 data[] 前检查 data_index < SLCAN_MTU，超限进入丢弃状态直到 '\r'；
    - PARSE_RAW_LENGTH 用 uint16_t 计算 raw_length，并校验范围；
    - PARSE_RAW 每次写入前检查容量。
-
 2. Source/Bsp/can.c
    - can_tx_process()：FIFO 满/总线 off requeue 后 osDelay(1)，消除忙等与优先级饥饿；
    - HAL_FDCAN_TxBufferCompleteCallback()：按 BufferIndexes 位掩码逐帧递减计数并逐帧回 '\r'；
-   - HAL_FDCAN_RxFifo0Callback()：取消"主动丢弃最后一块"的启发式，入队失败改为释放并计数；
+   - HAL_FDCAN_RxFifo0Callback()：取消“主动丢弃最后一块”的启发式，入队失败改为释放并计数；
      新增池空/队列满/FIFO 溢出计数，启用 FDCAN_IT_RX_FIFO0_MESSAGE_LOST；
    - can_task_monitor()：暴露三个新的丢帧计数。
-
 3. Source/App/slcan.c
-   - O/C 命令不再预先分配 tx_msg。can_disable() 会删除并重建 can_tx_msg_MemPool，
-     原逻辑随后把旧池指针释放进新池，属未定义行为。
+   - O/C 命令不再预先分配 tx_msg，避免 can_disable() 重建池后跨池释放。
+4. readme.md -> readme.upstream.md（仅重命名，内容未改；macOS 大小写不敏感文件系统
+   无法同时存在 readme.md 与新增的 README.md）。
+5. 新增 README.md、NOTICE、LICENSE（LICENSE 复制自上游 GPL-3.0 全文）。
 
-4. readme.md -> readme.upstream.md
-   仅重命名，内容未改。macOS 默认大小写不敏感文件系统无法同时存在
-   readme.md 与新增的 README.md。
+Phase 1–2（TX 事件驱动 + 二进制批量模式）
+6. 新增 Source/App/slcan_bin.c/.h：v1/v2 批量协议编解码、CRC-16/CCITT-FALSE、
+   TX/RX 批次、统计/错误记录、时间戳扩展等纯逻辑。
+7. 新增 Source/App/slcan_bulk.c/.h：逐字节接收状态机、分帧、CRC 校验、失步恢复。
+8. Source/Bsp/can.c/.h：
+   - TX 改为事件驱动（can_tx_event_Semaphore + can_tx_process_once）；
+   - 增加批量模式开关/协议版本、RX 二进制上报、0x82 TX 完成增量统计；
+   - FDCAN 16 位硬件时间戳采集与 32 位扩展；
+   - RX 丢帧计数（池耗尽/软件队列满/FIFO 溢出）与统计快照。
+9. Source/USB_Device/App/usbd_cdc_if.c/.h：
+   - H1 下探测 55 00 进入记录，批量模式分发、退出/重复进入处理；
+   - 半帧超时复位、进入协商（legacy v1/显式 v1/v2）与 0x84 错误回复；
+   - cdc_transmit() 返回入队结果，队列满时释放消息块。
 
-5. 新增文件
-   README.md（构建方式、GPL-3.0 义务、修改清单）
-   NOTICE（本文件）
-   LICENSE（复制自上游，GPL-3.0 全文）
+Phase 3（稳健性 + CRC v2 + 自动波特率 + 过滤器）
+10. Source/App/slcan_bin.c/.h：v2 进入/退出/记录 CRC；0x05/0x85 自动波特率、
+    0x06/0x86 过滤器记录；CRC 失败计数与错误码映射。
+11. Source/App/slcan_bulk.c/.h：v2 CRC 累积/校验、固定长度记录、CRC 失败重同步。
+12. Source/Bsp/can.c/.h：
+    - can_tx() 明确接管 tx_msg 所有权（成功/失败均由 can_tx 或 cantxTask 释放）；
+    - can_disable() 改为暂停 TX 任务、关中断、Stop/DeInit、清空 TX/RX 队列后恢复，
+      不再在运行期删除/重建消息池；
+    - 增加 can_autobaud()（10k..1M 扫描）、can_get_stats()、can_set_bulk_proto()。
+13. Source/App/slcan.c：ASCII 与增强路径 can_tx() 所有权修正（不再双重释放）。
+
+Phase 4（错误事件/总线统计/时间同步）
+14. Source/Bsp/can.c/.h：
+    - FDCAN 错误回调分类（ARB/DATA、STUFF/FORM/ACK/BIT/CRC、WARNING/PASSIVE/BUS_OFF）；
+    - 16 项 ISR 错误事件队列；0x07 事件、0x08/0x88 总线统计、0x09/0x89 时间同步；
+    - TEC/REC/bus_state 查询，错误计数在 can_enable() 清零。
+15. Source/USB_Device/App/usbd_cdc_if.c：0x07/0x08/0x09/0x87 的批量分发与回复。
+
+Phase 5（cangaroo 兼容性收尾与文档/例程）
+16. 本阶段无固件 .c 改动；新增 docs/07 核查、docs/08 协议文档与 examples/。
+    （工具 tools/juxi_canfd.py 新增回放/实时/JSON 输出，不属于固件二进制。）
+
+Phase 6（全盘复核修复，2026-11-06）
+17. Source/Bsp/can.c/.h：
+    - 使能 FDCAN_IT_ERROR_PASSIVE，修复 0x07 event=10 / 0x88 err_passive 恒为 0；
+    - can_err_drain_queue() 在 ISR 上下文跳过 xQueueReceive（CDC_DeInit_FS 会从
+      USB 中断调用 can_set_bulk_mode(0)）；
+    - CAN TX/RX 消息池块数改为 16（与上游 can_disable() 后的稳态一致），
+      恢复 heap 余量；can_disable() 仍不删除/重建池；
+    - can_tx_process_once() 的 FIFO 满回队路径检查 xQueueSendToFront()
+      返回值，失败时释放消息并计入 dropped（优先级调整后该竞态可达）；
+    - ASCII SLCAN 编码缓冲改为静态，canrxTask 栈帧由约 160 B 降到约 16 B。
+18. Source/USB_Device/App/usbd_cdc_if.c：
+    - usbtxTask/usbrxTask 优先级提高到 AboveNormal2，避免持续 CAN RX 时
+      canrxTask 饿死 USB 任务；
+    - usbtxTask 超时路径不再 osMemoryPoolDelete()/osMemoryPoolNew()，
+      只清空队列并归还消息块，消除与 cdc_transmit() 的 use-after-free 竞争；
+    - cdc_transmit() 增加 NULL/零长/超过 SLCAN_MTU 的参数检查；
+    - RX 池满时显式 USBD_CDC_SetRxBuffer(NULL)，避免 CDC_DeInit_FS() 与
+      usbrxTask 双重释放已入队的块；两处重新武装检查 osMemoryPoolAlloc()
+      结果，CDC 初始化分配失败时使用静态 64 B 兜底缓冲，避免用 NULL
+      准备 OUT 端点。
+19. Source/App/slcan.c：
+    - ASCII 与增强模式的 TX ID 增加 11/29 位范围检查；
+    - ASCII f/F 过滤器增加与二进制 0x06 一致的 ID/mask 范围检查；
+    - 短行在读取 ID/DLC 前检查逻辑长度；E 响应缓冲改为静态。
+20. Source/App/slcan_bin.c：v2 进入记录编码器拒绝非 0 flags。
+21. Source/.cproject：Release 配置补上 App/Bsp 源目录与 include 路径
+    （上游 Release 配置缺少这两个目录，会漏编 slcan.c/can.c 等）。
+22. 新增 docs/09-全盘复核报告.md；更新 README、NOTICE、docs/06/08、tests/README。
 
 第三方组件
 ----------

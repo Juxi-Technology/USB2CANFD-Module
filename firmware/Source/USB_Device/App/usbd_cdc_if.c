@@ -62,14 +62,18 @@ osSemaphoreId_t usb_rx_full_lock_Semaphore;
 osThreadId_t usbtxTaskHandle;
 const osThreadAttr_t usbtxTask_attributes = {
     .name = "usbtxTask",
-    .priority = (osPriority_t)osPriorityAboveNormal,
+    // [Phase 6] 必须高于 canrxTask/cantxTask (AboveNormal1=33)：否则持续
+    // CAN RX 时 canrxTask 的 xQueueReceive() 始终有新帧、永不阻塞，
+    // 低优先级的 usbtxTask 会被无限期饿死，USB TX 队列填满后丢帧。
+    .priority = (osPriority_t)osPriorityAboveNormal2,
     .stack_size = 128 * 4};
 void usbtxTask(void *argument);
 
 osThreadId_t usbrxTaskHandle;
 const osThreadAttr_t usbrxTask_attributes = {
     .name = "usbrxTask",
-    .priority = (osPriority_t)osPriorityAboveNormal,
+    // [Phase 6] 同上：持续 RX 时保证主机命令仍能被及时处理。
+    .priority = (osPriority_t)osPriorityAboveNormal2,
     .stack_size = 128 * 4};
 void usbrxTask(void *argument);
 
@@ -179,6 +183,15 @@ uint8_t UserRxBufferFS[APP_RX_DATA_SIZE];
 /** Data to send over USB CDC are stored in this buffer   */
 uint8_t UserTxBufferFS[APP_TX_DATA_SIZE];
 
+/*
+ * [Phase 6] 初始化兜底缓冲：若 heap 在 CDC 初始化时已耗尽，
+ * osMemoryPoolAlloc() 返回 NULL。ST 的 USBD_CDC_Init() 随后会无条件
+ * 调用 USBD_LL_PrepareReceive(..., hcdc->RxBuffer, ...)，NULL 会在第一个
+ * OUT 包到达时造成写入失败。用静态 64 B 缓冲兜底，至少不会崩溃。
+ * 该缓冲不属于消息池，osMemoryPoolFree() 对它会安全返回参数错误。
+ */
+static uint8_t usb_rx_init_fallback[CDC_DATA_FS_MAX_PACKET_SIZE];
+
 /* USER CODE BEGIN PRIVATE_VARIABLES */
 
 /* USER CODE END PRIVATE_VARIABLES */
@@ -259,6 +272,11 @@ static int8_t CDC_Init_FS(void)
 
   uint8_t *usb_rx_buf;
   usb_rx_buf = (uint8_t *)osMemoryPoolAlloc(usb_rx_msg_MemPool, 0U);
+  if (usb_rx_buf == NULL)
+  {
+    // [Phase 6] 不能让 USBD_CDC_Init() 用 NULL 准备 OUT 端点。
+    usb_rx_buf = usb_rx_init_fallback;
+  }
 
   USBD_CDC_SetRxBuffer(&hUsbDeviceFS, usb_rx_buf);
   return (USBD_OK);
@@ -397,11 +415,25 @@ static int8_t CDC_Receive_FS(uint8_t* Buf, uint32_t *Len)
   if ((osMemoryPoolGetSpace(usb_rx_msg_MemPool) > 0))
   {
     usb_rx_buf = (uint8_t *)osMemoryPoolAlloc(usb_rx_msg_MemPool, 0U);
-    USBD_CDC_SetRxBuffer(&hUsbDeviceFS, usb_rx_buf);
-    USBD_CDC_ReceivePacket(&hUsbDeviceFS);
+    if (usb_rx_buf != NULL)
+    {
+      USBD_CDC_SetRxBuffer(&hUsbDeviceFS, usb_rx_buf);
+      USBD_CDC_ReceivePacket(&hUsbDeviceFS);
+    }
+    else
+    {
+      // [Phase 6] 检查空间后仍可能被其它生产者抢走；绝不能用 NULL
+      // 准备 OUT 端点。清空 RxBuffer，等 usbrxTask 重新武装。
+      USBD_CDC_SetRxBuffer(&hUsbDeviceFS, NULL);
+      osSemaphoreRelease(usb_rx_full_lock_Semaphore);
+    }
   }
   else
   {
+    // [Phase 6] 池满时没有新的 RxBuffer。必须清空 hcdc->RxBuffer：
+    // 否则 CDC_DeInit_FS() 会把刚入队的 Buf 再释放一次（双重释放）。
+    // 本端点未重新武装，usbrxTask 释放块后会通过 lock 信号量重新武装。
+    USBD_CDC_SetRxBuffer(&hUsbDeviceFS, NULL);
     osSemaphoreRelease(usb_rx_full_lock_Semaphore);
   }
 
@@ -543,9 +575,15 @@ void usbtxTask(void *argument)
 //      slcan_init();
 //      USBD_Stop(&hUsbDeviceFS);
 
-      xQueueReset(usb_tx_Queue);
-      osMemoryPoolDelete(usb_tx_msg_MemPool);
-      usb_tx_msg_MemPool = osMemoryPoolNew(16, sizeof(usb_tx_msg_buf_t), NULL);
+      // [Phase 6] 运行期不能 osMemoryPoolDelete()/osMemoryPoolNew()：
+      // cdc_transmit() 会从 canrxTask / ISR 并发分配、释放同一池，
+      // 删除池会造成 use-after-free；新建失败还会让池永久为 NULL。
+      // 这里只清空队列并归还消息块（每条消息只会被一个消费者取到）。
+      usb_tx_msg_buf_t *pending;
+      while (xQueueReceive(usb_tx_Queue, &pending, 0) == pdPASS)
+      {
+        osMemoryPoolFree(usb_tx_msg_MemPool, pending);
+      }
 
 //      USBD_Start(&hUsbDeviceFS);
 
@@ -1066,8 +1104,18 @@ void usbrxTask(void *argument)
       {
         uint8_t *usb_rx_buf;
         usb_rx_buf = (uint8_t *)osMemoryPoolAlloc(usb_rx_msg_MemPool, 0U);
-        USBD_CDC_SetRxBuffer(&hUsbDeviceFS, usb_rx_buf);
-        USBD_CDC_ReceivePacket(&hUsbDeviceFS);
+        if (usb_rx_buf != NULL)
+        {
+          USBD_CDC_SetRxBuffer(&hUsbDeviceFS, usb_rx_buf);
+          USBD_CDC_ReceivePacket(&hUsbDeviceFS);
+        }
+        else
+        {
+          // [Phase 6] 不能用 NULL 准备 OUT 端点；保持未武装并把锁还回去，
+          // 下一轮超时/包处理会再次尝试。
+          USBD_CDC_SetRxBuffer(&hUsbDeviceFS, NULL);
+          osSemaphoreRelease(usb_rx_full_lock_Semaphore);
+        }
       }
     }
     else
@@ -1132,6 +1180,12 @@ void cdc_task_monitor(void)
 // 返回 1 表示成功入队；0 表示池/队列满或参数失败。
 int cdc_transmit(uint8_t *buf, uint16_t len)
 {
+  // [Phase 6] 防御性边界：usb_tx_msg_buf_t.data 只有 SLCAN_MTU 字节，
+  // 且 len 字段是 uint8_t。当前调用方都 <= SLCAN_MTU，这里显式拒绝
+  // 非法参数，避免未来新增调用点造成栈/池溢出。
+  if ((buf == NULL) || (len == 0U) || (len > SLCAN_MTU))
+    return 0;
+
   if (osMemoryPoolGetSpace(usb_tx_msg_MemPool) != 0)
   {
     usb_tx_msg_buf_t *usb_tx_msg_buf;
