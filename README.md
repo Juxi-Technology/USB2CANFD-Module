@@ -33,7 +33,8 @@ USB2CANFD-Module/
 │   ├── 07-cangaroo兼容性与错误帧上报.md # cangaroo FD 源码核查与差异表
 │   ├── 08-串口协议解析与例程.md   # 逐字段协议解析、hexdump、集成时序、例程索引
 │   ├── 09-全盘复核报告.md         # Phase 6 全盘复核：发现、修复、测试与遗留风险
-│   └── 10-构建与量产配置.md       # ARM 构建、IWDG/复位原因、设备信息、USB 身份/INF/合规
+│   ├── 10-构建与量产配置.md       # ARM 构建、IWDG/复位原因、设备信息、USB 身份/INF/合规
+│   └── 11-VID-PID申请与产品化操作手册.md # 自有 VID/PID 申请、替换、驱动签名、GPL 交付与法务清单
 ├── examples/                     # 可运行例程（标准库 Python + 可移植 C）
 │   ├── python/slcan_ascii_min.py # ASCII SLCAN 收发 + 内存假设备自测
 │   ├── python/bulk_binary_min.py # 二进制批量模式 + CRC + 完整会话自测
@@ -49,7 +50,8 @@ USB2CANFD-Module/
 │   ├── USB_DRIVER/               # Windows CDC INF 模板（product 身份）
 │   └── Test/                     # CDC 吞吐测试脚本（上游）
 ├── tools/
-│   └── juxi_canfd.py             # 二进制批量模式主机工具（v1/v2、CRC、记录、触发、时间同步、回放、实时、JSON）
+│   ├── juxi_canfd.py             # 二进制批量模式主机工具（v1/v2、CRC、记录、触发、时间同步、回放、实时、JSON）
+│   └── usb_identity.py           # USB VID/PID 一致性检查/替换工具（--show/--check --strict/--set/--self-test）
 ├── tests/host/                   # 纯逻辑/状态机 host ASan/UBSan 测试
 ├── hardware/                     # 原理图/PCB/BOM（当前仅 .gitkeep）
 └── out/                          # 构建产物、测试记录、发布包（当前仅 .gitkeep）
@@ -71,6 +73,7 @@ USB2CANFD-Module/
 - **目标构建与可靠性（Phase 7）**：新增 `firmware/Makefile`、Dockerfile、`scripts/build_arm.sh` 与 GitHub Actions；在本机 Docker（Ubuntu 22.04 + arm-none-eabi-gcc 10.3）实际构建成功：`text=55000, data=540, bss=31496`，RAM 32040/32768 B（97.78%），Flash 55580/131072 B（42.40%）。初次链接因新增功能溢出 RAM 296 B，FreeRTOS heap 20480→19456 后通过。新增 IWDG（32 kHz LSI，/32，RLR=4999，5 s；默认开启、编译期可关）、复位原因捕获（先读 RCC_CSR 后清、`.noinit` 保存）、设备信息记录 `0x0A/0x8A`（复位原因/IWDG/版本/heap/栈/uptime）、HAL/OS 返回值检查（失败不再 `while(1)`）。USB 身份支持 compat（0x0483:0x5740 + WeAct + `B2`+UID96）与 product（pid.codes 0x1209:0x0001 占位 + Juxi + UID96）两模式，附 Windows INF 模板。详见 `docs/10-构建与量产配置.md`。**目标构建成功不等于实机验证**。`[未上板]`
 - **品牌配置与构建变体（Phase 9）**：品牌/版本/USB 身份集中到 `firmware/Source/App/juxi_brand.h`。compat 保留 `WeAct Studio` / `USB2CANV2 ComPort`、ST `0x0483:0x5740`、序列号 `B2`+UID96 与 `V` 响应 `WeAct Studio V1.0.0.0\r`；product 使用 `Juxi` / `Juxi USB2CANFD`、pid.codes `0x1209:0x0001` 占位、纯 UID96 与 `Juxi USB2CANFD V1.0.0\r`。实测 compat `text=55708, data=532, bss=31528`（RAM 32064/32768 B，97.85%），product `text=55672, data=528, bss=31528`（RAM 32056/32768 B，97.83%）；`strings` 验证两模式无交叉品牌。`[未上板]`
 - **默认身份切换与发布合规（Phase 10）**：`make -C firmware` 默认构建 product（Juxi），产物 `firmware/build/firmware.elf/.hex/.map`；`make -C firmware compat` 是显式 WeAct 变体，产物 `firmware/build-compat/firmware-compat.elf/.hex/.map`；`make size` 默认 product，`make size-compat` 查看 compat。默认 product 的 `V` 响应为 `Juxi USB2CANFD V1.0.0\r`、`0x8A fw_version` 为 `1.0.0`；compat 仍为四段 `1.0.0.0`。原版 cangaroo 只识别 compat，需要 cangaroo 时必须显式构建 compat。**默认品牌改为 Juxi + 保留 WeAct 归属本身不新增 GPL 风险，但不等于"零法律风险"**：发布前必须完成 `docs/10 §4.7` 的 a–e（自有 VID/PID、ST USB 库 SLA0044 法务确认、Windows INF 签名、GPL-3.0 源码/安装信息交付、商标）。`[未上板]`
+- **VID/PID 产品化（Phase 11）**：新增 `docs/11-VID-PID申请与产品化操作手册.md` 与 `tools/usb_identity.py`。当前 product 仍是 pid.codes 占位 `0x1209:0x0001`（位于保留段，明确不可用），`python3 -I tools/usb_identity.py --check --strict` 会按设计返回非零；申请、替换、Windows INF 签名、GPL 源码交付、SLA0044/商标/CE/FCC 法务清单和验收时间线见 `docs/11`。**申请与法务项均未完成，不能据此对外发货。** `[未完成]`
 - **许可证**：参考仓库整体为 **GPL-3.0**。已确认接受 GPL 路线：可基于参考固件修改，衍生固件按 GPL-3.0 发布并提供完整源码；详见 `docs/05`。
 
 ## 许可证路线
@@ -83,4 +86,4 @@ USB2CANFD-Module/
 2. 冻结 `docs/02-产品定位与需求草案.md` 中的候选规格。
 3. 启动原理图设计与关键器件询价（CA-IS2062A、STM32G431CBT6 供货）。
 4. 用 `firmware/scripts/build_arm.sh`（或 `make -C firmware`）产出默认 product 的 `firmware/build/firmware.elf/.hex/.map`；需要 cangaroo 兼容时显式 `make -C firmware compat` 产出 `firmware/build-compat/firmware-compat.elf/.hex/.map`。烧录后按 `docs/10 §6` 与 `docs/08 §7.4` 验证：IWDG 5 s 复位与复位原因、设备信息 heap/栈余量、USB 身份两模式枚举、目标构建后的真实吞吐/时间戳/自动波特率/错误事件/触发录制；host 测试与目标构建通过不等于固件集成正确。
-5. 同时建立 `docs/05` 的源码/发布合规流程；product 身份量产前申请自有 VID/PID、更新并签名 Windows INF，按 `docs/10 §4.7` 完成发布前检查，并取得 ST USB 库 SLA0044 与 GPL-3.0 兼容性的法务结论。
+5. 同时建立 `docs/05` 的源码/发布合规流程；product 身份量产前按 `docs/11-VID-PID申请与产品化操作手册.md` 申请自有 VID/PID、用 `tools/usb_identity.py` 替换并校验、更新并签名 Windows INF、完成 GPL 源码交付与法务/商标/CE/FCC 检查，并按 `docs/10 §4.7` 完成发布前检查；取得 ST USB 库 SLA0044 与 GPL-3.0 兼容性的法务结论。

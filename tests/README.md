@@ -112,6 +112,25 @@ Phase 5 新增：
 
 只依赖标准库，不需要 pyserial。
 
+### 4.1 USB 身份一致性工具（Phase 11）
+
+```sh
+python3 -I tools/usb_identity.py --self-test
+```
+
+覆盖：`juxi_brand.h` product/compat 分支与 INF 的解析、`--show` 字符串
+解析（含 `V` 响应的 `\r`）、`--check` 一致性错误、占位 `1209:0001`/保留
+PID 段/ST VID 警告、`--check --strict` 的退出码、`--set` 同时更新头文件与
+INF 全部硬件 ID、注释与 LF/CRLF 行尾保留、非法值拒绝，以及第二处写入
+失败时回滚第一处。全部在 `tempfile` 临时目录中进行，无网络、无硬件、
+不修改仓库。最后一行应为 `PASS`。
+
+发布前 CI 可用（当前占位身份会按设计返回非零）：
+
+```sh
+python3 -I tools/usb_identity.py --check --strict
+```
+
 ## 5. docs/08 例程自测（不需要硬件）
 
 `docs/08-串口协议解析与例程.md` 配套的例程各自带内存假设备自测，不连接
