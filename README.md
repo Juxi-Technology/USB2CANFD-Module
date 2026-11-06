@@ -1,6 +1,6 @@
 # USB2CANFD-Module
 
-USB 转 CAN FD 模块（自研）—— 当前处于**固件 Phase 4 完成（host 验证）**阶段；产品规格与硬件设计仍需拍板，尚未在实物上验证。
+USB 转 CAN FD 模块（自研）—— 当前处于**固件 Phase 5 完成（host 验证）**阶段；产品规格与硬件设计仍需拍板，尚未在实物上验证。
 
 ## 一句话定位
 
@@ -14,7 +14,7 @@ USB 转 CAN FD 模块（自研）—— 当前处于**固件 Phase 4 完成（ho
 | 参考实现分析 | ✅ 完成 | 见 `docs/01-参考项目分析.md` |
 | 产品规格冻结 | ⏳ 等待决策 | 需回答 `docs/03-待确认问题.md` |
 | 硬件设计 | ⬜ 未开始 | `hardware/` 为空 |
-| 固件开发 | ✅ Phase 0–4 完成（host 验证） | 基线修复、二进制批量模式、时间戳、CRC16 v2、自动波特率、过滤器、错误事件/总线统计、时间同步、触发录制；见 `docs/06` |
+| 固件开发 | ✅ Phase 0–5 完成（host 验证） | 基线修复、二进制批量模式、时间戳、CRC16 v2、自动波特率、过滤器、错误事件/总线统计、时间同步、触发录制、cangaroo 协议复核、回放/实时/JSON 工具；见 `docs/06`、`docs/07` |
 | 样机与验证 | ⬜ 未开始 | `out/` 用于构建产物与测试记录；尚无实物测试 |
 | 许可证路线 | ✅ 已确认 | GPL-3.0：可基于参考固件修改，衍生固件 GPL-3.0（2026-11-06，见 `docs/05`） |
 
@@ -38,7 +38,7 @@ USB2CANFD-Module/
 │   ├── Source/                   # App / Bsp / Core / Drivers / Middlewares / USB_Device
 │   └── Test/                     # CDC 吞吐测试脚本（上游）
 ├── tools/
-│   └── juxi_canfd.py             # 二进制批量模式主机工具（v1/v2、CRC、记录、触发、时间同步）
+│   └── juxi_canfd.py             # 二进制批量模式主机工具（v1/v2、CRC、记录、触发、时间同步、回放、实时、JSON）
 ├── tests/host/                   # 纯逻辑/状态机 host ASan/UBSan 测试
 ├── hardware/                     # 原理图/PCB/BOM（当前仅 .gitkeep）
 └── out/                          # 构建产物、测试记录、发布包（当前仅 .gitkeep）
@@ -53,8 +53,8 @@ USB2CANFD-Module/
 - **SLCAN**：20 个 ASCII 命令字母（19 个可用，`X` 升级命令被禁用），另有 8 个 `0x80 + cmd` 二进制增强帧命令；不支持时间戳与错误帧上报。
 - **性能瓶颈**：USB FS + ASCII SLCAN 与 CAN FD 5 Mbps 的上限都在 **约 7,000 帧/s（64 字节帧，估算上限）** 量级，几乎没有余量；ASCII 在 64 B FD、5 Mbps 下需要 956 KiB/s，已占 USB FS 理论上限的 80.6%，二进制增强模式可降到 493 KiB/s。详见 `docs/04`。
 - **优化空间**：先修 P0/P1 正确性与实时性缺陷，再用二进制模式 + 缓冲/拷贝优化把 CAN 总线跑满；>10k 帧/s 或双通道必须换 USB HS MCU。详见 `docs/04`。
-- **二进制批量模式（Phase 2/3/4）**：v2 线格式带 CRC-16/CCITT-FALSE，USB 数据通路已接入；自动波特率、标准/扩展过滤器、错误事件/总线统计、时间同步、CSV/ASC 触发录制与 Python 工具已实现。host ASan/UBSan 测试与 ARM 语法检查通过，**未做实机验证**。详见 `docs/06`。
-- **cangaroo 兼容性（Phase 4）**：只读核查 WeAct cangaroo fork v0.2.4.3，本固件的 VID/PID/序列号前缀、ASCII/增强帧、S/Y/M/H/f/F 命令与响应期望均匹配；cangaroo 无终端电阻命令、不解析错误帧。详见 `docs/07`。
+- **二进制批量模式（Phase 2/3/4/5）**：v2 线格式带 CRC-16/CCITT-FALSE，USB 数据通路已接入；自动波特率、标准/扩展过滤器、错误事件/总线统计、时间同步、CSV/ASC 触发录制、按录制文件回放（倍速/循环/无时间戳）、紧凑实时视图与 JSON Lines 输出均已实现。host ASan/UBSan 测试、Python 自测与 ARM 语法检查通过，**未做实机验证**。详见 `docs/06`。
+- **cangaroo 兼容性（Phase 4/5）**：只读核查 WeAct cangaroo fork v0.2.4.3；Phase 5 重新逐项核对 `readMessage()`/`sendMessage()` 与全部实际发送命令，本固件的 VID/PID/序列号前缀、ASCII/增强帧、S/Y/M/H/f/F 命令、DLC 映射与响应期望均匹配；cangaroo 无终端电阻命令、不解析错误帧。**未发现需要修改固件的差异**。详见 `docs/07`。
 - **许可证**：参考仓库整体为 **GPL-3.0**。已确认接受 GPL 路线：可基于参考固件修改，衍生固件按 GPL-3.0 发布并提供完整源码；详见 `docs/05`。
 
 ## 许可证路线

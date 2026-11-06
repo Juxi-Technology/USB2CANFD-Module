@@ -91,4 +91,13 @@ python3 -I tools/juxi_canfd.py --self-test
 错误事件/总线统计/时间同步编解码与展示、NTP 风格 offset 估算、触发录制
 （ID 触发、BUS-OFF 触发、未触发不落盘），以及 FakeSerial + LoopbackDevice 的
 enter → TX → tx_done → stats → filter → autobaud → bus_stats → timesync → exit
-端到端回路（v1 与 v2 各一遍）。只依赖标准库，不需要 pyserial。
+端到端回路（v1 与 v2 各一遍）。Phase 5 新增：
+
+- 回放 CSV（本工具录制格式）与 ASC（经典、FD+BRS、扩展、RTR）解析；
+- 坏文件拒绝：未知扩展名、时间戳倒退、缺列、坏十六进制、畸形 ASC、空文件；
+- `--replay-rate` / `--no-timing` 的批次划分与 1 ms 合并窗口；
+- FakeSerial 端到端回放、`--loop` 两轮发送与 tx_done 计数；
+- 实时视图行格式（RX/FD+BRS/错误/BUS-OFF/总线统计）；
+- JSON Lines 的 RX/错误/总线统计字段与可序列化性。
+
+只依赖标准库，不需要 pyserial。
