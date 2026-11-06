@@ -20,6 +20,13 @@ typedef enum _error_t
 	// [Phase 16] USB TX 消费端在 5 s 内始终无法提交（BUSY/FAIL）而丢弃
 	// 一个已合并缓冲。追加在末尾，已有错误位不变。
 	ERR_USBTX_DROP,
+	// [Phase 21] osThreadNew() 返回 NULL（USB/CAN/默认/LED 任务）。
+	// USB/CAN 任务创建失败时对应心跳不参与监督并置降级；默认任务失败
+	// 直接软复位；LED 任务失败只记录。追加在末尾，已有错误位不变。
+	ERR_TASKCREATE,
+	// [Phase 21] 连续 IWDG 复位达到阈值后进入安全模式：CAN 保持关闭、
+	// 不参与心跳监督，仅保留 USB 诊断。追加在末尾。
+	ERR_SAFE_MODE,
 	ERR_MAX
 } error_t;
 

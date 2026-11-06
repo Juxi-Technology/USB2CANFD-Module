@@ -28,6 +28,7 @@
 #include "device_info.h"
 #include "error.h"
 #include "slcan.h"
+#include "system.h"
 #include "usb_device.h"
 #include "usbd_cdc_if.h"
 #include "watchdog.h"
@@ -58,7 +59,12 @@ FDCAN_HandleTypeDef hfdcan1;
 osThreadId_t defaultTaskHandle;
 const osThreadAttr_t defaultTask_attributes = {
   .name = "defaultTask",
-  .priority = (osPriority_t) osPriorityNormal,
+  /* [Phase 21] 喂狗任务必须高于 canrxTask/cantxTask(33) 与
+   * usbtxTask/usbrxTask(34)：canrxTask 在持续 RX 时内层循环可以长时间
+   * 不阻塞，低优先级的喂狗任务会被无限期饿死，正常系统被 IWDG 复位。
+   * osPriorityHigh(40) 比现有最高应用任务高 6 级；该任务 100 ms 周期
+   * 只运行几微秒，抢占开销可忽略。详见 Bsp/watchdog.h。 */
+  .priority = (osPriority_t) osPriorityHigh,
   .stack_size = 128 * 4
 };
 /* USER CODE BEGIN PV */
@@ -141,9 +147,23 @@ int main(void)
   HAL_Init();
 
   /* USER CODE BEGIN Init */
+  /* [Phase 21] 连续 IWDG 复位保护：device_info_init() 已在读取 RCC->CSR
+   * 后更新 .noinit 的 iwdg_streak。连续 3 次 IWDG 复位后进入安全模式：
+   * CAN 初始化但不允许开通道（can_enable() 恒拒绝，不会发送），看门狗
+   * 只监督默认任务，避免机器人反复复位。USB/CAN 任务继续运行，若健康
+   * 则诊断仍可读。本启动周期内 boot guard 不主动清零；但任何非 IWDG
+   * 复位都会清零 streak，因此软件复位/重新上电可以退出安全模式。 */
+  if (device_info_iwdg_reset_streak() >= 3U)
+  {
+    system_enter_safe_mode();
+    system_mark_degraded(SYSTEM_DEGRADED_SAFE_MODE);
+    /* HAL_Init() 已启动 TIM15 tick，error_assert() 的时间戳可用。 */
+    error_assert(ERR_SAFE_MODE);
+  }
+
   // [Phase 20] P2-06: 尽早启动 IWDG（SystemClock_Config 之前），使时钟/
   // USB/CAN/RTOS 初始化失败或死循环也能在 5 s 内复位。启动到第一次成功
-  // 喂狗（StartDefaultTask 首次 watchdog_service()）必须 <5 s；当前正常
+  // 喂狗（StartDefaultTask 自检循环内即开始喂狗）必须 <5 s；当前正常
   // 启动路径约 1.1 s（1 s LED 自检 + 对象/任务创建）。JUXI_IWDG_ENABLE=0
   // 时为空操作。
   watchdog_init();
@@ -185,10 +205,25 @@ int main(void)
   /* Create the thread(s) */
   /* creation of defaultTask */
   defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
+  if (defaultTaskHandle == NULL)
+  {
+    /* [Phase 21] 默认任务不可能创建失败（堆耗尽/配置错误）；没有喂狗者
+     * 时继续运行只会在 5 s 后进入复位循环，直接记录并软复位。 */
+    error_assert(ERR_TASKCREATE);
+    Error_Handler();
+  }
+  /* [Phase 21] 按需覆盖：默认任务创建成功后才 require 其心跳。其它任务
+   * 在 StartDefaultTask 中创建，成功/失败后分别 require/release。 */
+  watchdog_require(WD_TASK_DEFAULT);
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
   ledrdyTaskHandle = osThreadNew(ledrdyTask, NULL, &ledrdyTask_attributes);
+  if (ledrdyTaskHandle == NULL)
+  {
+    /* LED 状态机不是功能路径，不参与心跳；记录错误后继续。 */
+    error_assert(ERR_TASKCREATE);
+  }
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -385,6 +420,15 @@ void ledrdyTask(void *argument)
         BOARD_LEDRDY_TOGGLE();
       }
     }
+    // [Phase 21] 安全模式指示：50 ms 快速闪烁（CAN 禁用、仅 USB 诊断）。
+    else if (led_state & LED_STATE_BLINK_50MS)
+    {
+      if (tick_now >= tick)
+      {
+        tick = tick_now + 50;
+        BOARD_LEDRDY_TOGGLE();
+      }
+    }
     else if (led_state & LED_STATE_ON)
     {
 			if(tick_now>= tick+1000)
@@ -424,27 +468,69 @@ void StartDefaultTask(void *argument)
 		BOARD_LEDTX_TOGGLE();
 		// [Phase 20] P2-06: 启动自检期间也要记心跳；否则 1 s 自检 +
 		// 初始化后第一次 watchdog_service() 会看到 DEFAULT 心跳过期。
-		watchdog_note(WATCHDOG_HEARTBEAT_DEFAULT);
+		// [Phase 21] 自检期间即开始喂狗：默认任务存活，IWDG 不应因为
+		// USB/CAN 任务尚未创建而耗尽 5 s 启动预算。
+		watchdog_note(WD_TASK_DEFAULT);
+		watchdog_service();
 		osDelay(100);
 	}
 	BOARD_LEDRX_OFF();
 	BOARD_LEDTX_OFF();
-	watchdog_note(WATCHDOG_HEARTBEAT_DEFAULT);
+	watchdog_note(WD_TASK_DEFAULT);
 
 	// [Phase 7] cdc_task_init() 失败时不能继续 MX_USB_Device_Init()：
-	// CDC_Receive_FS() 会向 NULL 队列/池写入。保留 CAN 任务与错误状态，
-	// 便于调试器/后续复位定位；正常路径完全不变。
+	// CDC_Receive_FS() 会向 NULL 队列/池写入。
+	// [Phase 21] 失败不再导致 5 s 复位循环：释放 USB 两路心跳、标记降级，
+	// 继续启动 CAN 等其余可用功能；错误通过 V/ERR、0x07、0x8A 可诊断。
 	if (cdc_task_init() == 0)
 	{
 		MX_USB_Device_Init();
+		watchdog_require(WD_TASK_USBTX);
+		watchdog_require(WD_TASK_USBRX);
 	}
 	else
 	{
 		error_assert(ERR_PERIPHINIT);
+		system_mark_degraded(SYSTEM_DEGRADED_USB);
+		watchdog_release(WD_TASK_USBTX);
+		watchdog_release(WD_TASK_USBRX);
 	}
 
-	(void)can_init();
-	watchdog_note(WATCHDOG_HEARTBEAT_DEFAULT);
+	// [Phase 21] can_init() 失败同样只降级：CAN 心跳不参与监督，USB
+	// 仍可枚举读错误；不得静默，can_init() 已置 ERR_PERIPHINIT /
+	// ERR_TASKCREATE。安全模式下 CAN 任务创建成功也不参与心跳监督，
+	// can_enable() 在 can.c 内恒拒绝，保证不会发送。
+	if (can_init() == 0)
+	{
+		if (system_is_safe_mode() == 0U)
+		{
+			watchdog_require(WD_TASK_CANRX);
+			watchdog_require(WD_TASK_CANTX);
+		}
+	}
+	else
+	{
+		system_mark_degraded(SYSTEM_DEGRADED_CAN);
+		watchdog_release(WD_TASK_CANRX);
+		watchdog_release(WD_TASK_CANTX);
+	}
+
+	if (system_is_safe_mode() != 0U)
+	{
+		/* [Phase 21] 安全模式只监督默认任务（喂狗者）本身：
+		 * - CAN 已初始化但 can_enable() 恒拒绝，不会发送；
+		 * - CAN/USB 任务继续运行，若健康则 USB 诊断仍可读；
+		 * - 它们不再参与心跳监督，任一任务卡死都不会让机器人反复复位。
+		 * 代价：若卡死的是 USB 任务，USB 可能无响应，需要断电重启。 */
+		watchdog_release(WD_TASK_CANRX);
+		watchdog_release(WD_TASK_CANTX);
+		watchdog_release(WD_TASK_USBTX);
+		watchdog_release(WD_TASK_USBRX);
+		if (ledrdyTaskHandle != NULL)
+			osThreadFlagsSet(ledrdyTaskHandle, LED_STATE_BLINK_50MS);
+	}
+
+	watchdog_note(WD_TASK_DEFAULT);
   /* Infinite loop */
   for(;;)
   {
@@ -452,10 +538,12 @@ void StartDefaultTask(void *argument)
     // DefaultTask_space = osThreadGetStackSpace(defaultTaskHandle);
     // cdc_task_monitor();
     // can_task_monitor();
-    // [Phase 20] P2-06: 五路心跳（canrx/usbtx/usbrx/cantx/本任务）全部
-    // 新鲜才喂狗。任一任务卡死 -> 心跳过期 -> 5 s 内复位。本任务停止
-    // 运行则 watchdog_service() 不再被调用，同样会复位。
-    watchdog_note(WATCHDOG_HEARTBEAT_DEFAULT);
+    // [Phase 21] 只检查已 require 的任务心跳（创建失败的任务已 release）；
+    // 喂狗任务本身优先级 40，不会被持续 CAN RX 饿死。
+    // device_info_boot_guard_tick() 在正常运行 60 s 后清零连续 IWDG
+    // 复位计数；安全模式下不清零。
+    watchdog_note(WD_TASK_DEFAULT);
+    device_info_boot_guard_tick();
     watchdog_service();
     osDelay(100);
   }

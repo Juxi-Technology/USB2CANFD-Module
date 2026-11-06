@@ -48,6 +48,15 @@
 > token。NOTICE 修改列表补至 Phase 19。目标构建与 host 回归通过，
 > **仍未上板**；host 不覆盖 0x82/RX FIFO/token 路径，详见 §13。
 >
+> **Phase 21 更新（2026-11-07）**：Phase 20 引入的两个可靠性问题已在
+> 源码修复：心跳改为 `watchdog_require()/release()` 按需覆盖，任务创建
+> 失败只降级、不再进入 5 s 复位循环；`StartDefaultTask` 提高到
+> `osPriorityHigh(40)`，避免持续 CAN RX 饿死喂狗任务。新增连续 3 次
+> IWDG 复位 → 安全模式（CAN 禁止开通道、只监督默认任务、保留 USB
+> 诊断）、`can_init()` 失败后的 `can_enable()`/`can_tx()` 门禁，以及
+> `JUXI_IWDG_DEBUG_FREEZE` 宏。目标构建与 host 回归通过，**仍未上板**；
+> 详见 §15，HIL 见 `docs/10 §6` 第 34–39 项。
+>
 > 标签与置信度：`[KNOWN]` 训练/规范/源码事实；`[COMPUTED]` 本次计算或
 > 实测；`[INFERRED]` 推断；`[未上板]/[未实测]` 明确未验证。置信度：
 > 高 ≥80%、中 50–80%、低 20–50%。本报告不使用 `[GUESS]`。
@@ -67,7 +76,7 @@
 | Phase 15 修复 | ledrdy 512 B、usbrx 1024 B、`configCHECK_FOR_STACK_OVERFLOW=2` + hook、两处 `pvPortMalloc` 判空；静态栈余量约 336/448 B | §9 `[COMPUTED，高；未上板]` |
 | 内存（Phase 15） | FreeRTOS heap 19456 B，静态估算需求 17768 B，余量 1680 B（8.6%）；heap 大小未改 | `docs/12 §8.3/§10`，未实测 `[COMPUTED，中高；未上板]` |
 | 测试覆盖 | `slcan_bin`/`slcan_bulk` 真实实现覆盖好；USB 解析器、`can.c`、watchdog、device_info 无真实集成测试 | `[KNOWN，高]` |
-| 合规 | GPL-3.0 文件齐全；NOTICE 修改列表已补至 Phase 19；VID/PID 为不可用占位 | `[KNOWN，高]` |
+| 合规 | GPL-3.0 文件齐全；NOTICE 修改列表已补至 Phase 21；VID/PID 为不可用占位 | `[KNOWN，高]` |
 
 ---
 
@@ -1483,10 +1492,174 @@ newlib 帧由同一 Docker `arm-none-eabi-gcc 10.3.1` 的 `libc_nano.a`
 
 ---
 
-## 15. 规则遵守声明
+## 15. Phase 21 修复记录：按需心跳、防饿死与复位循环保护（2026-11-07）
+
+### 15.1 状态
+
+| 项 | 级别 | 状态 | 验证 |
+|---|---|---|---|
+| Phase 20 副作用：任务创建失败 → 五路心跳缺一 → 5 s 复位循环，失去 USB 诊断 | P1（可靠性） | **已修复（待上板）**：心跳改为 require/release 掩码；失败任务不参与监督；降级继续运行 | 双身份 ARM 构建；代码审查；无 host |
+| Phase 20 副作用：喂狗任务(24)低于 canrx(33)/usb(34)，持续 RX 可饿死 → 正常系统被误复位 | P0（机器人致命） | **已修复（待上板）**：StartDefaultTask 提高到 osPriorityHigh(40) | 双身份 ARM 构建；静态调度分析；HIL 第 35 项 |
+| 复位循环保护/安全模式 | P1（机器人安全） | **已实现（待上板）**：连续 3 次 IWDG 复位进入安全模式，CAN 禁止开通道，只监督默认任务 | 双身份 ARM 构建；代码审查；HIL 第 36 项 |
+| 长路径心跳 | P2 | **已复核/补强**：autobaud、BUSY 重试、malloc 重试、bulk 超时、can_disable 清单见 §15.4 | 代码审查 |
+| Debug freeze 宏 | P3 | **已实现**：`JUXI_IWDG_DEBUG_FREEZE` 默认 1，`DEBUG_FREEZE=0` 可关闭 | 两种变体 ARM 构建 |
+
+### 15.2 设计选择与理由
+
+1. **按需覆盖而非固定五路**：`watchdog_required_mask` 每路一位。
+   任务创建成功后 `watchdog_require()`，失败后 `watchdog_release()`。
+   `watchdog_service()` 只检查 required 任务；`mask == 0` 时仍喂狗
+   （喂狗者本身存活，设备应保持可诊断）。这把 Phase 20 的“缺一路
+   即复位”改成“失败即降级”，同时保留对成功任务卡死的检测。
+2. **喂狗优先级选 `osPriorityHigh(40)`**：现有应用任务最高 34
+   （usbtx/usbrx），canrx/cantx 为 33。canrxTask 在持续 RX 时内层
+   `while (xQueueReceive(...))` 可以长时间不阻塞；FreeRTOS 抢占式
+   同优先级轮转、低优先级不运行，所以 24 的喂狗任务会被饿死。
+   选 40 而不是 35：比现有最高应用任务高 6 级，给未来新增 35–39
+   优先级任务留余量；该任务 100 ms 周期只运行几微秒，抢占开销可忽略。
+   `[COMPUTED/INFERRED，待 HIL]`
+3. **启动宽限期 2000 ms**：任务创建成功到第一次被调度之间可能隔着
+   USB/CAN 初始化；宽限期内无条件喂狗，避免合法启动被误判。宽限期
+   从第一次 `watchdog_service()` 起算，而默认任务自检循环已开始喂狗，
+   因此 5 s 启动预算仍成立（正常约 0.1 s 首次喂狗，约 1.1 s 完成
+   初始化）。
+4. **安全模式“只监督默认任务”**：连续 3 次 IWDG 复位说明存在重复
+   卡死；如果继续监督疑似卡死的任务，会继续复位。安全模式释放
+   CAN/USB 心跳，只保留 `WD_TASK_DEFAULT`。CAN/USB 任务仍运行（健康
+   时 USB 诊断可读），但不再能让设备复位。代价：若卡死的恰是 USB
+   任务，USB 可能无响应，需要断电重启；这是“机器人稳定性优先于
+   自愈”的取舍。`[INFERRED，中]`
+5. **CAN 初始化失败后的门禁**：新增 `can_initialized`。`can_init()`
+   失败后 `can_enable()` 直接 -1，避免 HAL 被打开、`bus_state` 置
+   ON_BUS 后 TX 路径解引用 NULL 队列/池；`can_tx()` 也拒绝并在池非
+   NULL 时归还消息块。安全模式复用同一门禁思路：CAN 初始化但
+   `can_enable()` 恒拒绝，总线永远 OFF_BUS。
+6. **streak 清零策略**：正常模式运行 ≥60 s 自动清零；安全模式本启动
+   周期内不主动清零。任何非 IWDG 复位都会在下次启动时清零 streak，
+   因此软件复位/重新上电可退出安全模式。未新增主机清除命令，避免
+   扩大 ASCII/二进制协议面。若退出后仍连续 IWDG 复位，会重新累计。
+
+### 15.3 代码改动
+
+- `Source/Bsp/watchdog.h/.c`
+  - 心跳枚举改为 `WD_TASK_CANRX/DEFAULT/USBTX/USBRX/CANTX`。
+  - 新增 `watchdog_require()`/`watchdog_release()`；`watchdog_note()`
+    直接使用新枚举。
+  - `watchdog_service()` 只检查 required 任务；新增 2000 ms 启动
+    宽限期；`heartbeat_ms == 0` 表示“创建后从未记心跳”。
+  - 调试器快照 `watchdog_required_mask_mon`/
+    `watchdog_stale_mask_mon`。
+  - `JUXI_IWDG_DEBUG_FREEZE`（默认 1）控制 `DBG_IWDG_STOP`。
+- `Source/Bsp/system.h/.c`
+  - 新增 `system_mark_degraded()`/`system_is_degraded()`/
+    `system_degraded_reason()` 与 `system_enter_safe_mode()`/
+    `system_is_safe_mode()`；降级原因位 USB/CAN/安全模式。
+- `Source/Bsp/device_info.h/.c`
+  - 新增独立 `.noinit` `g_boot_guard`（magic `"JXSG"`，
+    `iwdg_streak`）；`device_info_init()` 在清 RMVF 前按
+    `IWDGRSTF` 递增/清零。
+  - 新增 `device_info_iwdg_reset_streak()` 与
+    `device_info_boot_guard_tick()`（正常模式 60 s 清零）。
+- `Source/App/error.h`
+  - 追加 `ERR_TASKCREATE`（bit 10）与 `ERR_SAFE_MODE`（bit 11），
+    已有错误位不变，`ERR_MAX` 10→12。
+- `Source/Core/Src/main.c`
+  - `defaultTask_attributes.priority`: `osPriorityNormal` →
+    `osPriorityHigh`。
+  - `main()`：streak ≥3 时进入安全模式并置 `ERR_SAFE_MODE`；
+    默认任务创建失败 → `Error_Handler()`；成功后 require DEFAULT。
+    创建 LED 任务失败只记录 `ERR_TASKCREATE`。
+  - `StartDefaultTask`：自检循环内即 `watchdog_service()`；
+    `cdc_task_init()`/`can_init()` 成功/失败分别 require/release，
+    失败置降级；安全模式释放 CAN/USB 心跳并设置 50 ms 快闪。
+  - 主循环增加 `device_info_boot_guard_tick()`。
+  - `ledrdyTask` 新增 `LED_STATE_BLINK_50MS`（50 ms 快闪）。
+- `Source/Bsp/can.c`
+  - 新增 `can_initialized` 门禁；`can_enable()` 在未初始化或安全模式
+    时返回 -1（分别置 `ERR_PERIPHINIT`/`ERR_SAFE_MODE`）；
+    `can_tx()` 在未初始化时拒绝并安全归还消息块。
+  - 任务创建失败追加 `ERR_TASKCREATE`。
+  - 心跳调用点改用 `WD_TASK_*`。
+- `Source/USB_Device/App/usbd_cdc_if.c`
+  - 任务创建失败置 `ERR_TASKCREATE`。
+  - malloc 1 s 重试拆成 4×250 ms，每段记心跳；心跳调用点改用
+    `WD_TASK_*`。
+- `Makefile`/`Dockerfile`/`scripts/build_arm.sh`
+  - 新增 `DEBUG_FREEZE`（默认 1）→ `JUXI_IWDG_DEBUG_FREEZE`。
+
+### 15.4 长路径心跳清单
+
+| 路径 | 阻塞/耗时 | 补记方式 | 结论 |
+|---|---|---|---|
+| `can_autobaud()` 9 个速率 | 每次 ≤500 ms，总 ≈4.5 s | 每段 `osDelay` 后 `note(USBRX)` | 间隔 <1000 ms |
+| usbtxTask USBD_BUSY | 1 ms 退避，总上限 5 s | 每次重试 `note(USBTX)` | 间隔 <1000 ms |
+| usbtxTask/usbrxTask malloc | 原 1000 ms，阈值也是 1000 ms | 拆 4×250 ms，每段 note | 消除边界抖动 |
+| bulk 半帧超时 | 10 ms 轮询 | 每轮循环 note(USBRX) | 间隔 <1000 ms |
+| `can_disable()` 暂停/清队列 | 32+32 项非阻塞 drain + HAL DeInit | 调用者单条命令内完成；autobaud 内部 note | 远 <1000 ms |
+| `can_tx_ack_flush()`/错误事件 | 队列满立即返回 | 不构成长期阻塞 | 无需额外 note |
+
+结论：所有可能长时间不返回的路径都不超过 1000 ms 心跳间隔；没有
+新增“在阻塞循环内不记心跳”的路径。`[COMPUTED，未上板]`
+
+### 15.5 尺寸（2026-11-07，Docker arm-none-eabi-gcc 10.3.1，-O2 -g3）
+
+| 身份 | text | data | bss | RAM（data+bss） | Flash（bin） |
+|---|---:|---:|---:|---:|---:|
+| product | 57048 | 528 | 27752 | 28280 / 32768（86.30%） | 57616 / 131072（43.96%） |
+| compat | 57068 | 532 | 27756 | 28288 / 32768（86.33%） | 57640 / 131072（43.98%） |
+
+- 相对 Phase 20：product text/Flash +656 B、compat +640 B，bss/RAM
+  +48 B；data 不变。
+- `DEBUG_FREEZE=0` product：`57032/528/27752`，RAM 28280，
+  Flash 57600。
+- `IWDG=0` product：`56808/528/27736`，RAM 28264，Flash 57376。
+- 静态 RAM 构成见 `docs/12 §15.1`；无新增 heap/任务/队列/池。
+- `.su`：`watchdog_service` 16 B、`device_info_boot_guard_tick`
+  16 B、`StartDefaultTask` 8 B、`main` 24 B；最坏链约 88 B < 512 B。
+
+### 15.6 验证
+
+- ARM product/compat 构建成功；`DEBUG_FREEZE=0` 与 `IWDG=0` 变体
+  编译、链接成功。warning 仍为既有 `unused parameter`/
+  `missing-field-initializers`/`type-limits`，无新增。
+- host：`slcan_bin_test`、`slcan_bulk_test`、`slcan_overflow_test`、
+  双身份 `slcan_ascii_test`、`bench_ascii` 全部 PASS。
+- Python/例程：`juxi_canfd.py`、`usb_identity.py`、两个 Python 例程
+  与 C 例程 `--self-test` 全部 PASS；`git diff --check` PASS。
+- **host 无覆盖**：`watchdog_service()` 宽限期/掩码、streak 状态机、
+  安全模式、`can_initialized` 门禁、`DBG_IWDG_STOP` 宏。它们依赖
+  FreeRTOS 调度、IWDG/RCC/DBGMCU 寄存器与 `.noinit` 保持行为，只能
+  上板验证。
+
+### 15.7 HIL
+
+见 `docs/10 §6` 第 34–39 项：任务创建失败降级、持续高负载 RX 不
+误复位、连续 3 次 IWDG 复位进入安全模式、60 s 后 streak 清零、
+Debug freeze 开关、CAN 初始化失败门禁。
+
+### 15.8 残余风险
+
+- **软件复位循环未保护**：streak 只统计 IWDG 复位；持续的
+  `Error_Handler()` 软复位链不会被安全模式拦截。`[KNOWN]`
+- **安全模式只监督默认任务**：若卡死的是 USB 任务，USB 诊断可能
+  不可用且不会复位，需要断电重启；若卡死的是默认任务，仍会复位。
+  这是稳定性优先的取舍。`[INFERRED，中]`
+- **streak 的 .noinit 假设**：掉电后魔数可能偶然匹配（概率 2^-32），
+  或 SRAM 保持行为与 STM32G431 数据手册的保留区不同；HIL 需覆盖
+  上电、引脚复位、软件复位、IWDG 复位四种组合。`[KNOWN/INFERRED]`
+- **LSI 偏差**：5 s 是标称 LSI 32 kHz 的设计值，实机超时可能 ±5%
+  或更大；心跳 1000 ms/宽限 2000 ms 的余量按标称值计算。`[KNOWN]`
+- **CAN 初始化失败门禁**只在代码路径上验证；未能注入真实的堆耗尽/
+  任务创建失败，需 HIL 第 34/39 项确认。
+- 未上板：以上运行行为仍属“源码修复、待 HIL”。
+
+---
+
+## 16. 规则遵守声明
 
 - 本报告主体（Phase 14 评估）未修改任何固件代码或 `reference/`；
-  Phase 15/16/17/18/19/20 的源码修复见 §9/§10/§11/§12/§13/§14。
+  Phase 15/16/17/18/19/20/21 的源码修复见
+  §9/§10/§11/§12/§13/§14/§15。
 - 所有“必须上板”的结论均标注未实测；所有数值均给出构建/测试口径。
 - `[RULES I BROKE]`：无。未使用 `[GUESS]`；未把 `[FRAME]` 结论翻译成
   现实结论；未编造法规/引用。

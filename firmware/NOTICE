@@ -14,7 +14,7 @@
 仓库根 LICENSE 为 GPL-3.0 全文副本。
 
 本文件是修改声明（GPL-3.0 §5(a)）。所有修改日期均为 2026-11-06。
-代码注释使用 [FIX-*]（Phase 0 修复）与 [Phase N]（Phase 1–19 功能/审计）标注。
+代码注释使用 [FIX-*]（Phase 0 修复）与 [Phase N]（Phase 1–21 功能/审计）标注。
 
 修改列表（按阶段）
 --------------------------------
@@ -294,6 +294,36 @@ Phase 20（P2-05 丢弃计数与 P2-06 看门狗，2026-11-07）
 20.5. tests/host/stubs 与 slcan_ascii_test：同步 cdc_transmit_ex
       桩/来源记录与 V/E reason 断言；docs/10、docs/12、docs/13
       更新 HIL 与 RAM/尺寸。
+
+Phase 21（按需心跳、防饿死与复位循环保护，2026-11-07）
+21.1. Source/Bsp/watchdog.c/.h：心跳从固定五路改为
+      watchdog_require()/watchdog_release() 按需覆盖掩码；
+      watchdog_service() 只检查 required 任务，启动宽限期 2000 ms；
+      新增 watchdog_required_mask_mon/stale_mask_mon 调试快照；
+      DBG_IWDG_STOP 改由 JUXI_IWDG_DEBUG_FREEZE（默认 1）控制。
+21.2. Source/Core/Src/main.c：StartDefaultTask 优先级
+      osPriorityNormal(24) → osPriorityHigh(40)，避免持续 CAN RX 饿死
+      喂狗任务；自检循环内即开始喂狗；cdc_task_init()/can_init() 失败
+      时释放对应心跳、置降级并继续运行；默认任务创建失败直接
+      Error_Handler()；安全模式下释放 CAN/USB 心跳并设置 LED 50 ms
+      快闪；主循环调用 device_info_boot_guard_tick()。
+21.3. Source/Bsp/device_info.c/.h：新增 .noinit
+      {magic "JXSG", iwdg_streak}；启动时先读 RCC->CSR 后更新连续
+      IWDG 复位计数；正常模式运行 60 s 后清零；streak >= 3 进入
+      安全模式。
+21.4. Source/Bsp/system.c/.h：新增 system_mark_degraded()/
+      system_is_degraded()/system_enter_safe_mode()/
+      system_is_safe_mode() 及 USB/CAN/安全模式降级位。
+21.5. Source/App/error.h：追加 ERR_TASKCREATE 与 ERR_SAFE_MODE
+      （已有错误位不变，ERR_MAX 10→12）。
+21.6. Source/Bsp/can.c：新增 can_initialized 门禁（can_init() 失败后
+      can_enable()/can_tx() 拒绝，避免 NULL 队列/池）；安全模式下
+      can_enable() 恒拒绝；任务创建失败置 ERR_TASKCREATE。
+21.7. Source/USB_Device/App/usbd_cdc_if.c：任务创建失败置
+      ERR_TASKCREATE；malloc 1 s 重试拆成 4×250 ms 并逐段记心跳。
+21.8. Makefile/Dockerfile/scripts/build_arm.sh：新增 DEBUG_FREEZE
+      （默认 1）→ JUXI_IWDG_DEBUG_FREEZE；同步更新 docs/10、docs/12、
+      docs/13 与本 NOTICE。
 
 第三方组件
 ----------

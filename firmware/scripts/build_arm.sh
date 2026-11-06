@@ -16,6 +16,9 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 IMAGE=${IMAGE:-juxi-usb2canfd-firmware:local}
 USB_IDENTITY=${USB_IDENTITY:-product}
 IWDG=${IWDG:-1}
+# [Phase 21] 1 = freeze IWDG while the debugger halts the core (debug-friendly);
+# 0 = keep it running (production/debug residual-fault testing).
+DEBUG_FREEZE=${DEBUG_FREEZE:-1}
 
 case "$USB_IDENTITY" in
     product)
@@ -34,7 +37,8 @@ esac
 
 if command -v arm-none-eabi-gcc >/dev/null 2>&1; then
     echo "==> local arm-none-eabi-gcc"
-    make -C "$ROOT" "$@" IWDG="$IWDG" USB_IDENTITY="$USB_IDENTITY"
+    make -C "$ROOT" "$@" IWDG="$IWDG" USB_IDENTITY="$USB_IDENTITY" \
+        DEBUG_FREEZE="$DEBUG_FREEZE"
     exit 0
 fi
 
@@ -43,6 +47,7 @@ if command -v docker >/dev/null 2>&1; then
     docker build \
         --build-arg "IWDG=$IWDG" \
         --build-arg "USB_IDENTITY=$USB_IDENTITY" \
+        --build-arg "DEBUG_FREEZE=$DEBUG_FREEZE" \
         -f "$ROOT/Dockerfile" \
         -t "$IMAGE" \
         "$ROOT"

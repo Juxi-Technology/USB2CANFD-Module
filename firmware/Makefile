@@ -17,6 +17,7 @@
 #   make USB_IDENTITY=compat size
 #   make clean
 #   make IWDG=0                 # compile out the independent watchdog
+#   make DEBUG_FREEZE=0         # keep IWDG running while a debugger halts the core
 #   make BUILD_DIR=out USB_IDENTITY=compat
 #
 # USB_IDENTITY selects the brand/USB identity at compile time:
@@ -58,6 +59,11 @@ C_DEFS += -DJUXI_IWDG_ENABLE=0
 else
 C_DEFS += -DJUXI_IWDG_ENABLE=1
 endif
+
+# [Phase 21] Debugger halt: keep IWDG frozen by default. Production builds can
+# pass DEBUG_FREEZE=0 so the watchdog keeps running while the core is halted.
+DEBUG_FREEZE ?= 1
+C_DEFS += -DJUXI_IWDG_DEBUG_FREEZE=$(DEBUG_FREEZE)
 
 CPU := -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard
 

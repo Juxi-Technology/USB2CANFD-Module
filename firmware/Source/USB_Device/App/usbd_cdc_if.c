@@ -318,6 +318,8 @@ int32_t cdc_task_init(void)
 
   // [Phase 7] 任一 OS 对象创建失败都不要继续：CDC_Receive_FS() 在中断里
   // 直接使用这些队列/池，NULL 会触发 FreeRTOS assert 或空指针写。
+  // [Phase 21] 调用方（StartDefaultTask）会置 ERR_PERIPHINIT、释放 USB
+  // 心跳并降级继续运行；这里不再让设备进入 5 s 复位循环。
   if ((usb_tx_Queue == NULL) || (usb_rx_Queue == NULL) ||
       (usb_tx_msg_MemPool == NULL) || (usb_rx_msg_MemPool == NULL) ||
       (usb_tx_lock_Semaphore == NULL) || (usb_rx_full_lock_Semaphore == NULL))
@@ -326,7 +328,12 @@ int32_t cdc_task_init(void)
   usbtxTaskHandle = osThreadNew(usbtxTask, NULL, &usbtxTask_attributes);
   usbrxTaskHandle = osThreadNew(usbrxTask, NULL, &usbrxTask_attributes);
   if ((usbtxTaskHandle == NULL) || (usbrxTaskHandle == NULL))
+  {
+    // [Phase 21] 任务创建失败单独记录；可能只创建了其中一个任务，
+    // 调用方会 release 两路 USB 心跳，不会启动 USB 设备。
+    error_assert(ERR_TASKCREATE);
     return -1;
+  }
 
   slcan_bulk_init(); // [Phase 2] 批量状态机从 ASCII/空闲状态开始
   slcan_init();
@@ -847,10 +854,14 @@ void usbtxTask(void *argument)
 		error_assert(ERR_NULLBUF_USBTX);
 		do
 		{
-			osDelay(1000);
-			// [Phase 20] P2-06: 1 s 重试间隔正好等于心跳过期阈值，
-			// 必须在循环内补记，否则堆耗尽时会被误判为任务卡死。
-			watchdog_note(WATCHDOG_HEARTBEAT_USBTX);
+			// [Phase 21] 保持 1 s 重试周期，但拆成 4×250 ms 并每段记
+			// 心跳：单次 osDelay(1000) 与 1000 ms 过期阈值相等，调度
+			// 抖动可能让一次合法等待被误判为任务卡死。
+			for (uint32_t retry = 0U; retry < 4U; retry++)
+			{
+				osDelay(250);
+				watchdog_note(WD_TASK_USBTX);
+			}
 			tx_buf = pvPortMalloc(SLCAN_MTU*10);
 		} while (tx_buf == NULL);
 	}
@@ -864,7 +875,7 @@ void usbtxTask(void *argument)
 
     // [Phase 20] P2-06: 每轮循环（含未配置、队列空闲、BUSY 重试）都记
     // 心跳；最长阻塞点是 100 ms 的 xQueuePeek，远小于 1000 ms 阈值。
-    watchdog_note(WATCHDOG_HEARTBEAT_USBTX);
+    watchdog_note(WD_TASK_USBTX);
 
     // [Phase 16/17] 在同一个任务临界区内读取并清除 DeInit pending、
     // 读取 dev_state 与当前会话代际。CDC_DeInit_FS() 先递增代际再置
@@ -1026,7 +1037,7 @@ void usbtxTask(void *argument)
           usb_tx_busy_retry_count++;
           // [Phase 20] P2-06: BUSY 重试最长 5 s（主机暂停读取属合法场景），
           // 必须在本循环内持续记心跳，否则 IWDG 会误复位。
-          watchdog_note(WATCHDOG_HEARTBEAT_USBTX);
+          watchdog_note(WD_TASK_USBTX);
           if ((HAL_GetTick() - retry_start_ms) >= USB_TX_BUSY_RETRY_MAX_MS)
             break;
           osDelay(1);
@@ -1467,9 +1478,13 @@ void usbrxTask(void *argument)
     error_assert(ERR_NULLBUF_USBRX);
     do
     {
-      osDelay(1000);
-      // [Phase 20] P2-06: 同 usbtxTask，1 s 重试间隔内补记心跳。
-      watchdog_note(WATCHDOG_HEARTBEAT_USBRX);
+      // [Phase 21] 同 usbtxTask：1 s 重试周期拆成 4×250 ms，每段记心跳，
+      // 避免 1000 ms 等待与过期阈值相等造成误判。
+      for (uint32_t retry = 0U; retry < 4U; retry++)
+      {
+        osDelay(250);
+        watchdog_note(WD_TASK_USBRX);
+      }
       data = pvPortMalloc(SLCAN_MTU);
     } while (data == NULL);
   }
@@ -1477,7 +1492,7 @@ void usbrxTask(void *argument)
   {
     // [Phase 20] P2-06: 最长正常阻塞是 10 ms 的 xQueueReceive；autobaud
     // 扫描在 can.c 的循环内额外补记心跳。
-    watchdog_note(WATCHDOG_HEARTBEAT_USBRX);
+    watchdog_note(WD_TASK_USBRX);
 
     // [Phase 16] P1-04: DeInit ISR 只置位，复位动作全部在本任务上下文。
     // 临界区保证“读-清”不会吞掉刚到达的新 DeInit 事件（USB IRQ 优先级 5

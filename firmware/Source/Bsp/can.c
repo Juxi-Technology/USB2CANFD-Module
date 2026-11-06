@@ -501,11 +501,17 @@ void canrxTask(void *argument);
 #define CAN_INIT_ERR_HAL_ENABLE (1UL << 8)
 #define CAN_INIT_ERR_RX_EVENT (1UL << 9)
 static volatile uint32_t can_init_errors = 0;
+// [Phase 21] can_init() 成功的门禁。初始化失败（队列/池/任务任一创建
+// 失败）后 can_enable()/can_tx() 必须拒绝：否则 'O' 仍会打开 HAL 并把
+// bus_state 置 ON_BUS，随后 TX 路径会解引用 NULL 队列/池。
+static volatile uint8_t can_initialized = 0U;
 
 // Initialize CAN peripheral settings, but don't actually start the peripheral
 int32_t can_init(void)
 {
     uint32_t errors = 0U;
+
+    can_initialized = 0U;
 
     can_handle.Instance = FDCAN1;
     // default to 125 kbit/s
@@ -568,16 +574,23 @@ int32_t can_init(void)
     can_init_errors = errors;
     if (errors != 0U)
     {
+        // [Phase 21] 任务创建失败单独置位，便于主机区分“OS 资源耗尽”
+        // 与其它外设初始化失败；main 会据此释放对应心跳并降级运行。
+        if ((errors & (CAN_INIT_ERR_TX_TASK | CAN_INIT_ERR_RX_TASK)) != 0U)
+            error_assert(ERR_TASKCREATE);
         error_assert(ERR_PERIPHINIT);
         return -1;
     }
 
     // [Phase 20] IWDG 正常已在 main() 中提前启动，这里只在尚未启动时
-    // 兜底（例如 IWDG=0 或未来调用顺序变化）。注意五路心跳缺一不可：
-    // 若任务/对象创建失败，对应心跳不会更新，设备会在 5 s 后复位；
-    // 不再保留 Phase 7 的“失败时无限期保持 USB 可枚举”语义。
+    // 兜底（例如 IWDG=0 或未来调用顺序变化）。
+    // [Phase 21] 心跳改为按需覆盖：任务创建成功后由 StartDefaultTask
+    // 调用 watchdog_require()；创建失败的任务由调用方 release，不再
+    // 进入“缺一路心跳 -> 5 s 复位循环”。
     if (watchdog_is_enabled() == 0U)
         watchdog_init();
+
+    can_initialized = 1U;
     return 0;
 }
 
@@ -588,6 +601,28 @@ int32_t can_enable(void)
 {
     HAL_StatusTypeDef hal_status;
     uint8_t hal_initialized = 0U;
+
+    /*
+     * [Phase 21] can_init() 失败（队列/池/任务任一创建失败）后拒绝开通道：
+     * 否则 HAL 会被打开、bus_state 置 ON_BUS，随后 TX 路径会解引用 NULL
+     * 队列/池。错误位在 can_init() 与这里都会置位，主机可经 V/E 诊断。
+     */
+    if (can_initialized == 0U)
+    {
+        error_assert(ERR_PERIPHINIT);
+        return -1;
+    }
+
+    /*
+     * [Phase 21] 安全模式：连续 IWDG 复位后的降级运行。CAN 队列/任务仍由
+     * can_init() 创建（避免其它路径解引用 NULL），但开通道恒拒绝，总线
+     * 永远停在 OFF_BUS，can_tx() 的既有 OFF_BUS 检查保证不会发送。
+     */
+    if (system_is_safe_mode() != 0U)
+    {
+        error_assert(ERR_SAFE_MODE);
+        return -1;
+    }
 
     if (bus_state == OFF_BUS)
     {
@@ -1092,8 +1127,9 @@ int32_t can_autobaud(uint16_t timeout_ms, uint8_t *rate_code,
 
         // [Phase 20] P2-06: autobaud 一次最多扫描 9 个速率 × 500 ms ≈4.5 s，
         // 全程在 usbrxTask 上下文。若不在循环内补记心跳，合法的扫描会被
-        // 五路心跳策略误判为 usbrxTask 卡死并复位。
-        watchdog_note(WATCHDOG_HEARTBEAT_USBRX);
+        // 心跳策略误判为 usbrxTask 卡死并复位。
+        // [Phase 21] 每段 osDelay 最长 500 ms，心跳间隔 < 1000 ms 阈值。
+        watchdog_note(WD_TASK_USBRX);
 
         can_get_stats(&stats);
         counts[i] = (stats.rx_frames > 0xFFFFU)
@@ -1452,6 +1488,19 @@ int32_t can_tx(can_tx_msg_t *tx_msg)
     if (tx_msg == NULL)
         return SLCAN_ERROR;
 
+    /*
+     * [Phase 21] can_init() 失败后禁止 TX。消息池可能是 NULL 或只创建了
+     * 一部分；只在非 NULL 时归还，避免把 NULL 传给 osMemoryPoolFree()。
+     * 正常调用方在池为 NULL 时无法分配到 tx_msg，这里是防御性路径。
+     */
+    if (can_initialized == 0U)
+    {
+        if (can_tx_msg_MemPool != NULL)
+            osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
+        can_note_tx_drop();
+        return SLCAN_ERROR;
+    }
+
     // [Phase 3] 通道未打开时拒绝入队：批量路径无法再发 ASCII 'O'，
     // 必须在这里兜底，否则消息会永久积压到下一次开通道。
     if (bus_state != ON_BUS)
@@ -1503,7 +1552,7 @@ void cantxTask(void *argument)
     {
         // [Phase 20] P2-06: 事件驱动任务也要有周期唤醒点。100 ms 超时既
         // 充当心跳，也让 StartDefaultTask 的心跳检查不会把空闲误判为卡死。
-        watchdog_note(WATCHDOG_HEARTBEAT_CANTX);
+        watchdog_note(WD_TASK_CANTX);
         if (osSemaphoreAcquire(can_tx_event_Semaphore, 100) == osOK)
         {
             can_tx_process_once();
@@ -1747,8 +1796,9 @@ void can_rx_process(void)
     for (;;)
     {
         // [Phase 7] canrxTask 心跳：StartDefaultTask 的 IWDG service 只有在
-        // 该心跳新鲜时才喂狗；本任务卡死会触发 5 s 复位。
-        watchdog_note_canrx();
+        // 已 require 的任务心跳新鲜时才喂狗；本任务卡死会触发 5 s 复位
+        // （安全模式下 CAN 任务被 release，不参与监督）。
+        watchdog_note(WD_TASK_CANRX);
 
         // [Phase 8] TXC ISR 只累积 '\r'；这里一次性交给 USB TX 队列，
         // 把“每帧一次 pool alloc + 队列操作”合并成“每次唤醒一次”。
@@ -1779,7 +1829,7 @@ void can_rx_process(void)
 
             // [Phase 8] 内层循环处理持续 RX 时不会回到顶层；心跳也必须
             // 每帧更新，否则 IWDG 会把正常的高负载误判为 canrxTask 卡死。
-            watchdog_note_canrx();
+            watchdog_note(WD_TASK_CANRX);
 
             // [Phase 8] 持续 RX 时内层循环可能长时间不返回顶层；在这里
             // 也冲刷 TX 完成 ACK，避免高负载下 ACK 被 RX 流饿死。

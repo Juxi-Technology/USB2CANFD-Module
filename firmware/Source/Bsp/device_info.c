@@ -10,10 +10,12 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "portable.h"
+#include "cmsis_os.h"
 
 #include "can.h"
 #include "usbd_cdc_if.h"
 #include "watchdog.h"
+#include "system.h"
 
 #define DEVICE_INFO_NOINIT_MAGIC 0x4A584449UL /* "JXDI" */
 
@@ -33,6 +35,22 @@ typedef struct
  * written unconditionally, so a lost magic does not lose the current cause.
  */
 __attribute__((section(".noinit"))) static device_info_noinit_t g_boot;
+
+/*
+ * [Phase 21] 连续 IWDG 复位计数（独立 .noinit 记录，避免改动 Phase 7 的
+ * device_info_noinit_t 布局）。魔数不同：旧固件升级后，即使旧结构魔数
+ * 恰好残留，本记录的魔数也不会误匹配。
+ */
+#define BOOT_GUARD_NOINIT_MAGIC 0x4A585347UL /* "JXSG" */
+#define BOOT_GUARD_CLEAR_MS 60000U
+
+typedef struct
+{
+    uint32_t magic;
+    uint32_t iwdg_streak;
+} boot_guard_noinit_t;
+
+__attribute__((section(".noinit"))) static boot_guard_noinit_t g_boot_guard;
 
 static uint8_t decode_reset_cause(uint32_t csr)
 {
@@ -63,6 +81,7 @@ void device_info_init(void)
 {
     uint32_t csr = RCC->CSR;
     uint8_t cause = decode_reset_cause(csr);
+    uint8_t iwdg_reset = ((csr & RCC_CSR_IWDGRSTF) != 0U) ? 1U : 0U;
 
     if (g_boot.magic == DEVICE_INFO_NOINIT_MAGIC)
     {
@@ -78,8 +97,61 @@ void device_info_init(void)
     g_boot.rcc_csr = csr;
     g_boot.reset_cause = cause;
 
+    /*
+     * [Phase 21] 连续 IWDG 复位计数：读 CSR 后、清 RMVF 前更新。
+     * 非 IWDG 复位（上电、引脚、软件、BOR...）会打断连续链，清零。
+     */
+    if (g_boot_guard.magic == BOOT_GUARD_NOINIT_MAGIC)
+    {
+        if (iwdg_reset != 0U)
+        {
+            if (g_boot_guard.iwdg_streak != 0xFFFFFFFFUL)
+                g_boot_guard.iwdg_streak++;
+        }
+        else
+        {
+            g_boot_guard.iwdg_streak = 0U;
+        }
+    }
+    else
+    {
+        g_boot_guard.iwdg_streak = (iwdg_reset != 0U) ? 1U : 0U;
+        g_boot_guard.magic = BOOT_GUARD_NOINIT_MAGIC;
+    }
+
     /* Clear the flags only after copying them. */
     RCC->CSR |= RCC_CSR_RMVF;
+}
+
+uint32_t device_info_iwdg_reset_streak(void)
+{
+    return g_boot_guard.iwdg_streak;
+}
+
+/*
+ * [Phase 21] 正常运行 60 s 后清零连续 IWDG 复位计数，避免偶发的历史
+ * 复位让设备在很久以后被误判为复位循环。使用 SysTick（osKernelGetTickCount）
+ * 而不是 HAL_GetTick()：TIM15 停止时 HAL tick 会冻结，清零条件将永不满足。
+ * 安全模式本启动周期内不主动清零；但任何非 IWDG 复位（软件复位、引脚
+ * 复位、上电）都会按 device_info_init() 的连续链规则把 streak 清零，
+ * 因此软件复位/重新上电可以退出安全模式。若复位后仍连续 IWDG 复位，
+ * 会重新累计到阈值。
+ */
+void device_info_boot_guard_tick(void)
+{
+    if (system_is_safe_mode() != 0U)
+        return;
+
+    if (g_boot_guard.magic != BOOT_GUARD_NOINIT_MAGIC)
+        return;
+
+    if (g_boot_guard.iwdg_streak == 0U)
+        return;
+
+    if (osKernelGetTickCount() < BOOT_GUARD_CLEAR_MS)
+        return;
+
+    g_boot_guard.iwdg_streak = 0U;
 }
 
 uint8_t device_info_reset_cause(void)
