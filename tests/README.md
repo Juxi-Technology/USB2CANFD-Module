@@ -184,12 +184,17 @@ compat（显式）为 `firmware/build-compat/firmware-compat.elf/.hex/.map`。
 品牌隔离检查，并上传两组 `elf/hex/map`。第 8 节的微基准不进 CI
 （数字依赖宿主 CPU）。
 
-2026-11-06 Phase 10 实测（Docker Ubuntu 22.04 + arm-none-eabi-gcc 10.3）：
+2026-11-06 Phase 12 实测（Docker Ubuntu 22.04 + arm-none-eabi-gcc 10.3，
+Phase 10 的 host 用例全部保持不变并通过）：
 
 | 身份 | text | data | bss | RAM | Flash |
 |---|---:|---:|---:|---:|---:|
-| product（默认，`build/`） | 55672 | 528 | 31528 | 32056/32768 B（97.83%） | 56240/131072 B（42.91%） |
-| compat（显式，`build-compat/`） | 55708 | 532 | 31528 | 32064/32768 B（97.85%） | 56280/131072 B（42.94%） |
+| product（默认，`build/`） | 54280 | 528 | 28600 | 29128/32768 B（88.89%） | 54848/131072 B（41.85%） |
+| compat（显式，`build-compat/`） | 54316 | 532 | 28600 | 29132/32768 B（88.90%） | 54888/131072 B（41.88%） |
+
+Phase 10 基线（供对比）：product `55672/528/31528`（RAM 32056 B），
+compat `55708/532/31528`（RAM 32060 B）；Phase 12 静态 RAM 净减 2928 B、
+Flash 净减 1392 B。审计与 heap 建议见 `docs/12-内存占用优化.md`。
 
 `strings` 与 `objcopy -O binary` 运行镜像检查两 ELF 无交叉 WeAct/Juxi
 品牌（product ELF 中 `WeAct` 出现 0 次）。目标构建成功不代表运行时

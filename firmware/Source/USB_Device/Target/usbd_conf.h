@@ -70,7 +70,14 @@
 /*---------- -----------*/
 #define USBD_MAX_NUM_CONFIGURATION     1U
 /*---------- -----------*/
-#define USBD_MAX_STR_DESC_SIZ     512U
+/* [Phase 12] 512 -> 128（省 384 B .bss）。
+ * USBD_StrDesc 只由 USBD_GetString() 写入 manufacturer/product/config/
+ * interface 字符串。当前最长的是 compat 的 "USB2CANV2 ComPort"（17 字符）：
+ * 2 + 2*17 = 36 B；128 B 可容纳 63 字符。product 的 "Juxi USB2CANFD" 为
+ * 32 B。序列号使用独立的 USBD_StringSerial（product 50 B / compat 54 B），
+ * 不经过此缓冲。注意 USBD_GetString() 没有边界检查，新增字符串前必须按
+ * "2 + 2*字符数 <= USBD_MAX_STR_DESC_SIZ" 重新核算。 */
+#define USBD_MAX_STR_DESC_SIZ     128U
 /*---------- -----------*/
 #define USBD_DEBUG_LEVEL     0U
 /*---------- -----------*/

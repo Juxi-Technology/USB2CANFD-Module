@@ -66,6 +66,11 @@
 #define configUSE_TICK_HOOK                      0
 #define configCPU_CLOCK_HZ                       ( SystemCoreClock )
 #define configTICK_RATE_HZ                       ((TickType_t)1000)
+/* [Phase 12] 曾评估 56 -> 40（pxReadyTasksLists 可省 16*20 = 320 B），
+ * 但 CMSIS-RTOS2 包装层 freertos_os2.h 无条件要求 configMAX_PRIORITIES
+ * 必须等于 56（osPriority_t 共 56 级且直接映射为 FreeRTOS 优先级），
+ * 否则编译期 #error。本工程全部任务用 osThreadNew 创建，不能关闭该包装。
+ * 因此保持 56；实际最高优先级是 osPriorityAboveNormal2 = 34。 */
 #define configMAX_PRIORITIES                     ( 56 )
 #define configMINIMAL_STACK_SIZE                 ((uint16_t)128)
 /* [Phase 7] 20480 -> 19456 (19 KiB).
@@ -78,7 +83,9 @@
 #define configUSE_TRACE_FACILITY                 1
 #define configUSE_16_BIT_TICKS                   0
 #define configUSE_MUTEXES                        1
-#define configQUEUE_REGISTRY_SIZE                8
+/* [Phase 12] 8 -> 0：全工程未调用 vQueueAddToRegistry/xQueueAddToRegistry，
+ * 队列注册表是纯调试设施。省 8*8 = 64 B .bss。 */
+#define configQUEUE_REGISTRY_SIZE                0
 #define configUSE_RECURSIVE_MUTEXES              1
 #define configUSE_COUNTING_SEMAPHORES            1
 #define configUSE_PORT_OPTIMISED_TASK_SELECTION  0
@@ -93,7 +100,16 @@
 #define configMAX_CO_ROUTINE_PRIORITIES          ( 2 )
 
 /* Software timer definitions. */
-#define configUSE_TIMERS                         1
+/* [Phase 12] 1 -> 0：全工程（App/Bsp/Core/USB_Device）没有
+ * xTimerCreate/osTimerNew/TimerHandle_t/osTimer 使用，软件定时器只会白白
+ * 保留 Timer_TCB(1160 B) + Timer_Stack(1024 B) + 静态 timer 队列(240 B)。
+ * 关闭后 timers.c 整体编译为空；依赖它的 CMSIS 包装开关必须同时置 0，
+ * 否则 freertos_os2.h/timers.c 会编译期报错：
+ *   INCLUDE_xTimerPendFunctionCall、configUSE_OS2_TIMER、
+ *   configUSE_OS2_EVENTFLAGS_FROM_ISR（见下方）。
+ * osDelay/osKernelGetTickCount/任务通知不依赖软件定时器，行为不变。
+ * 以下 configTIMER_* 在 configUSE_TIMERS=0 时不参与编译，保留以便恢复。 */
+#define configUSE_TIMERS                         0
 #define configTIMER_TASK_PRIORITY                ( 2 )
 #define configTIMER_QUEUE_LENGTH                 10
 #define configTIMER_TASK_STACK_DEPTH             256
@@ -104,9 +120,12 @@
 /* CMSIS-RTOS V2 flags */
 #define configUSE_OS2_THREAD_SUSPEND_RESUME  1
 #define configUSE_OS2_THREAD_ENUMERATE       1
-#define configUSE_OS2_EVENTFLAGS_FROM_ISR    1
+/* [Phase 12] 与 configUSE_TIMERS=0 配套：本工程未使用 osEventFlags*，
+ * 且 xEventGroupSetBitsFromISR() 只在 timers 开启时实现。 */
+#define configUSE_OS2_EVENTFLAGS_FROM_ISR    0
 #define configUSE_OS2_THREAD_FLAGS           1
-#define configUSE_OS2_TIMER                  1
+/* [Phase 12] 与 configUSE_TIMERS=0 配套：不编译 osTimer* 包装。 */
+#define configUSE_OS2_TIMER                  0
 #define configUSE_OS2_MUTEX                  1
 
 /* Set the following definitions to 1 to include the API function, or zero
@@ -119,7 +138,8 @@ to exclude the API function. */
 #define INCLUDE_vTaskDelayUntil              1
 #define INCLUDE_vTaskDelay                   1
 #define INCLUDE_xTaskGetSchedulerState       1
-#define INCLUDE_xTimerPendFunctionCall       1
+/* [Phase 12] 与 configUSE_TIMERS=0 配套：timers.c 在此组合下会 #error。 */
+#define INCLUDE_xTimerPendFunctionCall       0
 #define INCLUDE_xQueueGetMutexHolder         1
 #define INCLUDE_uxTaskGetStackHighWaterMark  1
 #define INCLUDE_xTaskGetCurrentTaskHandle    1
