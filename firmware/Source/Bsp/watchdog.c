@@ -97,6 +97,17 @@ uint8_t watchdog_is_enabled(void)
     return watchdog_started;
 }
 
+// [Phase 23] 诊断停车模式专用：CPU 已停在 Error_Handler/栈溢出钩子的
+// 不可恢复路径，正常心跳策略不再适用。直接喂 IWDG，让调试器可以挂在
+// 现场而不是每 5 s 被复位。正常代码路径不得调用。
+void watchdog_park_feed(void)
+{
+#if JUXI_IWDG_ENABLE
+    if (watchdog_started != 0U)
+        IWDG->KR = 0xAAAAU;
+#endif
+}
+
 void watchdog_require(watchdog_task_t task)
 {
     uint32_t idx = (uint32_t)task;

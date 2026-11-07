@@ -201,10 +201,12 @@ typedef enum {
 
 static ParseState usbrx_parse_state = PARSE_IDLE;
 /* [Phase 22] 半帧空闲计时：孤立的 0x55 等 50 ms，H1 半帧等 100 ms。
- * PARSE_SLCAN/PARSE_DISCARD 不设空闲超时：慢速逐字节输入（>10 ms/键）
- * 必须能拼成完整命令，超长行也必须一直丢弃到 CR。 */
+ * [Phase 23] H1 计时改为随每个字节刷新（慢速分片帧不会被中途清掉）；
+ * 行组装增加 1 s 空闲超时，残缺行/丢弃态不会永久吞输入。 */
+#define SLCAN_LINE_IDLE_TIMEOUT_MS 1000U
 static uint32_t usbrx_magic_ms = 0U;
 static uint32_t usbrx_raw_ms = 0U;
+static uint32_t usbrx_line_ms = 0U;
 /* USER CODE END PV */
 
 /** @addtogroup STM32_USB_OTG_DEVICE_LIBRARY
@@ -511,6 +513,7 @@ static int8_t CDC_Receive_FS(uint8_t* Buf, uint32_t *Len)
   /* USER CODE BEGIN 6 */
   usb_rx_msg_buf_t usb_rx_msg_buf;
   uint8_t *usb_rx_buf;
+  BaseType_t queued;
 
   usb_rx_msg_buf.buf = Buf;
   usb_rx_msg_buf.len = (uint16_t)Len[0];
@@ -518,9 +521,18 @@ static int8_t CDC_Receive_FS(uint8_t* Buf, uint32_t *Len)
   // 交错；这里读到的是本 OUT 包所属会话的代际。
   usb_rx_msg_buf.gen = usb_session_generation;
   if (__get_IPSR() != 0U)
-    xQueueSendToBackFromISR(usb_rx_Queue, &usb_rx_msg_buf, NULL);
+    queued = xQueueSendToBackFromISR(usb_rx_Queue, &usb_rx_msg_buf, NULL);
   else
-    xQueueSendToBack(usb_rx_Queue, &usb_rx_msg_buf, 0);
+    queued = xQueueSendToBack(usb_rx_Queue, &usb_rx_msg_buf, 0);
+
+  if (queued != pdPASS)
+  {
+    // [Phase 23] 队列满时消息没有交给 usbrxTask，必须在这里归还池块，
+    // 否则每次入队失败都会泄漏一个 RX 缓冲。CDC_Init_FS 的静态兜底
+    // 缓冲不在池内，osMemoryPoolFree() 会安全返回参数错误。
+    error_assert(ERR_FULLBUF_USBRX);
+    osMemoryPoolFree(usb_rx_msg_MemPool, Buf);
+  }
 
   if ((osMemoryPoolGetSpace(usb_rx_msg_MemPool) > 0))
   {
@@ -1457,7 +1469,13 @@ static void usb_rx_reset_session(uint16_t *data_index, uint16_t *raw_length)
     bulk_enter_pending_ms = 0U;
     slcan_bulk_set_proto(SLCAN_BIN_PROTO_V1);
     slcan_bulk_init();
+    // [Phase 23] 新 USB 会话默认回到 H0 ASCII 模式：纯 ASCII 主机不应
+    // 继承上一会话的 H1 增强模式。
+    slcan_reset_enhance_mode();
     usbrx_parse_state = PARSE_IDLE;
+    usbrx_magic_ms = 0U;
+    usbrx_raw_ms = 0U;
+    usbrx_line_ms = 0U;
     *data_index = 0U;
     *raw_length = 0U;
 }
@@ -1579,6 +1597,7 @@ void usbrxTask(void *argument)
             }
             else
             {
+              usbrx_line_ms = HAL_GetTick();
               usbrx_parse_state = PARSE_SLCAN;
             }
             data[data_index++] = byte;
@@ -1598,6 +1617,7 @@ void usbrxTask(void *argument)
             // 不是进入记录：0x55 作为普通 ASCII 行的行首，
             // 当前字节按 ASCII 流重新处理。
             usbrx_parse_state = PARSE_SLCAN;
+            usbrx_line_ms = HAL_GetTick();
             data_index = 0;
             data[data_index++] = SLCAN_BIN_MAGIC;
             goto reprocess;
@@ -1659,6 +1679,9 @@ void usbrxTask(void *argument)
         }
         else if(usbrx_parse_state == PARSE_SLCAN)
         {
+          // [Phase 23] 每个字节刷新行空闲计时：慢速输入仍可完成命令，
+          // 但 1 s 无新字节后残缺行会被丢弃（见空闲分支）。
+          usbrx_line_ms = HAL_GetTick();
           //  Process one whole buffer
           if (byte == '\r')
           {
@@ -1689,6 +1712,9 @@ void usbrxTask(void *argument)
         }
         else if(usbrx_parse_state == PARSE_RAW_LENGTH)
         {
+          // [Phase 23] 随每个字节刷新 H1 半帧计时，慢速分片帧不会被
+          // 帧首开始计算的 100 ms 超时中途清掉。
+          usbrx_raw_ms = HAL_GetTick();
           // [FIX-P0-OVF] raw_length 用 uint16_t 计算：uint8_t 下 0xFE/0xFF + 2
           // 会回绕成 0/1，使 PARSE_RAW 无边界地持续写入 data[]。
           // 合法总长 = 1 字节头 + 1 字节长度 + payload：下界为 2，上界为 SLCAN_MTU-1。
@@ -1707,6 +1733,8 @@ void usbrxTask(void *argument)
         }
         else if(usbrx_parse_state == PARSE_RAW)
         {
+          // [Phase 23] 每个 payload 字节刷新 H1 半帧计时。
+          usbrx_raw_ms = HAL_GetTick();
           // [FIX-P0-OVF] 每次写入前检查容量；raw_length 已校验，这里是防御性检查
           if (data_index >= SLCAN_MTU)
           {
@@ -1729,6 +1757,9 @@ void usbrxTask(void *argument)
         }
         else if(usbrx_parse_state == PARSE_DISCARD)
         {
+          // [Phase 23] 丢弃态也要刷新行空闲计时：主机停止发送 1 s 后
+          // 放弃本行，避免下一条命令被永久吞掉。
+          usbrx_line_ms = HAL_GetTick();
           // [FIX-P0-OVF] 丢弃整行直到 '\r'
           if (byte == '\r')
           {
@@ -1788,10 +1819,21 @@ void usbrxTask(void *argument)
       else if ((usbrx_parse_state == PARSE_RAW_LENGTH) ||
                (usbrx_parse_state == PARSE_RAW))
       {
-        // [Phase 22] H1 半帧 100 ms 未完成则丢弃；行组装（PARSE_SLCAN/
-        // PARSE_DISCARD）不设空闲超时，慢速逐字节输入仍可完成命令。
+        // [Phase 23] H1 半帧 100 ms 无新字节则丢弃；计时在每个字节上
+        // 刷新（见 PARSE_RAW_LENGTH/PARSE_RAW），慢速分片帧不会被误杀。
         if ((HAL_GetTick() - usbrx_raw_ms) >= SLCAN_BULK_TIMEOUT_MS)
         {
+          usbrx_parse_state = PARSE_IDLE;
+        }
+      }
+      else if ((usbrx_parse_state == PARSE_SLCAN) ||
+               (usbrx_parse_state == PARSE_DISCARD))
+      {
+        // [Phase 23] 残缺行/丢弃态空闲超时：主机停止发送 1 s 后放弃
+        // 本行，避免下一条命令被拼接到旧行尾，或 DISCARD 永久吞输入。
+        if ((HAL_GetTick() - usbrx_line_ms) >= SLCAN_LINE_IDLE_TIMEOUT_MS)
+        {
+          data_index = 0U;
           usbrx_parse_state = PARSE_IDLE;
         }
       }

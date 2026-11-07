@@ -19,7 +19,12 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 legacy v1 的 50 ms 超时、v2 坏 CRC、v2 半帧超时、100000 次随机 fuzz。
 Phase 22 追加：慢速逐字节输入（>10 ms 间隔）不丢整行；H1 长度字节 0 立即
 回 IDLE、不吞后续命令；H1 半帧 100 ms 超时后下一条命令正常解析。增强帧
-向量使用真实帧头 0xF4（0x80 + 't'）。
+向量使用真实帧头 0xF4（0x80 + 't'）、合法长度（ID+DLC）与合法 11 位 ID
+（0x123）；超过 0x7FF 的标准 ID 会被真实解析器拒绝。
+Phase 23 追加：无 CR 残行/超长 DISCARD 在 1 s 空闲后放弃、下一条命令
+可解析；H1 100 ms 计时按字节刷新（60 ms/字节、总时长 >100 ms 的慢帧
+仍完整）；字节间隙 >100 ms 仍丢弃半帧。镜像必须与
+`firmware/Source/USB_Device/App/usbd_cdc_if.c` 同步。
 
 该文件是 `firmware/Source/USB_Device/App/usbd_cdc_if.c` 中 ASCII 分发逻辑的
 逐行镜像；固件解析器改动时必须同步。v2 进入记录复用 `slcan_bin_decode_enter()`，
@@ -182,10 +187,10 @@ compat（显式）为 `firmware/build-compat/firmware-compat.elf/.hex/.map`。
 
 无本机工具链时用 `firmware/scripts/build_arm.sh`（Docker；默认 product，
 `USB_IDENTITY=compat` 环境变量选择 compat）。CI 见
-`.github/workflows/ci.yml`，会跑本文件的 1–5 节、第 7 节（两身份）、
-默认 product 与显式 compat 两个 ARM 变体、对应 `size` 和 `strings`
-品牌隔离检查，并上传两组 `elf/hex/map`。第 8 节的微基准不进 CI
-（数字依赖宿主 CPU）。
+`.github/workflows/ci.yml`，会跑本文件的 1–5 节、第 9 节（Phase 23 TX
+记账）、第 7 节（两身份）、默认 product 与显式 compat 两个 ARM 变体、
+对应 `size` 和 `strings` 品牌隔离检查，并上传两组 `elf/hex/map`。第 8 节
+的微基准不进 CI（数字依赖宿主 CPU）。
 
 2026-11-06 Phase 12 实测（Docker Ubuntu 22.04 + arm-none-eabi-gcc 10.3，
 Phase 10 的 host 用例全部保持不变并通过）：
@@ -254,3 +259,51 @@ hex 解码 3.99×；经典 8 B 帧 1.10×；扩展 FD 64 B 帧在原生 `-O2` �
 0.28×（旧循环被 host 自动向量化，Cortex-M4 无此路径）。这些是 **host
 数字，不代表 MCU 周期**；补充的 `-fno-vectorize -fno-slp-vectorize`
 标量口径为正收益，同样记录在 docs/10 §1.6。
+
+## 9. FDCAN TX 槽位台账纯逻辑测试（Phase 24）
+
+```sh
+clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+  -I firmware/Source/Bsp \
+  -o /tmp/can_tx_account_test \
+  tests/host/can_tx_account_test.c firmware/Source/Bsp/can_tx_account.c
+/tmp/can_tx_account_test
+```
+
+覆盖 `firmware/Source/Bsp/can_tx_account.c` 的 per-slot pending 台账语义：
+
+- `mark`/`pending`：只保留 3 个硬件槽位（`0x7`），复位与 NULL 安全；
+- **旧粘滞位被台账过滤**：没有 pending 的槽位即使 `TXBTO`/`TXBCF`
+  置位也不计数；
+- 同一 pending 槽位只计数一次，计数后清位；
+- done/cancel 掩码独立，多槽位同回调；
+- `take_all_cancel`（`C`/关通道 abort 路径）一次取走全部 pending。
+
+该测试在 CI 中运行。真实 `can.c` 的 HAL 调用、`TXBCR` abort、中断/RTOS
+互斥不在 host 覆盖内，原因与 HIL 判据见下。
+
+## 10. Phase 24 上板 HIL 清单（host 不可覆盖）
+
+以下项目依赖 FDCAN 寄存器、NVIC/FreeRTOS 时序或 IWDG/`.noinit`，host
+测试无法覆盖；每项给出判据：
+
+1. **heap_min**：满负载 ≥10 min 后读 0x8A `heap_free/heap_min`，预期
+   约 1552 B（≥1.5 KB），`heap_min` 不持续下降。
+2. **稀疏发送 ACK 数 = 帧数**：ASCII 模式单帧、稀疏帧（>100 ms 间隔）、
+   连续帧各发 N 帧，收到的 `\r` 必须恰好 N 个；批量 `0x82 completed`
+   与实际完成数一致；`can_tx_account_underflow_count` 保持 0。
+3. **DAR=1 仲裁失败是否触发 TCF**：双节点制造仲裁失败/ACK 错误，记录
+   `IR.TCF` 与 `TXBCF`；无论 TCF 是否触发，每个失败帧必须恰好一次
+   BEL/`0x82 dropped`（错误中断、50 ms tick、提交前结清三路兜底）。
+4. **C→O 快速切换无旧帧**：TX FIFO 有在途帧时发 `C`，紧接着 `O` 并
+   观察总线；旧帧不得进入新会话；被取消帧按 BEL/`0x82 dropped` 记账
+   （批量模式在会话关闭时清零，属既有语义）。
+5. **慢速输入**：ASCII 行按 ≥20 ms/字节发送仍能完成；停止 >1 s 后
+   残行被放弃，下一条命令正常；H1 帧按 60 ms/字节慢速发送完整接收，
+   任意间隙 >100 ms 丢弃半帧。
+6. **连续 3 次软复位**：调试器强制连续 3 次 `Error_Handler()` 软复位，
+   第 4 次启动应进入诊断停车（LEDRDY 慢闪、IWDG 被喂、不再复位）；
+   另验证偶发 1 次软复位后正常运行 60 s，`device_info_soft_reset_streak()`
+   清零，不会因历史 1 次误入安全模式。
+7. **时钟失败停车**：让 `SystemClock_Config()` 持续失败（HSE 断开等），
+   第 4 次应停车而不是无限复位；LED 可观察，调试器可读 `.noinit`。

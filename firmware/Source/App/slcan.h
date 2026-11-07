@@ -59,6 +59,8 @@ typedef struct
 // Prototypes
 void slcan_init(void);
 uint8_t slcan_is_enhance_mode(void);
+/* [Phase 23] 恢复 H0（默认 ASCII）模式；USB 会话复位时调用。 */
+void slcan_reset_enhance_mode(void);
 int32_t slcan_parse_frame(uint8_t *buf, FDCAN_RxHeaderTypeDef *frame_header, uint8_t* frame_data);
 int32_t slcan_parse_str(uint8_t *buf, uint8_t len);
 

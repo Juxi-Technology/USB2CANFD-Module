@@ -190,18 +190,17 @@ void device_info_boot_guard_tick(void)
     if (system_is_safe_mode() != 0U)
         return;
 
-    if (g_boot_guard.magic != BOOT_GUARD_NOINIT_MAGIC)
-        return;
-
-    if (g_boot_guard.iwdg_streak == 0U)
-        return;
-
     if (osKernelGetTickCount() < BOOT_GUARD_CLEAR_MS)
         return;
 
-    g_boot_guard.iwdg_streak = 0U;
-    // [Phase 22] 正常 60 s 后同时结束连续软件复位链。
-    g_soft_guard.soft_streak = 0U;
+    // [Phase 23] 两条 streak 独立清零。旧实现先要求 iwdg_streak != 0，
+    // 导致软复位后（iwdg_streak 必为 0）soft_streak 的 60 s 清零永远
+    // 执行不到：偶发软复位会永久累计，第 3 次误入安全模式，直到断电/
+    // 引脚复位。两个 .noinit 记录各有独立 magic，互不依赖。
+    if (g_boot_guard.magic == BOOT_GUARD_NOINIT_MAGIC)
+        g_boot_guard.iwdg_streak = 0U;
+    if (g_soft_guard.magic == SOFT_RESET_GUARD_MAGIC)
+        g_soft_guard.soft_streak = 0U;
 }
 
 uint8_t device_info_reset_cause(void)

@@ -67,6 +67,13 @@ typedef enum
 
 void watchdog_init(void);
 
+/*
+ * [Phase 23] 诊断停车模式专用：直接写 IWDG 重装寄存器，绕过心跳策略。
+ * 只能在不可恢复的错误路径（Error_Handler / 栈溢出钩子）进入的永久
+ * 循环里调用，让调试器可以挂在现场；正常任务代码不得调用。
+ */
+void watchdog_park_feed(void);
+
 /* [Phase 21] 按需覆盖：只有 require 过的任务参与心跳新鲜度检查。
  * 调用点在创建对应任务成功/失败之后；必须在开始周期性 service 之前完成
  * （main 在调度器启动前 require DEFAULT，StartDefaultTask 在创建 USB/CAN

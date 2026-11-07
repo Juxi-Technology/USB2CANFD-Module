@@ -62,12 +62,21 @@ static char slcan_version[48];
 // 空闲状态下的 CR/LF 现在被忽略（见 usbd_cdc_if.c），空行不再污染下一条命令。
 void slcan_init(void)
 {
+	is_enhance_mode_on = 0;
 	can_disable();
 }
 
 uint8_t slcan_is_enhance_mode(void)
 {
 	return is_enhance_mode_on;
+}
+
+// [Phase 23] USB 会话复位（CDC_DeInit）时恢复默认 ASCII/H0 模式：热插拔
+// 后的新主机不应继承上一次会话的 H1 增强模式，否则纯 ASCII 主机收到的
+// 将是二进制帧。只由 usbrxTask 在任务上下文调用。
+void slcan_reset_enhance_mode(void)
+{
+	is_enhance_mode_on = 0;
 }
 
 // Parse an incoming CAN frame into an outgoing slcan message

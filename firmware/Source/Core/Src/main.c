@@ -126,6 +126,39 @@ __attribute__((section(".noinit"))) volatile char
 __attribute__((section(".noinit"))) volatile uint32_t g_error_handler_magic;
 __attribute__((section(".noinit"))) volatile uint32_t g_error_handler_code;
 
+/*
+ * [Phase 23] 连续复位阈值与诊断停车模式。
+ *
+ * Phase 21/22 的 IWDG/软复位 streak 只能在“下一次启动”里决定是否进入
+ * 安全模式；但时钟配置、默认任务创建等故障发生在调度器启动前，安全
+ * 模式管不到它们，设备仍会无界软复位。这里在不可恢复路径（Error_Handler
+ * 与栈溢出钩子）里检查 streak：已经连续 RESET_LOOP_THRESHOLD 次软复位
+ * 仍再次失败，说明故障是持续性的，于是停止复位，直接喂 IWDG 并慢闪
+ * LEDRDY，保留现场给调试器。一次性错误（streak 尚未到阈值）仍按原逻辑
+ * 软复位。
+ *
+ * 停车循环运行在异常/中断栈（MSP）或已经 __disable_irq() 的上下文，
+ * 不使用 FreeRTOS/newlib；watchdog_park_feed() 绕过心跳策略直接写 IWDG。
+ */
+#define RESET_LOOP_THRESHOLD 3U
+
+static void system_park_forever(void) __attribute__((noreturn));
+static void system_park_forever(void)
+{
+  __disable_irq();
+
+  for (;;)
+  {
+    watchdog_park_feed();
+    BOARD_LEDRDY_TOGGLE();
+    /* 粗略 ~100 ms 忙等：停车模式没有可用的 RTOS tick/HAL_Delay。 */
+    for (volatile uint32_t i = 0U; i < 2000000U; i++)
+    {
+      __NOP();
+    }
+  }
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -155,8 +188,8 @@ int main(void)
    * 复位都会清零 streak，因此软件复位/重新上电可以退出安全模式。
    * [Phase 22] Error_Handler() 的连续软复位（soft_streak）同样计数，
    * 避免持续性 USB/时钟初始化失败形成无保护的复位循环。 */
-  if ((device_info_iwdg_reset_streak() >= 3U) ||
-      (device_info_soft_reset_streak() >= 3U))
+  if ((device_info_iwdg_reset_streak() >= RESET_LOOP_THRESHOLD) ||
+      (device_info_soft_reset_streak() >= RESET_LOOP_THRESHOLD))
   {
     system_enter_safe_mode();
     system_mark_degraded(SYSTEM_DEGRADED_SAFE_MODE);
@@ -172,19 +205,19 @@ int main(void)
   watchdog_init();
   /* USER CODE END Init */
 
+  /* [Phase 23] GPIO/LED 初始化提前到 SystemClock_Config() 之前：诊断停车
+   * 需要 LEDRDY 在时钟配置持续失败（第 4 次）时仍能慢闪。GPIO 只依赖
+   * AHB 复位时钟，不依赖 PLL；CAN 收发器使能保持低（关闭）。 */
+  MX_GPIO_Init();
+  board_led_init();
+  board_can_rx_en_init();
+
   /* Configure the system clock */
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
 
   /* USER CODE END SysInit */
-
-  /* Initialize all configured peripherals */
-  MX_GPIO_Init();
-  /* USER CODE BEGIN 2 */
-  board_led_init();
-  board_can_rx_en_init();
-  /* USER CODE END 2 */
 
   /* Init scheduler */
   osKernelInitialize();
@@ -364,10 +397,13 @@ static void MX_GPIO_Init(void)
  * [Phase 15] configCHECK_FOR_STACK_OVERFLOW=2 的溢出钩子。
  *
  * 运行上下文：FreeRTOS 在 PendSV/vTaskSwitchContext 内调用本函数，此时
- * 中断关闭且任务栈已经越界。这里只做两件事：复制任务名到 .noinit、
- * 写 magic，然后调用 NVIC_SystemReset()；不调用 FreeRTOS/newlib API、
- * 不打印、不额外死循环。NVIC_SystemReset() 自身在写 AIRCR 后自旋等待
- * 复位，这是 CMSIS 的实现，不是本 hook 的忙等。
+ * 任务栈已经越界。异常入口使用 MSP（_Min_Stack_Size 1 KB），所以本函数
+ * 及少量简单调用（.noinit 读写、寄存器写）不消耗已损坏的 PSP 任务栈；
+ * 但仍不调用 FreeRTOS/newlib/stdio。
+ *
+ * [Phase 23] 复位环保护：先检查连续软复位 streak。确定性栈溢出会在每次
+ * 启动后再次触发，单靠 NVIC_SystemReset() 是无界重启；达到阈值后进入
+ * 诊断停车（喂 IWDG + 慢闪），保留 .noinit 现场给调试器。
  */
 void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
 {
@@ -393,6 +429,11 @@ void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
 
   /* magic 最后写：名字未写完时不会被误判为一次完整记录。 */
   g_stack_overflow_magic = STACK_OVERFLOW_MAGIC;
+
+  if (device_info_soft_reset_streak() >= RESET_LOOP_THRESHOLD)
+    system_park_forever();
+
+  device_info_note_soft_reset();
   NVIC_SystemReset();
 }
 
@@ -594,10 +635,19 @@ void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* [Phase 20] P2-06: 不再永久死循环。记录 .noinit 现场后软复位；
-   * 详细定位方法见文件上方 g_error_handler_magic 的注释。 */
+   * 详细定位方法见文件上方 g_error_handler_magic 的注释。
+   * [Phase 23] 连续软复位达到阈值后改为诊断停车：时钟/默认任务创建等
+   * 启动早期故障不受安全模式门控，再复位只会在同一处循环。 */
   __disable_irq();
 
   g_error_handler_code = error_reg();
+
+  if (device_info_soft_reset_streak() >= RESET_LOOP_THRESHOLD)
+  {
+    g_error_handler_magic = ERROR_HANDLER_MAGIC;
+    system_park_forever();
+  }
+
   /* [Phase 22] 软复位也纳入连续复位保护（device_info_init 读取）。 */
   device_info_note_soft_reset();
   /* magic 最后写：code 未写完时不会被误判为一次完整记录。 */

@@ -62,14 +62,16 @@ typedef struct {
     uint8_t enter_v2_len;
     uint32_t now_ms;
     uint32_t enter_pending_ms;
-    /* [Phase 22] partial-frame idle timers (line assembly has none) */
+    /* [Phase 22/23] partial-frame idle timers */
     uint32_t magic_pending_ms;
     uint32_t raw_pending_ms;
+    uint32_t line_pending_ms;
     unsigned enter_errors;
 } Parser;
 
 #define SLCAN_BULK_ENTER_TIMEOUT_MS 50U
 #define SLCAN_BULK_TIMEOUT_MS 100U
+#define SLCAN_LINE_IDLE_TIMEOUT_MS 1000U
 
 static Parser *g_cur;          /* parser under test, for the stubs below */
 static int failures;
@@ -173,6 +175,7 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
                 }
                 else
                 {
+                    p->line_pending_ms = p->now_ms;
                     p->state = PARSE_SLCAN;
                 }
                 p->data[p->data_index++] = byte;
@@ -189,6 +192,7 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
             {
                 /* not an enter record: 0x55 starts an ASCII line */
                 p->state = PARSE_SLCAN;
+                p->line_pending_ms = p->now_ms;
                 p->data_index = 0;
                 p->data[p->data_index++] = 0x55U;
                 goto reprocess;
@@ -246,6 +250,8 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
         }
         else if (p->state == PARSE_SLCAN)
         {
+            /* [Phase 23] every byte refreshes the line idle timer */
+            p->line_pending_ms = p->now_ms;
             if (byte == '\r')
             {
                 int32_t result = slcan_parse_str_stub(p->data, (uint8_t)p->data_index);
@@ -270,6 +276,8 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
         }
         else if (p->state == PARSE_RAW_LENGTH)
         {
+            /* [Phase 23] refresh the H1 timer per byte */
+            p->raw_pending_ms = p->now_ms;
             p->raw_length = (uint16_t)byte + 2U;
             /* [Phase 22] length 0 would make PARSE_RAW unreachable
              * (data_index is already 2 when raw_length == 2). */
@@ -285,6 +293,8 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
         }
         else if (p->state == PARSE_RAW)
         {
+            /* [Phase 23] refresh the H1 timer per payload byte */
+            p->raw_pending_ms = p->now_ms;
             if (p->data_index >= SLCAN_MTU)
             {
                 p->state = PARSE_IDLE;
@@ -305,6 +315,8 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
         }
         else if (p->state == PARSE_DISCARD)
         {
+            /* [Phase 23] DISCARD also refreshes the line idle timer */
+            p->line_pending_ms = p->now_ms;
             if (byte == '\r')
             {
                 p->state = PARSE_IDLE;
@@ -314,8 +326,9 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
 }
 
 /* [Phase 3] 模拟 usbrxTask 空闲分支的超时处理。
- * [Phase 22] 行组装（PARSE_SLCAN）与 DISCARD 不因空闲超时复位；只有
- * 0x55 半进入和 H1 半帧有显式超时。 */
+ * [Phase 22] 0x55 半进入（50 ms）与 H1 半帧（100 ms）有显式超时。
+ * [Phase 23] H1 计时随每个字节刷新；PARSE_SLCAN/PARSE_DISCARD 有 1 s
+ * 行空闲超时。 */
 static void parser_tick(Parser *p, uint32_t ms)
 {
     g_cur = p;
@@ -345,6 +358,12 @@ static void parser_tick(Parser *p, uint32_t ms)
     else if ((p->state == PARSE_RAW_LENGTH || p->state == PARSE_RAW) &&
              (p->now_ms - p->raw_pending_ms) >= SLCAN_BULK_TIMEOUT_MS)
     {
+        p->state = PARSE_IDLE;
+    }
+    else if ((p->state == PARSE_SLCAN || p->state == PARSE_DISCARD) &&
+             (p->now_ms - p->line_pending_ms) >= SLCAN_LINE_IDLE_TIMEOUT_MS)
+    {
+        p->data_index = 0;
         p->state = PARSE_IDLE;
     }
 }
@@ -405,8 +424,12 @@ static void test_short_line(void)
 
 static void test_short_enhanced_frame(void)
 {
-    /* 0xF4 = 0x80 + 't'，长度字节 2（ID 2 + DLC 0），无数据 */
-    const uint8_t frame[] = {0xF4, 0x02, 0xAA, 0xBB};
+    /* 0xF4 = 0x80 + 't'，长度 3（ID 2 + DLC 1 + 0 数据），
+     * ID = 0x0123（小端 23 01）。Phase 22 起长度必须覆盖 ID+DLC，
+     * 且真实 slcan_eh_parse_str() 还会拒绝超过 0x7FF 的标准 ID；
+     * 旧向量 {0xF4,0x02,...} 与 {0xF4,0x03,0xAA,0xBB,...} 都会被
+     * 真实解析器拒绝（0xBBAA > 0x7FF），镜像不能再拿它们冒充有效帧。 */
+    const uint8_t frame[] = {0xF4, 0x03, 0x23, 0x01, 0x00};
     Parser p;
 
     printf("case: short enhanced frame\n");
@@ -552,6 +575,86 @@ static void test_h1_partial_times_out(void)
     parser_free(&p);
 }
 
+/* [Phase 23] A partial ASCII line without CR must not swallow the next
+ * command forever: after 1 s of silence the line is abandoned. */
+static void test_partial_line_idle_timeout(void)
+{
+    Parser p;
+
+    printf("case: partial ASCII line idle timeout\n");
+    parser_init(&p, 0);
+    feed(&p, (const uint8_t *)"t123", 4);
+    parser_tick(&p, 999);
+    check(p.state == PARSE_SLCAN, "line kept before 1 s");
+    parser_tick(&p, 2);
+    check(p.state == PARSE_IDLE, "partial line dropped after 1 s");
+    feed(&p, (const uint8_t *)"V\r", 2);
+    check(p.parse_calls == 1, "next command parsed after idle timeout");
+    check(p.last_parse_len == 1, "abandoned bytes are not prepended");
+    parser_sanity(&p, "partial line timeout");
+    parser_free(&p);
+}
+
+/* [Phase 23] DISCARD (overlong line) must also time out instead of eating
+ * every future command until a CR that never comes. */
+static void test_discard_idle_timeout(void)
+{
+    uint8_t over[200];
+    Parser p;
+
+    printf("case: DISCARD idle timeout\n");
+    memset(over, '1', sizeof(over));
+    parser_init(&p, 0);
+    feed(&p, over, sizeof(over));
+    check(p.state == PARSE_DISCARD, "overlong stream enters DISCARD");
+    parser_tick(&p, 999);
+    check(p.state == PARSE_DISCARD, "DISCARD kept before 1 s");
+    parser_tick(&p, 2);
+    check(p.state == PARSE_IDLE, "DISCARD drops after 1 s");
+    feed(&p, (const uint8_t *)"V\r", 2);
+    check(p.parse_calls == 1, "command parsed after DISCARD timeout");
+    parser_sanity(&p, "DISCARD timeout");
+    parser_free(&p);
+}
+
+/* [Phase 23] H1's 100 ms timer is refreshed per byte, so a slow but
+ * continuous frame (total > 100 ms, gap < 100 ms) still completes. */
+static void test_h1_slow_frame_survives(void)
+{
+    const uint8_t frame[] = {0xF4, 0x03, 0x23, 0x01, 0x00};
+    Parser p;
+
+    printf("case: slow H1 frame (60 ms per byte) completes\n");
+    parser_init(&p, 1);
+    for (unsigned i = 0; i < sizeof(frame); i++)
+    {
+        feed(&p, &frame[i], 1);
+        parser_tick(&p, 60);
+    }
+    check(p.eh_parse_calls == 1, "slow H1 frame parsed exactly once");
+    check(p.state == PARSE_IDLE, "slow H1 frame ends in PARSE_IDLE");
+    parser_sanity(&p, "slow H1 frame");
+    parser_free(&p);
+}
+
+/* [Phase 23] A gap longer than 100 ms still aborts the half frame, and the
+ * following ASCII command is parsed normally. */
+static void test_h1_gap_timeout(void)
+{
+    const uint8_t head[] = {0xF4, 0x03, 0xAA};
+    Parser p;
+
+    printf("case: H1 gap > 100 ms aborts mid-frame\n");
+    parser_init(&p, 1);
+    feed(&p, head, sizeof(head));
+    parser_tick(&p, 101);
+    check(p.state == PARSE_IDLE, "H1 frame aborted after gap");
+    feed(&p, (const uint8_t *)"V\r", 2);
+    check(p.parse_calls == 1, "ASCII command parsed after H1 gap");
+    parser_sanity(&p, "H1 gap timeout");
+    parser_free(&p);
+}
+
 static void test_bulk_enter_detection(void)
 {
     const uint8_t explicit_v1[] = {0x55U, 0x00U, 0x01U};
@@ -694,6 +797,10 @@ int main(void)
     test_slow_line_survives_idle();
     test_h1_zero_length_resync();
     test_h1_partial_times_out();
+    test_partial_line_idle_timeout();
+    test_discard_idle_timeout();
+    test_h1_slow_frame_survives();
+    test_h1_gap_timeout();
     test_bulk_enter_detection();
     test_fuzz();
 

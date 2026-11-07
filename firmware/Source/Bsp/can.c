@@ -6,6 +6,7 @@
 #include "slcan.h"
 #include "usbd_cdc_if.h"
 #include "can.h"
+#include "can_tx_account.h"
 #include "board.h"
 
 #include "error.h"
@@ -27,9 +28,31 @@ uint16_t can_std_filter_mask = 0;
 uint32_t can_ext_filter_id = 0;
 uint32_t can_ext_filter_mask = 0;
 
-// [Phase 22] 任务侧 ++（临界区）/ TXC 与取消 ISR 侧 --。shared between
-// task and ISR contexts, so keep it volatile and protect the task-side RMW.
+// [Phase 24] 已提交但尚未记账的帧数（诊断；真值在 can_tx_ledger.pending）。
 volatile uint32_t can_tx_frame_count = 0;
+
+// [Phase 24] per-slot pending 台账（见 can_tx_account.h）。提交成功后按
+// HAL_FDCAN_GetLatestTxFifoQRequestBuffer() 返回的槽位 mark；完成/取消/
+// 错误/50 ms 轮询只对台账内仍 pending 的位记账，然后清位。裸 TXBTO/TXBCF
+// 粘滞位不直接计数。
+static can_tx_ledger_t can_tx_ledger;
+
+// 记账多于在途帧的次数（不变量错误，正常应恒为 0）。全局符号供 HIL
+// 用调试器直接读取；can_task_monitor() 的快照可能被 --gc-sections 丢弃。
+volatile uint32_t can_tx_account_underflow_count = 0U;
+// osMutexAcquire 失败次数（正常应恒为 0；仅调试诊断）。
+static uint32_t can_hal_lock_fail_count = 0U;
+
+// [Phase 24] DAR=1 自动取消时 TCF 中断可能不触发；canrxTask 每 50 ms
+// 直接轮询 TXBCF（配合台账）作为兜底。
+#define CAN_TX_CANCEL_POLL_MS 50U
+static uint32_t can_tx_cancel_poll_ms = 0U;
+
+// [Phase 24] can_disable() 用 TXBCR 取消硬件 TX 队列后，有限自旋等待
+// TXBRP 清空；超时后剩余请求由 Stop/DeInit 丢弃并按取消记账。
+#define CAN_TX_ABORT_SPIN 200000U
+#define CAN_TX_ALL_SLOTS \
+    (FDCAN_TX_BUFFER0 | FDCAN_TX_BUFFER1 | FDCAN_TX_BUFFER2)
 
 // [FIX-P1-RXDROP] RX 丢帧计数：池耗尽 / 软件队列满 / 硬件 FIFO 溢出
 volatile uint32_t can_rx_pool_drop_count = 0;
@@ -46,7 +69,8 @@ volatile uint32_t can_bus_off_count = 0;
 // Cortex-M4 上对齐 32 位读写是原子的，用“累计值 - 已上报值”取增量，
 // 读写之间新增的计数会留到下一次上报，不会丢。
 static volatile uint8_t can_bulk_mode = 0;
-static uint8_t can_bulk_proto = SLCAN_BIN_PROTO_V1;
+// [Phase 23] usbrxTask 写、canrxTask 读（记录编码），补上 volatile。
+static volatile uint8_t can_bulk_proto = SLCAN_BIN_PROTO_V1;
 // 自动波特率扫描期间丢弃 RX 上报，避免把候选速率的垃圾帧发给主机
 static volatile uint8_t can_rx_suppress = 0;
 static volatile uint32_t can_bulk_tx_done_total = 0;
@@ -473,6 +497,15 @@ QueueHandle_t can_rx_Queue;
 osSemaphoreId_t can_tx_event_Semaphore;
 // [Phase 22] FDCAN HAL 调用互斥（见 can_init() 与 can_disable()）。
 osMutexId_t can_hal_mutex;
+// [Phase 23] 静态控制块：osMutexNew(&attr) 走 xSemaphoreCreateMutexStatic，
+// 不再从 FreeRTOS heap 分配 88 B（heap 余量因此回到 1.5 KB 判据之上）。
+static StaticSemaphore_t can_hal_mutex_cb;
+static const osMutexAttr_t can_hal_mutex_attr = {
+    .name = "canHal",
+    .attr_bits = 0U,
+    .cb_mem = &can_hal_mutex_cb,
+    .cb_size = sizeof(can_hal_mutex_cb),
+};
 
 osMemoryPoolId_t can_rx_msg_MemPool;
 osMemoryPoolId_t can_tx_msg_MemPool;
@@ -515,14 +548,161 @@ static volatile uint8_t can_initialized = 0U;
 // usbrxTask 等待 cantxTask 的一小段 HAL 调用不会造成优先级反转。
 static void can_hal_lock(void)
 {
+    // ISR 里调用是编程错误；configASSERT 会关中断并等待 IWDG 复位。
+    configASSERT(__get_IPSR() == 0U);
     if (can_hal_mutex != NULL)
-        (void)osMutexAcquire(can_hal_mutex, osWaitForever);
+    {
+        if (osMutexAcquire(can_hal_mutex, osWaitForever) != osOK)
+            can_hal_lock_fail_count++;
+    }
 }
 
 static void can_hal_unlock(void)
 {
     if (can_hal_mutex != NULL)
         (void)osMutexRelease(can_hal_mutex);
+}
+
+// [Phase 24] TX 完成/取消记账（per-slot pending 台账）。TXBTO/TXBCF 是粘滞
+// 状态位：HAL 回调可能带着已经计过数的旧位。台账只记录“已提交且结果未
+// 记账”的槽位；回调/轮询用 `掩码 & 台账 pending` 取数，计数后清位，裸
+// 粘滞位不直接计数。所有台账/计数更新都在 BASEPRI 临界区内完成。
+static uint32_t can_mask_popcount(uint32_t mask)
+{
+    uint32_t count = 0U;
+
+    while (mask != 0U)
+    {
+        mask &= (mask - 1U);
+        count++;
+    }
+    return count;
+}
+
+static uint32_t can_tx_fifo_put_index(void)
+{
+    return (can_handle.Instance->TXFQS & FDCAN_TXFQS_TFQPI) >>
+           FDCAN_TXFQS_TFQPI_Pos;
+}
+
+// 调用者必须处于临界区。
+static void can_tx_account_counts_locked(uint32_t done_count,
+                                         uint32_t cancel_count)
+{
+    uint32_t accounted = done_count + cancel_count;
+
+    if (accounted == 0U)
+        return;
+
+    if (accounted > can_tx_frame_count)
+    {
+        // 记账多于一帧：说明状态位与提交记录不同步（不应发生）。仍然把
+        // 事件上报给主机，同时记录不变量错误供 HIL 检查。
+        can_tx_account_underflow_count += accounted - can_tx_frame_count;
+        can_tx_frame_count = 0U;
+    }
+    else
+    {
+        can_tx_frame_count -= accounted;
+    }
+
+    if (can_bulk_mode != 0U)
+    {
+        can_bulk_tx_done_total += done_count;
+        can_bulk_tx_drop_total += cancel_count;
+    }
+    else
+    {
+        can_tx_ack_pending += done_count;
+        can_tx_bel_pending += cancel_count;
+    }
+}
+
+// 调用者必须处于临界区。只对台账内仍 pending 的位取数并清位。
+static void can_tx_account_masks_locked(uint32_t done_mask,
+                                        uint32_t cancel_mask)
+{
+    uint32_t done = can_tx_ledger_take_done(&can_tx_ledger, done_mask);
+    uint32_t cancel = can_tx_ledger_take_cancel(&can_tx_ledger, cancel_mask);
+
+    can_tx_account_counts_locked(can_mask_popcount(done),
+                                 can_mask_popcount(cancel));
+}
+
+// 复用 put 槽位前结清它上一帧的结果。调用者持有 HAL 互斥并处于临界区；
+// FreeLevel > 0 时该槽位空闲、没有 pending 请求，粘滞位在 TXBAR 前稳定。
+static void can_tx_account_slot_locked(uint32_t slot_index)
+{
+    uint32_t bit = (1UL << slot_index);
+
+    can_tx_account_masks_locked(can_handle.Instance->TXBTO & bit,
+                                can_handle.Instance->TXBCF & bit);
+}
+
+// ISR 版本：完成/取消回调只对台账内仍 pending 的位记账。
+static void can_tx_account_isr(uint32_t done_mask, uint32_t cancel_mask)
+{
+    UBaseType_t isrm;
+
+    if ((bus_state != ON_BUS) || (can_handle.Instance == NULL))
+        return;
+
+    isrm = taskENTER_CRITICAL_FROM_ISR();
+    can_tx_account_masks_locked(done_mask, cancel_mask);
+    taskEXIT_CRITICAL_FROM_ISR(isrm);
+}
+
+// 任务上下文兜底：DAR=1 自动取消时 TCF 可能静默，50 ms 轮询 TXBCF；
+// 同时读 TXBTO，结清可能漏掉的中断。台账保证旧粘滞位不重复计数。
+static void can_tx_cancel_poll(void)
+{
+    if (bus_state != ON_BUS)
+        return;
+
+    can_hal_lock();
+    if (bus_state == ON_BUS)
+    {
+        taskENTER_CRITICAL();
+        can_tx_account_masks_locked(can_handle.Instance->TXBTO,
+                                    can_handle.Instance->TXBCF);
+        taskEXIT_CRITICAL();
+    }
+    can_hal_unlock();
+}
+
+static void can_tx_cancel_poll_tick(void)
+{
+    uint32_t now = HAL_GetTick();
+
+    if ((uint32_t)(now - can_tx_cancel_poll_ms) >= CAN_TX_CANCEL_POLL_MS)
+    {
+        can_tx_cancel_poll_ms = now;
+        can_tx_cancel_poll();
+    }
+}
+
+// can_disable：先用 TXBCR 取消硬件 TX 队列，有限等待 TXBRP 清空，再把
+// 完成/取消/仍挂起的槽位全部记账。调用者持有 HAL 互斥且已关闭 NVIC。
+static void can_tx_abort_and_account(void)
+{
+    uint32_t spin;
+    uint32_t stuck_count;
+
+    (void)HAL_FDCAN_AbortTxRequest(&can_handle, CAN_TX_ALL_SLOTS);
+
+    for (spin = 0U; spin < CAN_TX_ABORT_SPIN; spin++)
+    {
+        if ((can_handle.Instance->TXBRP & CAN_TX_ALL_SLOTS) == 0U)
+            break;
+    }
+
+    taskENTER_CRITICAL();
+    can_tx_account_masks_locked(can_handle.Instance->TXBTO,
+                                can_handle.Instance->TXBCF);
+    stuck_count = can_mask_popcount(
+        can_tx_ledger_take_all_cancel(&can_tx_ledger));
+    can_tx_account_counts_locked(0U, stuck_count);
+    taskEXIT_CRITICAL();
 }
 
 // Initialize CAN peripheral settings, but don't actually start the peripheral
@@ -558,7 +738,8 @@ int32_t can_init(void)
     // can_disable()/can_enable() 的 Stop/DeInit/Init 不能并发。usbrxTask
     // 优先级高于 cantxTask，可能在 HAL 调用中途抢占；suspend 无法撤销
     // 已进入 HAL 的调用，必须用互斥串行化（带优先级继承）。
-    can_hal_mutex = osMutexNew(NULL);
+    // [Phase 23] 使用静态控制块（attr.cb_mem），不占 heap。
+    can_hal_mutex = osMutexNew(&can_hal_mutex_attr);
 
     can_tx_msg_MemPool = osMemoryPoolNew(CAN_TX_POOL_BLOCKS,
                                          sizeof(can_tx_msg_t), NULL);
@@ -689,6 +870,14 @@ int32_t can_enable(void)
             goto enable_fail;
         hal_initialized = 1U;
 
+        // [Phase 23] ISR/临界区互斥的前提：FDCAN IRQ 优先级的数值必须
+        // >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY。这样
+        // taskENTER_CRITICAL() 的 BASEPRI 才能屏蔽 FDCAN ISR，且 ISR 内
+        // 调用 FreeRTOS 信号量 API 合法。MspInit 在 HAL_FDCAN_Init 内
+        // 设置 NVIC 优先级，因此断言放在这里。
+        configASSERT(NVIC_GetPriority(FDCAN1_IT0_IRQn) >=
+                     (uint32_t)configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY);
+
         // [Phase 2] 16 位硬件时间戳计数器：TCP=1，计数单位随标称位时间变化。
         // 回绕由 HAL_FDCAN_TimestampWraparoundCallback 计数扩展为 u32。
         // 这些配置必须在 HAL_FDCAN_Start() 之前、State == READY 时完成。
@@ -783,16 +972,16 @@ int32_t can_enable(void)
                 &can_handle, FDCAN_IT_TIMESTAMP_WRAPAROUND, 0) != HAL_OK)
             goto enable_fail;
 
-        if (HAL_FDCAN_Start(&can_handle) != HAL_OK)
-            goto enable_fail;
-
-        bus_state = ON_BUS;
-
-        if (ledrdyTaskHandle != NULL)
-            osThreadFlagsSet(ledrdyTaskHandle, LED_STATE_BLINK_200MS);
-
-        // [Phase 2] 每次开通道重置累计统计与批量计数
+        // [Phase 2] 每次开通道重置累计统计与批量计数。
+        // [Phase 23] 移到 HAL_FDCAN_Start() 之前：Start 之后 RX ISR 可能
+        // 立即入队，放在后面会丢掉会话最初几帧的统计。此时外设仍在 INIT，
+        // 不会有 RX/错误事件；HAL_Init 的 CCE 也已复位 TXBTO/TXBCF，且
+        // cantxTask 被 HAL 互斥挡在提交路径之外。
+        taskENTER_CRITICAL();
         can_tx_frame_count = 0;
+        can_tx_ledger_reset(&can_tx_ledger);
+        taskEXIT_CRITICAL();
+        can_tx_cancel_poll_ms = HAL_GetTick();
         can_tx_frames_total = 0;
         can_rx_frames_total = 0;
         can_rx_pool_drop_count = 0;
@@ -804,6 +993,15 @@ int32_t can_enable(void)
         can_bulk_tx_counters_reset();
         // [Phase 8] 新会话不继承上一次的 ASCII TX ACK。
         can_tx_ack_clear();
+
+        if (HAL_FDCAN_Start(&can_handle) != HAL_OK)
+            goto enable_fail;
+
+        bus_state = ON_BUS;
+
+        if (ledrdyTaskHandle != NULL)
+            osThreadFlagsSet(ledrdyTaskHandle, LED_STATE_BLINK_200MS);
+
         can_hal_unlock();
     }
 
@@ -883,6 +1081,11 @@ void can_disable(void)
     // [Phase 4] NVIC 已关闭，不会再有新的错误事件入队；丢弃未上报的事件。
     can_err_drain_queue();
 
+    // [Phase 24] 用 TXBCR 取消硬件 TX 队列并记账：一帧仍在 FIFO/发送中
+    // 时主机发了 'C'，不能让它跨到下一次 O。NVIC 已关闭，这里手动等待
+    // TXBRP 清空（有界自旋），再把完成/取消/仍挂起的槽位全部结清。
+    can_tx_abort_and_account();
+
     HAL_FDCAN_Stop(&can_handle);
     HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_RX_FIFO0_NEW_MESSAGE | FDCAN_IT_RX_FIFO0_MESSAGE_LOST);
     HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_DATA_PROTOCOL_ERROR | FDCAN_IT_ARB_PROTOCOL_ERROR | FDCAN_IT_ERROR_WARNING | FDCAN_IT_ERROR_PASSIVE | FDCAN_IT_BUS_OFF);
@@ -890,6 +1093,13 @@ void can_disable(void)
     HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_TX_ABORT_COMPLETE);
     HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_TIMESTAMP_WRAPAROUND);
     HAL_FDCAN_DeInit(&can_handle);
+
+    // [Phase 23/24] 外设已反初始化，清空台账；下一次 can_enable() 的
+    // HAL_Init 也会复位 TXBTO/TXBCF。
+    taskENTER_CRITICAL();
+    can_tx_frame_count = 0U;
+    can_tx_ledger_reset(&can_tx_ledger);
+    taskEXIT_CRITICAL();
 
     can_hal_unlock();
 
@@ -1024,14 +1234,21 @@ void can_get_bus_stats(slcan_bin_bus_stats_t *stats)
         FDCAN_ProtocolStatusTypeDef status = {0};
         FDCAN_ErrorCountersTypeDef counters = {0};
 
-        if (HAL_FDCAN_GetProtocolStatus(&can_handle, &status) == HAL_OK)
-            stats->bus_state = can_bus_state_from_status(&status);
-
-        if (HAL_FDCAN_GetErrorCounters(&can_handle, &counters) == HAL_OK)
+        // [Phase 23] 与 can_enable()/can_disable() 的 Init/Stop/DeInit
+        // 串行化；持锁后复查 bus_state，避免在反初始化过程中读寄存器。
+        can_hal_lock();
+        if (bus_state == ON_BUS)
         {
-            stats->tec = (uint8_t)counters.TxErrorCnt;
-            stats->rec = (uint8_t)counters.RxErrorCnt;
+            if (HAL_FDCAN_GetProtocolStatus(&can_handle, &status) == HAL_OK)
+                stats->bus_state = can_bus_state_from_status(&status);
+
+            if (HAL_FDCAN_GetErrorCounters(&can_handle, &counters) == HAL_OK)
+            {
+                stats->tec = (uint8_t)counters.TxErrorCnt;
+                stats->rec = (uint8_t)counters.RxErrorCnt;
+            }
         }
+        can_hal_unlock();
     }
 }
 
@@ -1594,10 +1811,11 @@ void cantxTask(void *argument)
         // [Phase 20] P2-06: 事件驱动任务也要有周期唤醒点。100 ms 超时既
         // 充当心跳，也让 StartDefaultTask 的心跳检查不会把空闲误判为卡死。
         watchdog_note(WD_TASK_CANTX);
-        if (osSemaphoreAcquire(can_tx_event_Semaphore, 100) == osOK)
-        {
-            can_tx_process_once();
-        }
+        // [Phase 23] 超时也执行一次：TXC/TCF/FIFO-empty 事件若因硅片行为
+        // 丢失，队列中的帧仍能在 100 ms 内继续排空（空队列时只做一次
+        // 非阻塞出队）。
+        (void)osSemaphoreAcquire(can_tx_event_Semaphore, 100);
+        can_tx_process_once();
     }
 }
 
@@ -1642,23 +1860,40 @@ void can_tx_process_once(void)
         HAL_FDCAN_GetProtocolStatus(&can_handle, &ProtocolStatus);
         if (HAL_FDCAN_GetTxFifoFreeLevel(&can_handle) > 0 && (ProtocolStatus.BusOff == 0))
         {
-            // [Phase 22] 在提交前记账并放入临界区：TXC ISR 可能在
-            // AddMessageToTxFifoQ 返回后立即完成（短帧），若先提交后 ++，
-            // ISR 会看到 0 而漏减。失败路径再回退这一笔。
+            // [Phase 24] 槽位台账：FreeLevel > 0 时 TXFQS.TFQPI 指向空闲
+            // 元素，其粘滞位在 TXBAR 前稳定。整个序列在同一临界区内：
+            // 先结清该槽位上一帧（若有）→ 预增诊断计数 → AddMessage →
+            // 用 HAL_FDCAN_GetLatestTxFifoQRequestBuffer() 取实际槽位并
+            // mark pending。FDCAN ISR 被屏蔽，新帧不会在 mark 之前被记账；
+            // TXBAR 之后的事件由回调/50 ms 轮询按台账计数。
+            uint32_t put_index;
+            uint32_t slot_mask;
+
             taskENTER_CRITICAL();
+            put_index = can_tx_fifo_put_index();
+            can_tx_account_slot_locked(put_index);
             can_tx_frame_count++;
-            taskEXIT_CRITICAL();
 
             // Transmit can frame
             status = HAL_FDCAN_AddMessageToTxFifoQ(&can_handle, &tx_msg->header, tx_msg->data);
+            if (status == HAL_OK)
+            {
+                slot_mask = HAL_FDCAN_GetLatestTxFifoQRequestBuffer(&can_handle);
+                if (slot_mask == 0U)
+                    slot_mask = (1UL << put_index); // 防御：HAL 成功时会写该字段
+                can_tx_ledger_mark(&can_tx_ledger, slot_mask);
+            }
+            else
+            {
+                if (can_tx_frame_count)
+                    can_tx_frame_count--;
+            }
+            taskEXIT_CRITICAL();
+
             // This drops the packet if it fails (no retry). Failure is unlikely
             // since we check if there is a TX mailbox free.
             if (status != HAL_OK)
             {
-                taskENTER_CRITICAL();
-                if (can_tx_frame_count)
-                    can_tx_frame_count--;
-                taskEXIT_CRITICAL();
                 can_hal_unlock();
                 osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
                 can_note_tx_drop(); // [Phase 2] 批量 0x82 统计
@@ -1874,6 +2109,10 @@ void can_rx_process(void)
         // （安全模式下 CAN 任务被 release，不参与监督）。
         watchdog_note(WD_TASK_CANRX);
 
+        // [Phase 24] 50 ms tick：DAR=1 自动取消时 TCF 可能不触发，定时
+        // 轮询 TXBCF（同时读 TXBTO 兜底），按台账只记仍 pending 的槽位。
+        can_tx_cancel_poll_tick();
+
         // [Phase 8] TXC ISR 只累积 '\r'；这里一次性交给 USB TX 队列，
         // 把“每帧一次 pool alloc + 队列操作”合并成“每次唤醒一次”。
         can_tx_ack_flush();
@@ -1907,6 +2146,8 @@ void can_rx_process(void)
 
             // [Phase 8] 持续 RX 时内层循环可能长时间不返回顶层；在这里
             // 也冲刷 TX 完成 ACK，避免高负载下 ACK 被 RX 流饿死。
+            // [Phase 24] 同时执行 50 ms gated 的 TXBCF 台账轮询。
+            can_tx_cancel_poll_tick();
             can_tx_ack_flush();
 
             // [Phase 3] 自动波特率扫描期间只计数，不向主机上报候选速率的帧。
@@ -2117,6 +2358,10 @@ void HAL_FDCAN_ErrorCallback(FDCAN_HandleTypeDef *hfdcan)
     if (error_code == 0U)
         return;
 
+    // [Phase 24] 错误中断里按台账结清 TXBCF：DAR=1 自动取消在 TCF 静默时
+    // 只能从这里/50 ms 轮询捕获。台账保证与 TXC/TCF 回调不重复计数。
+    can_tx_account_isr(0U, can_handle.Instance->TXBCF);
+
     (void)HAL_FDCAN_GetProtocolStatus(hfdcan, &status);
     (void)HAL_FDCAN_GetErrorCounters(hfdcan, &counters);
     bus_state = can_bus_state_from_status(&status);
@@ -2130,10 +2375,8 @@ void HAL_FDCAN_ErrorCallback(FDCAN_HandleTypeDef *hfdcan)
         can_err_count_event(event);
         can_err_push_isr(event, bus_state, tec, rec);
 
-        // [Phase 22] TX 记账不再在这里做：DAR=1 下的取消统一由
-        // HAL_FDCAN_TxBufferAbortCallback() 处理（HAL 先调取消回调再调
-        // 本回调），避免同一帧被 BEL/dropped 计两次；DAR=0 时错误会自动
-        // 重传，成功完成由 TXC 回调记 ACK。
+        // [Phase 23] 错误中断已在函数入口调用 can_tx_account_isr() 捕获
+        // TXBCF/TXBTO（覆盖 TCF 静默的 DAR=1 取消）；这里只做错误分类。
     }
 
     if ((error_code & ~proto_mask) != 0U)
@@ -2149,44 +2392,15 @@ void HAL_FDCAN_ErrorCallback(FDCAN_HandleTypeDef *hfdcan)
     hfdcan->ErrorCode = 0;
 }
 
-// [Phase 22] DAR=1 下仲裁失败或传输错误会取消已提交的 TX 请求。HAL IRQ
-// 先处理 TXBC（本回调）再处理 ErrorCallback，因此 ACK/BEL 与 dropped 统一
-// 在这里记账，ErrorCallback 不再重复递减。
+// [Phase 24] TX 取消完成（TCF）中断：只对台账内仍 pending 的槽位记账。
+// DAR=1 的自动取消在某些 M_CAN 实现上只置 TXBCF、不置 IR.TCF；ErrorCallback
+// 与 canrxTask 的 50 ms 轮询也调用同一台账函数，因此 TCF 静默不会漏记。
 void HAL_FDCAN_TxBufferAbortCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t BufferIndexes)
 {
-    uint32_t bel_count = 0U;
-
     (void)hfdcan;
 
-    while (BufferIndexes != 0U)
-    {
-        if ((BufferIndexes & 1U) != 0U)
-        {
-            if (can_tx_frame_count)
-            {
-                can_tx_frame_count--;
-                if (can_bulk_mode)
-                {
-                    can_note_tx_drop();
-                }
-                else
-                {
-                    bel_count++;
-                }
-            }
-        }
-        BufferIndexes >>= 1U;
-    }
+    can_tx_account_isr(0U, BufferIndexes);
 
-    if (bel_count != 0U)
-    {
-        UBaseType_t isrm = taskENTER_CRITICAL_FROM_ISR();
-        can_tx_bel_pending += bel_count;
-        taskEXIT_CRITICAL_FROM_ISR(isrm);
-    }
-
-    // 取消事件同样要让 canrxTask 发送 BEL/刷新 0x82，并让 cantxTask 继续
-    // 填充因取消而空出的 TX 缓冲位置。
     if (can_rx_event_Semaphore != NULL)
         osSemaphoreRelease(can_rx_event_Semaphore);
     if (can_tx_event_Semaphore != NULL)
@@ -2195,47 +2409,17 @@ void HAL_FDCAN_TxBufferAbortCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t Buffe
 
 void HAL_FDCAN_TxBufferCompleteCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t BufferIndexes)
 {
-    uint32_t ack_count = 0U;
+    (void)hfdcan;
 
-    // [FIX-P1-TXACK] BufferIndexes 是 TX 缓冲区位掩码，每一位代表一帧发送完成。
-    // 原实现无论完成几帧都只回一个 '\r'、计数只减 1，批量发送时 ACK 数会少于帧数。
-    while (BufferIndexes != 0U)
-    {
-        if ((BufferIndexes & 1U) != 0U)
-        {
-            if (can_tx_frame_count)
-            {
-                can_tx_frame_count--;
-            }
-            if (can_bulk_mode)
-            {
-                // [Phase 2] 批量模式不逐帧发 ASCII '\r'，累计后由
-                // canrxTask 以 0x82 记录汇总上报（≤50 ms 延迟）。
-                can_bulk_tx_done_total++;
-            }
-            else
-            {
-                // [Phase 14] ISR 只累计待发 CR 数，不再触碰 USB 消息池/队列。
-                // 一次回调按位累加后统一进临界区，与逐位 ++ 语义相同。
-                ack_count++;
-            }
-        }
-        BufferIndexes >>= 1U;
-    }
+    // [Phase 24] 不按裸掩码逐位回 ACK：TXBTO 是粘滞位，回调可能带旧位。
+    // 台账只放行已提交且未记账的槽位，计数后清位。
+    can_tx_account_isr(BufferIndexes, 0U);
 
-    if (ack_count != 0U)
-    {
-        UBaseType_t isrm = taskENTER_CRITICAL_FROM_ISR();
-        can_tx_ack_pending += ack_count;
-        taskEXIT_CRITICAL_FROM_ISR(isrm);
-    }
-
-    // [Phase 14] 唤醒 canrxTask 发送 ACK/BEL；批量模式下用于 0x82 汇总。
     if (can_rx_event_Semaphore != NULL)
         osSemaphoreRelease(can_rx_event_Semaphore);
 
-    // [FIX-P1-TXEVENT] TX 完成意味着 FIFO 空出了位置，唤醒 cantxTask 继续
-    // 发送上一轮因 FIFO 满而 requeue 的消息。二值信号量会自动合并多次释放。
+    // TX 完成意味着 FIFO 空出了位置，唤醒 cantxTask 继续发送上一轮因
+    // FIFO 满而 requeue 的消息。二值信号量会自动合并多次释放。
     if (can_tx_event_Semaphore != NULL)
         osSemaphoreRelease(can_tx_event_Semaphore);
 }
@@ -2245,6 +2429,11 @@ void HAL_FDCAN_TxBufferCompleteCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t Bu
 void HAL_FDCAN_TxFifoEmptyCallback(FDCAN_HandleTypeDef *hfdcan)
 {
     (void)hfdcan;
+
+    // [Phase 24] FIFO 变空通常意味着所有请求都有了结果；按台账结清
+    // 完成/取消位，覆盖 TCF 静默或 TXC 锁存丢失的残留。
+    can_tx_account_isr(can_handle.Instance->TXBTO,
+                       can_handle.Instance->TXBCF);
 
     if (can_tx_event_Semaphore != NULL)
         osSemaphoreRelease(can_tx_event_Semaphore);
@@ -2275,6 +2464,8 @@ uint32_t can_err_form_count_mon;
 uint32_t can_err_bit_count_mon;
 uint32_t can_err_other_count_mon;
 uint32_t can_bus_off_count_mon;
+// [Phase 23] TX 记账不变量错误（正常恒为 0）。
+uint32_t can_tx_account_underflow_count_mon;
 
 void can_task_monitor(void)
 {
@@ -2303,4 +2494,5 @@ void can_task_monitor(void)
     can_err_bit_count_mon = can_err_bit_count;
     can_err_other_count_mon = can_err_other_count;
     can_bus_off_count_mon = can_bus_off_count;
+    can_tx_account_underflow_count_mon = can_tx_account_underflow_count;
 }

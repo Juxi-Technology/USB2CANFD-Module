@@ -38,6 +38,13 @@ jobs:
             tests/host/slcan_overflow_test.c firmware/Source/App/slcan_bin.c
           /tmp/slcan_overflow_test
 
+          clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+            -I firmware/Source/Bsp \
+            -o /tmp/can_tx_account_test \
+            tests/host/can_tx_account_test.c \
+            firmware/Source/Bsp/can_tx_account.c
+          /tmp/can_tx_account_test
+
       - name: ASCII command parser (compat and product identities)
         run: |
           for identity in 0 1; do

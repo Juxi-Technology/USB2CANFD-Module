@@ -13,8 +13,9 @@
 完整对应源码：本仓库（firmware/ 及配套 tests/、tools/、docs/06–09、构建说明）。
 仓库根 LICENSE 为 GPL-3.0 全文副本。
 
-本文件是修改声明（GPL-3.0 §5(a)）。所有修改日期均为 2026-11-06。
-代码注释使用 [FIX-*]（Phase 0 修复）与 [Phase N]（Phase 1–21 功能/审计）标注。
+本文件是修改声明（GPL-3.0 §5(a)）。Phase 0–19 的修改日期为 2026-11-06；
+Phase 20–22 为 2026-11-07；Phase 23–24 为 2026-11-08。
+代码注释使用 [FIX-*]（Phase 0 修复）与 [Phase N]（Phase 1–24 功能/审计）标注。
 
 修改列表（按阶段）
 --------------------------------
@@ -356,6 +357,64 @@ Phase 22（全盘复核修复：CAN RX DLC、TX 会话/HAL 竞态、诊断可用
 22.6. tests/host：新增经典 DLC 9..15、无 CAN TX 池时的 V/E/配置命令、
       H1 长度 0、H1 半帧超时、慢速 ASCII 行等回归；修正增强帧测试向量
       （0x81 → 0xF4 = 0x80 + 't'）。
+
+Phase 23（第二轮全盘复核修复：TX 记账、复位环、解析器超时与静态互斥，2026-11-08）
+23.1. 新增 Source/Bsp/can_tx_account.c/.h：TXBTO/TXBCF 粘滞状态位的
+      per-buffer seen 差分纯逻辑（无 HAL/RTOS），供 host 测试复用。
+23.2. Source/Bsp/can.c：TX 完成/取消记账以 FDCAN ISR 为主（TXC/TCF/
+      错误/FIFO-empty 回调读取 TXBTO/TXBCF，用 per-buffer seen 位图只记
+      新增位）；can_tx_process_once 在确认 FIFO 有空位后读取 TXFQS.TFQPI
+      （空闲元素、粘滞位稳定），先差分记账（含上一帧）、再清 seen、
+      最后写 TXBAR；canrxTask 每轮/每帧轮询 + 50 ms 超时兜底；cantxTask
+      100 ms 超时也执行一次排空；新增 can_tx_account_underflow_count
+      诊断；统计/记账清零移到 HAL_FDCAN_Start() 之前；can_get_bus_stats
+      持 HAL 互斥；can_bulk_proto volatile；can_hal_lock 增加 IPSR 断言
+      与失败计数。
+23.3. Source/Bsp/can.c：FDCAN HAL 互斥改为 CMSIS 静态控制块
+      （osMutexNew(&attr)，cb_mem/StaticSemaphore_t），不再从 FreeRTOS
+      heap 分配 88 B，heap 余量回到约 1552 B。
+23.4. Source/Core/Src/main.c、Source/Bsp/watchdog.c/.h：新增诊断停车
+      system_park_forever() 与 watchdog_park_feed()；RESET_LOOP_THRESHOLD=3，
+      Error_Handler 与栈溢出钩子在连续第 4 次软复位时停车（喂 IWDG、
+      LED 慢闪、中断关闭），不再无界重启；栈溢出钩子补记 soft streak。
+23.5. Source/Bsp/device_info.c：60 s 后 iwdg_streak 与 soft_streak 独立
+      清零（旧实现因 iwdg_streak==0 提前返回，soft streak 清零不可达）。
+23.6. Source/USB_Device/App/usbd_cdc_if.c：PARSE_SLCAN/PARSE_DISCARD
+      增加 1 s 行空闲超时；H1 100 ms 计时改为每字节刷新；USB 会话复位
+      自动回 H0；CDC_Receive_FS 入队失败归还 RX 池块并置
+      ERR_FULLBUF_USBRX。
+23.7. Source/App/slcan.c/.h：新增 slcan_reset_enhance_mode()；slcan_init
+      显式回到 H0。
+23.8. Source/App/error.c：error_assert() 的 err_reg/时间戳读-改-写改为
+      PRIMASK 临界区，ISR/任务并发不丢诊断位。
+23.9. tests/host、tests/README、.github/workflows/ci.yml：新增
+      can_tx_account_test（粘滞位差分）；slcan_overflow_test 增加残缺行/
+      DISCARD 1 s 超时、慢速 H1、H1 间隙用例并修正非法 H1 长度向量；
+      CI 编译运行新测试。docs/06/08/09/10/12/13、README、firmware/README
+      同步 Phase 22–23 行为与目标构建数字。
+
+Phase 24（提高模块稳定性：槽位台账、TXBCR 会话取消与 HIL 准备，2026-11-08）
+24.1. Source/Bsp/can_tx_account.c/.h：TX 记账从 Phase 23 的 per-buffer
+      seen 位图改为 per-slot pending 台账：
+      can_tx_ledger_mark()/take_done()/take_cancel()/take_all_cancel()。
+      只有台账内仍 pending 的槽位参与计数，计数后清位；旧的 TXBTO/TXBCF
+      粘滞位被台账过滤，裸位掩码不再直接计数。纯逻辑，host 测试覆盖。
+24.2. Source/Bsp/can.c：提交路径在 HAL 互斥 + 临界区内读 TFQPI、先结清
+      该槽位上一帧，AddMessage 成功后用
+      HAL_FDCAN_GetLatestTxFifoQRequestBuffer() 取实际槽位并 mark；
+      TXC/TCF/Error/TX FIFO-empty 回调只对“回调掩码 & 台账 pending”记账
+      并清位。
+24.3. Source/Bsp/can.c：canrxTask 每 50 ms 轮询 TXBCF（同时读 TXBTO）
+      经台账记账，覆盖 DAR=1 自动取消时 TCF 可能不触发的缺陷；
+      can_disable() 关闭 NVIC 后用 HAL_FDCAN_AbortTxRequest()（TXBCR）
+      取消硬件 TX 队列，有限自旋等待 TXBRP 清空，按完成/取消/仍挂起
+      三态记账后再 Stop/DeInit，防止旧帧跨 C→O 会话发送。
+24.4. tests/host/can_tx_account_test.c、tests/README：台账语义回归与
+      Phase 24 上板 HIL 清单（heap_min、稀疏发送 ACK 数、TCF 行为、
+      C→O、慢速输入、连续软复位/停车）。
+24.5. 说明：Phase 23 的 23.2 seen 位图记账由 24.1–24.3 取代；
+      device_info soft_streak 清零、诊断停车、解析器行超时沿用 Phase 23
+      实现（本阶段补充验证与 HIL 判据）。
 
 第三方组件
 ----------

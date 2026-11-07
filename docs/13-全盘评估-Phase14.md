@@ -1635,12 +1635,18 @@ newlib 帧由同一 Docker `arm-none-eabi-gcc 10.3.1` 的 `libc_nano.a`
 
 见 `docs/10 §6` 第 34–39 项：任务创建失败降级、持续高负载 RX 不
 误复位、连续 3 次 IWDG 复位进入安全模式、60 s 后 streak 清零、
-Debug freeze 开关、CAN 初始化失败门禁。
+Debug freeze 开关、CAN 初始化失败门禁。Phase 23 追加：连续 3 次软复位
+后安全模式、第 4 次启动失败进入诊断停车（IWDG 被喂、LED 慢闪、不复位）、
+栈溢出钩子的 streak 累计、以及两条 streak 独立 60 s 清零。
 
 ### 15.8 残余风险
 
-- **软件复位循环未保护**：streak 只统计 IWDG 复位；持续的
-  `Error_Handler()` 软复位链不会被安全模式拦截。`[KNOWN]`
+- **软件复位循环保护（Phase 22/23）**：`Error_Handler()` 的连续软复位
+  计入 `soft_streak`（`.noinit` magic `"JXSF"`）；达到 3 次后 `main()`
+  进入安全模式，第 4 次仍在启动早期失败时改为**诊断停车**（喂 IWDG +
+  LED 慢闪，中断关闭），不再无界复位。栈溢出钩子也计入 `soft_streak`。
+  代价：持续性时钟/默认任务创建失败不会自愈，需要断电或调试器介入。
+  `[KNOWN，待 HIL]`
 - **安全模式只监督默认任务**：若卡死的是 USB 任务，USB 诊断可能
   不可用且不会复位，需要断电重启；若卡死的是默认任务，仍会复位。
   这是稳定性优先的取舍。`[INFERRED，中]`
