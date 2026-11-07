@@ -200,6 +200,11 @@ typedef enum {
 } ParseState;
 
 static ParseState usbrx_parse_state = PARSE_IDLE;
+/* [Phase 22] 半帧空闲计时：孤立的 0x55 等 50 ms，H1 半帧等 100 ms。
+ * PARSE_SLCAN/PARSE_DISCARD 不设空闲超时：慢速逐字节输入（>10 ms/键）
+ * 必须能拼成完整命令，超长行也必须一直丢弃到 CR。 */
+static uint32_t usbrx_magic_ms = 0U;
+static uint32_t usbrx_raw_ms = 0U;
 /* USER CODE END PV */
 
 /** @addtogroup STM32_USB_OTG_DEVICE_LIBRARY
@@ -1559,6 +1564,7 @@ void usbrxTask(void *argument)
           // 才切换到批量模式，其它情况仍按原 ASCII 路径处理。
           else if (slcan_is_enhance_mode() && (byte == SLCAN_BIN_MAGIC))
           {
+            usbrx_magic_ms = HAL_GetTick();
             usbrx_parse_state = PARSE_BULK_MAGIC;
           }
           else
@@ -1566,7 +1572,10 @@ void usbrxTask(void *argument)
             if (byte > SLCAN_EH_START)
             {
               if(slcan_is_enhance_mode())
+              {
+                usbrx_raw_ms = HAL_GetTick();
                 usbrx_parse_state = PARSE_RAW_LENGTH;
+              }
             }
             else
             {
@@ -1684,7 +1693,9 @@ void usbrxTask(void *argument)
           // 会回绕成 0/1，使 PARSE_RAW 无边界地持续写入 data[]。
           // 合法总长 = 1 字节头 + 1 字节长度 + payload：下界为 2，上界为 SLCAN_MTU-1。
           raw_length = (uint16_t)byte + 2U;
-          if (raw_length > (SLCAN_MTU - 1))
+          // [Phase 22] 长度 0 会让 PARSE_RAW 永不完成（raw_length == 2，
+          // 写完长度字节后 data_index 已是 2），后续命令会被静默吞掉。
+          if ((byte == 0U) || (raw_length > (SLCAN_MTU - 1)))
           {
             usbrx_parse_state = PARSE_IDLE;
           }
@@ -1765,9 +1776,24 @@ void usbrxTask(void *argument)
           bulk_send_error_proto(SLCAN_BIN_ERRC_SYNC, SLCAN_BIN_PROTO_V2);
         }
       }
-      else
+      else if (usbrx_parse_state == PARSE_BULK_MAGIC)
       {
-        usbrx_parse_state = PARSE_IDLE;
+        // [Phase 22] 孤立的 0x55：50 ms 内没有 0x00 则丢弃，避免把下一
+        // 条命令的首字节当成 magic 的第二字节。
+        if ((HAL_GetTick() - usbrx_magic_ms) >= SLCAN_BULK_ENTER_TIMEOUT_MS)
+        {
+          usbrx_parse_state = PARSE_IDLE;
+        }
+      }
+      else if ((usbrx_parse_state == PARSE_RAW_LENGTH) ||
+               (usbrx_parse_state == PARSE_RAW))
+      {
+        // [Phase 22] H1 半帧 100 ms 未完成则丢弃；行组装（PARSE_SLCAN/
+        // PARSE_DISCARD）不设空闲超时，慢速逐字节输入仍可完成命令。
+        if ((HAL_GetTick() - usbrx_raw_ms) >= SLCAN_BULK_TIMEOUT_MS)
+        {
+          usbrx_parse_state = PARSE_IDLE;
+        }
       }
     }
 

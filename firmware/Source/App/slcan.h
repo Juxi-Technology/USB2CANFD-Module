@@ -67,6 +67,16 @@ int32_t slcan_eh_parse_str(uint8_t *buf);
 
 int8_t hal_dlc_code_to_bytes(uint32_t hal_dlc_code);
 
+/*
+ * [Phase 22] Normalize a received frame's DLC code for protocol encoding.
+ *
+ * ISO 11898-1: classic CAN DLC codes 9..15 mean 8 data bytes. The HAL copies
+ * DLCtoBytes[DataLength] bytes from message RAM regardless of FDFormat, so a
+ * classic frame with a reserved DLC code would otherwise report 12..64 bytes
+ * of stale Message RAM content. FD frames are returned unchanged.
+ */
+uint32_t slcan_normalize_rx_dlc(uint32_t fdf, uint32_t dlc);
+
 // [Phase 8] ASCII 十六进制转换表（const -> Flash）。正常只在 slcan.c 内部
 // 使用；声明为 extern 是为了让 host 侧基准和回归测试验证同一份实现。
 #define SLCAN_HEX_INVALID 0xFFU

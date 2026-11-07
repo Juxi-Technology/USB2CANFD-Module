@@ -43,6 +43,17 @@ uint32_t device_info_iwdg_reset_streak(void);
 void device_info_boot_guard_tick(void);
 
 /*
+ * [Phase 22] 连续软件复位（Error_Handler）计数，独立 .noinit 记录：
+ *   - Error_Handler() 在 NVIC_SystemReset() 前调用 device_info_note_soft_reset()。
+ *   - device_info_init() 在本次不是软件复位或魔数失效时清零；本次是软件
+ *     复位则保留（含其它来源的 NVIC_SystemReset，魔数有效时）。
+ *   - main() 与 IWDG streak 一样在 >= 3 时进入安全模式。
+ *   - 正常运行 60 s 后由 device_info_boot_guard_tick() 清零。
+ */
+void device_info_note_soft_reset(void);
+uint32_t device_info_soft_reset_streak(void);
+
+/*
  * 填充 0x8A 设备信息。只在调度器启动后、任务上下文调用
  * （内部调用 osThreadGetStackSpace/xPortGetFreeHeapSize）。
  */

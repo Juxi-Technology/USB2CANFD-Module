@@ -74,8 +74,9 @@
   * @{
   */
 
-/** USB Device initialization function. */
-void MX_USB_Device_Init(void);
+/** USB Device initialization function. [Phase 22] Returns 0 on success,
+ *  -1 on failure so the caller can degrade instead of resetting. */
+int32_t MX_USB_Device_Init(void);
 
 /*
  * -- Insert functions declaration here --

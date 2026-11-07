@@ -26,6 +26,8 @@ uint8_t stub_usb_bytes[STUB_USB_BUF_SIZE];
 size_t stub_usb_len;
 /* [Phase 20] reason passed to the most recent cdc_transmit_ex(). */
 int stub_cdc_last_reason = -1;
+/* [Phase 22] Force osMemoryPoolAlloc() to fail (CAN TX pool exhausted). */
+int stub_alloc_fail;
 
 enum can_bus_state stub_bus_state = ON_BUS;
 
@@ -60,6 +62,7 @@ void stub_reset(void)
     memset(stub_usb_bytes, 0, sizeof(stub_usb_bytes));
     stub_usb_len = 0;
     stub_cdc_last_reason = -1;
+    stub_alloc_fail = 0;
     stub_bus_state = ON_BUS;
     stub_can_enable_calls = 0;
     stub_can_disable_calls = 0;
@@ -93,6 +96,11 @@ void *osMemoryPoolAlloc(osMemoryPoolId_t mp_id, uint32_t timeout)
 {
     (void)mp_id;
     (void)timeout;
+
+    /* [Phase 22] Simulate an exhausted CAN TX pool / failed can_init(). */
+    if (stub_alloc_fail)
+        return NULL;
+
     return calloc(1U, sizeof(can_tx_msg_t));
 }
 

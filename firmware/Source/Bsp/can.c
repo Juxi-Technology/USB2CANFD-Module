@@ -27,7 +27,9 @@ uint16_t can_std_filter_mask = 0;
 uint32_t can_ext_filter_id = 0;
 uint32_t can_ext_filter_mask = 0;
 
-uint32_t can_tx_frame_count = 0;
+// [Phase 22] 任务侧 ++（临界区）/ TXC 与取消 ISR 侧 --。shared between
+// task and ISR contexts, so keep it volatile and protect the task-side RMW.
+volatile uint32_t can_tx_frame_count = 0;
 
 // [FIX-P1-RXDROP] RX 丢帧计数：池耗尽 / 软件队列满 / 硬件 FIFO 溢出
 volatile uint32_t can_rx_pool_drop_count = 0;
@@ -469,6 +471,8 @@ QueueHandle_t can_rx_Queue;
 // [FIX-P1-TXEVENT] TX 事件二值信号量：can_tx() 入队成功、TX 完成、TX FIFO 空
 // 三个事件源都会释放它，cantxTask 被唤醒后只做一轮“取队列 -> 填 FIFO”。
 osSemaphoreId_t can_tx_event_Semaphore;
+// [Phase 22] FDCAN HAL 调用互斥（见 can_init() 与 can_disable()）。
+osMutexId_t can_hal_mutex;
 
 osMemoryPoolId_t can_rx_msg_MemPool;
 osMemoryPoolId_t can_tx_msg_MemPool;
@@ -500,11 +504,26 @@ void canrxTask(void *argument);
 #define CAN_INIT_ERR_RX_TASK (1UL << 7)
 #define CAN_INIT_ERR_HAL_ENABLE (1UL << 8)
 #define CAN_INIT_ERR_RX_EVENT (1UL << 9)
+#define CAN_INIT_ERR_HAL_MUTEX (1UL << 10)
 static volatile uint32_t can_init_errors = 0;
 // [Phase 21] can_init() 成功的门禁。初始化失败（队列/池/任务任一创建
 // 失败）后 can_enable()/can_tx() 必须拒绝：否则 'O' 仍会打开 HAL 并把
 // bus_state 置 ON_BUS，随后 TX 路径会解引用 NULL 队列/池。
 static volatile uint8_t can_initialized = 0U;
+
+// [Phase 22] 串行化 FDCAN HAL 调用。仅任务上下文调用；互斥带优先级继承，
+// usbrxTask 等待 cantxTask 的一小段 HAL 调用不会造成优先级反转。
+static void can_hal_lock(void)
+{
+    if (can_hal_mutex != NULL)
+        (void)osMutexAcquire(can_hal_mutex, osWaitForever);
+}
+
+static void can_hal_unlock(void)
+{
+    if (can_hal_mutex != NULL)
+        (void)osMutexRelease(can_hal_mutex);
+}
 
 // Initialize CAN peripheral settings, but don't actually start the peripheral
 int32_t can_init(void)
@@ -535,6 +554,11 @@ int32_t can_init(void)
     can_tx_event_Semaphore = osSemaphoreNew(1U, 0U, NULL);
     // [Phase 8] canrxTask 事件唤醒；canrxTask 创建前必须存在。
     can_rx_event_Semaphore = osSemaphoreNew(1U, 0U, NULL);
+    // [Phase 22] HAL 调用互斥：cantxTask 的 AddMessageToTxFifoQ 与
+    // can_disable()/can_enable() 的 Stop/DeInit/Init 不能并发。usbrxTask
+    // 优先级高于 cantxTask，可能在 HAL 调用中途抢占；suspend 无法撤销
+    // 已进入 HAL 的调用，必须用互斥串行化（带优先级继承）。
+    can_hal_mutex = osMutexNew(NULL);
 
     can_tx_msg_MemPool = osMemoryPoolNew(CAN_TX_POOL_BLOCKS,
                                          sizeof(can_tx_msg_t), NULL);
@@ -551,6 +575,8 @@ int32_t can_init(void)
         errors |= CAN_INIT_ERR_TX_SEM;
     if (can_rx_event_Semaphore == NULL)
         errors |= CAN_INIT_ERR_RX_EVENT;
+    if (can_hal_mutex == NULL)
+        errors |= CAN_INIT_ERR_HAL_MUTEX;
     if (can_tx_msg_MemPool == NULL)
         errors |= CAN_INIT_ERR_TX_POOL;
     if (can_rx_msg_MemPool == NULL)
@@ -630,6 +656,10 @@ int32_t can_enable(void)
         // 带进本次统计；外设启动后再清零会丢掉最早发生的错误。
         can_err_reset_counts();
         can_err_drain_queue();
+
+        // [Phase 22] 与 cantxTask 的 AddMessageToTxFifoQ 串行化；OFF_BUS
+        // 保证任何已出队的旧帧都不会在重开通道后进入新会话。
+        can_hal_lock();
 
         can_handle.Init.ClockDivider = FDCAN_CLOCK_DIV1; // 60Mhz
         can_handle.Init.FrameFormat = FDCAN_FRAME_FD_BRS;
@@ -734,6 +764,15 @@ int32_t can_enable(void)
                     FDCAN_TX_BUFFER2) != HAL_OK)
             goto enable_fail;
 
+        // [Phase 22] 默认 DAR=1：仲裁失败/错误后请求会被取消而不重传。
+        // 使能取消完成通知，让主机收到 BEL 并让 0x82 dropped / 计数保持
+        // 一致（回调见 HAL_FDCAN_TxBufferAbortCallback）。
+        if (HAL_FDCAN_ActivateNotification(
+                &can_handle, FDCAN_IT_TX_ABORT_COMPLETE,
+                FDCAN_TX_BUFFER0 | FDCAN_TX_BUFFER1 |
+                    FDCAN_TX_BUFFER2) != HAL_OK)
+            goto enable_fail;
+
         if (HAL_FDCAN_ActivateNotification(&can_handle,
                                            FDCAN_IT_TX_FIFO_EMPTY,
                                            0) != HAL_OK)
@@ -765,6 +804,7 @@ int32_t can_enable(void)
         can_bulk_tx_counters_reset();
         // [Phase 8] 新会话不继承上一次的 ASCII TX ACK。
         can_tx_ack_clear();
+        can_hal_unlock();
     }
 
     return 0;
@@ -775,28 +815,13 @@ enable_fail:
     bus_state = OFF_BUS;
     if (hal_initialized != 0U)
         (void)HAL_FDCAN_DeInit(&can_handle);
+    can_hal_unlock();
     return -1;
 }
 
-// [Phase 3] 暂停/恢复 TX 任务；调用者必须保证不在 cantxTask 自身上调用。
-static int can_pause_tx_task(void)
-{
-    if (cantxTaskHandle == NULL)
-        return 0;
-    if (osThreadGetId() == cantxTaskHandle)
-        return 0;
-    if (osThreadSuspend(cantxTaskHandle) != osOK)
-        return 0;
-    return 1;
-}
-
-static void can_resume_tx_task(int paused)
-{
-    if (paused)
-        (void)osThreadResume(cantxTaskHandle);
-}
-
-// 清空 TX 软件队列并释放消息块。必须在 cantxTask 暂停后调用。
+// 清空 TX 软件队列并释放消息块。[Phase 22] 不再暂停 cantxTask：
+// OFF_BUS 下它只会丢弃已出队的帧，与本次 drain 并发安全（每条消息只会
+// 被一个消费者取到）。
 static void can_drain_tx_queue(void)
 {
     can_tx_msg_t *tx_msg;
@@ -832,23 +857,23 @@ static void can_drain_rx_queue(void)
 // Disable the CAN peripheral and go off-bus
 void can_disable(void)
 {
-    int tx_paused;
     uint8_t saved_suppress;
 
     if (bus_state != ON_BUS)
         return;
 
     // [Phase 3] 先置 OFF_BUS：此后 RX ISR 只把帧读走丢弃，不再入队；
-    // 也避免 can_disable() 与 ISR 竞争软件队列。
+    // cantxTask 出队后也会丢弃，不会再把帧提交给 FDCAN。
     bus_state = OFF_BUS;
 
     // [Phase 3] 消息池只在 can_init() 创建一次，这里不再 delete/new。
-    // 旧实现会在运行时重建池，若 cantxTask / RX ISR 仍持有旧池指针就会
-    // 释放到错误的池。现在：暂停 TX 任务 -> 停止/反初始化外设 -> 清空
-    // TX/RX 队列 -> 恢复任务。canrxTask 不暂停，但队列的并发消费是安全的。
+    // [Phase 22] 不再 suspend cantxTask：usbrxTask（优先级更高）可在它的
+    // HAL 调用中途抢占，suspend 无法撤销已进入 HAL 的调用。改用 HAL 互斥，
+    // 等调用完成后才 Stop/DeInit；OFF_BUS 保证旧帧不会进入新会话。
     saved_suppress = can_rx_suppress;
     can_rx_suppress = 1U;
-    tx_paused = can_pause_tx_task();
+
+    can_hal_lock();
 
     // 关中断线后再 DeInit，避免 FDCAN ISR 与外设反初始化并发访问寄存器。
     // HAL_FDCAN_MspInit() 会在下一次 can_enable() 时重新使能。
@@ -862,8 +887,11 @@ void can_disable(void)
     HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_RX_FIFO0_NEW_MESSAGE | FDCAN_IT_RX_FIFO0_MESSAGE_LOST);
     HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_DATA_PROTOCOL_ERROR | FDCAN_IT_ARB_PROTOCOL_ERROR | FDCAN_IT_ERROR_WARNING | FDCAN_IT_ERROR_PASSIVE | FDCAN_IT_BUS_OFF);
     HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_TX_COMPLETE);
+    HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_TX_ABORT_COMPLETE);
     HAL_FDCAN_DeactivateNotification(&can_handle, FDCAN_IT_TIMESTAMP_WRAPAROUND);
     HAL_FDCAN_DeInit(&can_handle);
+
+    can_hal_unlock();
 
     // [Phase 2] 关闭通道：退出批量模式并复位累积状态，避免下一次
     // 开通道时把旧的完成/丢帧计数或半截时间戳 epoch 带进来。
@@ -875,7 +903,6 @@ void can_disable(void)
 
     can_drain_tx_queue();
     can_drain_rx_queue();
-    can_resume_tx_task(tx_paused);
     can_rx_suppress = saved_suppress;
 
     if (ledrdyTaskHandle != NULL)
@@ -936,7 +963,21 @@ void can_set_bulk_proto(uint8_t proto)
 
 void can_note_tx_drop(void)
 {
-    can_bulk_tx_drop_total++;
+    // [Phase 22] 调用者可能是任务（can_tx/排队/清队列）或 FDCAN ISR
+    // （TX 取消回调）：32 位对齐只保证单次读写原子，不保证读-改-写原子，
+    // 因此按上下文选择临界区，避免丢计数。
+    if (__get_IPSR() != 0U)
+    {
+        UBaseType_t isrm = taskENTER_CRITICAL_FROM_ISR();
+        can_bulk_tx_drop_total++;
+        taskEXIT_CRITICAL_FROM_ISR(isrm);
+    }
+    else
+    {
+        taskENTER_CRITICAL();
+        can_bulk_tx_drop_total++;
+        taskEXIT_CRITICAL();
+    }
 }
 
 void can_get_stats(slcan_bin_stats_t *stats)
@@ -1578,10 +1619,21 @@ void can_tx_process_once(void)
             return;
         }
 
-        // [Phase 3] can_disable() 置 OFF_BUS 并清空队列后，若本任务被暂停
-        // 时手上已取走一条消息，恢复后在这里丢弃，避免带进下一次会话。
+        // [Phase 3] can_disable() 置 OFF_BUS 并清空队列后，若本任务手上
+        // 已取走一条消息，在这里丢弃，避免带进下一次会话。
         if (bus_state != ON_BUS)
         {
+            osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
+            can_note_tx_drop();
+            continue;
+        }
+
+        // [Phase 22] HAL 调用与 can_disable()/can_enable() 串行化；加锁后
+        // 复查 bus_state，避免关通道过程中把旧帧提交给已 DeInit 的外设。
+        can_hal_lock();
+        if (bus_state != ON_BUS)
+        {
+            can_hal_unlock();
             osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
             can_note_tx_drop();
             continue;
@@ -1590,12 +1642,24 @@ void can_tx_process_once(void)
         HAL_FDCAN_GetProtocolStatus(&can_handle, &ProtocolStatus);
         if (HAL_FDCAN_GetTxFifoFreeLevel(&can_handle) > 0 && (ProtocolStatus.BusOff == 0))
         {
+            // [Phase 22] 在提交前记账并放入临界区：TXC ISR 可能在
+            // AddMessageToTxFifoQ 返回后立即完成（短帧），若先提交后 ++，
+            // ISR 会看到 0 而漏减。失败路径再回退这一笔。
+            taskENTER_CRITICAL();
+            can_tx_frame_count++;
+            taskEXIT_CRITICAL();
+
             // Transmit can frame
             status = HAL_FDCAN_AddMessageToTxFifoQ(&can_handle, &tx_msg->header, tx_msg->data);
             // This drops the packet if it fails (no retry). Failure is unlikely
             // since we check if there is a TX mailbox free.
             if (status != HAL_OK)
             {
+                taskENTER_CRITICAL();
+                if (can_tx_frame_count)
+                    can_tx_frame_count--;
+                taskEXIT_CRITICAL();
+                can_hal_unlock();
                 osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
                 can_note_tx_drop(); // [Phase 2] 批量 0x82 统计
                 // 批量模式下错误由 0x82 dropped 字段上报，不发 ASCII BEL
@@ -1605,9 +1669,9 @@ void can_tx_process_once(void)
             }
             else
             {
+                can_hal_unlock();
                 osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
                 BOARD_LEDTX_ON();
-                can_tx_frame_count++;
                 can_tx_frames_total++; // [Phase 2] 统计响应 tx_frames
             }
         }
@@ -1615,6 +1679,7 @@ void can_tx_process_once(void)
         {
             if (ProtocolStatus.BusOff == 1 || uxQueueSpacesAvailable(can_tx_Queue) == 0)
             {
+                can_hal_unlock();
                 can_note_tx_drop(); // [Phase 2] 批量 0x82 统计
                 if (!can_bulk_mode)
                     cdc_transmit_ex(SLCAN_RET_ERR, SLCAN_RET_LEN,
@@ -1630,10 +1695,12 @@ void can_tx_process_once(void)
                 // 其他生产者填满；失败时必须释放，不能泄漏消息块。
                 if (xQueueSendToFront(can_tx_Queue, &tx_msg, 0) == pdPASS)
                 {
+                    can_hal_unlock();
                     BOARD_LEDTX_ON();
                     return;
                 }
 
+                can_hal_unlock();
                 osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
                 can_note_tx_drop();
                 if (!can_bulk_mode)
@@ -1682,9 +1749,16 @@ static void can_rx_encode_bin(can_rx_msg_t *rx_msg)
 {
     int32_t payload;
     int32_t len;
+    uint32_t dlc_code;
+
+    // [Phase 22] Classic DLC 9..15 means 8 bytes; the HAL copies
+    // DLCtoBytes[9..15] bytes from message RAM. Normalize before encoding so
+    // the stale tail is neither reported nor rejected as an invalid record.
+    dlc_code = slcan_normalize_rx_dlc(rx_msg->header.FDFormat,
+                                      rx_msg->header.DataLength);
 
     can_rx_bin_frame.flags = can_rx_bin_flags(&rx_msg->header);
-    can_rx_bin_frame.dlc = (uint8_t)rx_msg->header.DataLength;
+    can_rx_bin_frame.dlc = (uint8_t)dlc_code;
     can_rx_bin_frame.id = rx_msg->header.Identifier;
     can_rx_bin_frame.timestamp = rx_msg->timestamp;
 
@@ -2056,25 +2130,10 @@ void HAL_FDCAN_ErrorCallback(FDCAN_HandleTypeDef *hfdcan)
         can_err_count_event(event);
         can_err_push_isr(event, bus_state, tec, rec);
 
-        // 保持 Phase 3 语义：一次协议错误回调只回一个 BEL / 计一次 dropped。
-        if (can_tx_frame_count)
-        {
-            can_tx_frame_count--;
-            if (can_bulk_mode)
-            {
-                can_note_tx_drop();
-            }
-            else
-            {
-                // [Phase 14] ISR 只累计 BEL 数；canrxTask 在任务上下文发送。
-                // USB TX 池/队列满时保留下次重试，不再从 ISR 触碰池/队列。
-                UBaseType_t isrm = taskENTER_CRITICAL_FROM_ISR();
-                can_tx_bel_pending++;
-                taskEXIT_CRITICAL_FROM_ISR(isrm);
-                if (can_rx_event_Semaphore != NULL)
-                    osSemaphoreRelease(can_rx_event_Semaphore);
-            }
-        }
+        // [Phase 22] TX 记账不再在这里做：DAR=1 下的取消统一由
+        // HAL_FDCAN_TxBufferAbortCallback() 处理（HAL 先调取消回调再调
+        // 本回调），避免同一帧被 BEL/dropped 计两次；DAR=0 时错误会自动
+        // 重传，成功完成由 TXC 回调记 ACK。
     }
 
     if ((error_code & ~proto_mask) != 0U)
@@ -2088,6 +2147,50 @@ void HAL_FDCAN_ErrorCallback(FDCAN_HandleTypeDef *hfdcan)
     }
 
     hfdcan->ErrorCode = 0;
+}
+
+// [Phase 22] DAR=1 下仲裁失败或传输错误会取消已提交的 TX 请求。HAL IRQ
+// 先处理 TXBC（本回调）再处理 ErrorCallback，因此 ACK/BEL 与 dropped 统一
+// 在这里记账，ErrorCallback 不再重复递减。
+void HAL_FDCAN_TxBufferAbortCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t BufferIndexes)
+{
+    uint32_t bel_count = 0U;
+
+    (void)hfdcan;
+
+    while (BufferIndexes != 0U)
+    {
+        if ((BufferIndexes & 1U) != 0U)
+        {
+            if (can_tx_frame_count)
+            {
+                can_tx_frame_count--;
+                if (can_bulk_mode)
+                {
+                    can_note_tx_drop();
+                }
+                else
+                {
+                    bel_count++;
+                }
+            }
+        }
+        BufferIndexes >>= 1U;
+    }
+
+    if (bel_count != 0U)
+    {
+        UBaseType_t isrm = taskENTER_CRITICAL_FROM_ISR();
+        can_tx_bel_pending += bel_count;
+        taskEXIT_CRITICAL_FROM_ISR(isrm);
+    }
+
+    // 取消事件同样要让 canrxTask 发送 BEL/刷新 0x82，并让 cantxTask 继续
+    // 填充因取消而空出的 TX 缓冲位置。
+    if (can_rx_event_Semaphore != NULL)
+        osSemaphoreRelease(can_rx_event_Semaphore);
+    if (can_tx_event_Semaphore != NULL)
+        osSemaphoreRelease(can_tx_event_Semaphore);
 }
 
 void HAL_FDCAN_TxBufferCompleteCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t BufferIndexes)

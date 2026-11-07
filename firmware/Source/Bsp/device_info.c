@@ -52,6 +52,20 @@ typedef struct
 
 __attribute__((section(".noinit"))) static boot_guard_noinit_t g_boot_guard;
 
+/*
+ * [Phase 22] 连续软件复位计数。独立魔数，避免与 IWDG guard 的布局/语义
+ * 混淆；Error_Handler 在复位前递增，启动时只在非软件复位时清零。
+ */
+#define SOFT_RESET_GUARD_MAGIC 0x4A585346UL /* "JXSF" */
+
+typedef struct
+{
+    uint32_t magic;
+    uint32_t soft_streak;
+} soft_guard_noinit_t;
+
+__attribute__((section(".noinit"))) static soft_guard_noinit_t g_soft_guard;
+
 static uint8_t decode_reset_cause(uint32_t csr)
 {
     uint8_t cause = 0U;
@@ -119,6 +133,16 @@ void device_info_init(void)
         g_boot_guard.magic = BOOT_GUARD_NOINIT_MAGIC;
     }
 
+    /* [Phase 22] 软件复位连续链由 Error_Handler 在复位前递增；这里只在
+     * 本次不是软件复位（或魔数失效）时清零，避免把上一次启动的记录带
+     * 进新链。 */
+    if (((csr & RCC_CSR_SFTRSTF) == 0U) ||
+        (g_soft_guard.magic != SOFT_RESET_GUARD_MAGIC))
+    {
+        g_soft_guard.magic = SOFT_RESET_GUARD_MAGIC;
+        g_soft_guard.soft_streak = 0U;
+    }
+
     /* Clear the flags only after copying them. */
     RCC->CSR |= RCC_CSR_RMVF;
 }
@@ -126,6 +150,30 @@ void device_info_init(void)
 uint32_t device_info_iwdg_reset_streak(void)
 {
     return g_boot_guard.iwdg_streak;
+}
+
+// [Phase 22] 由 Error_Handler() 在 NVIC_SystemReset() 之前调用。
+void device_info_note_soft_reset(void)
+{
+    if (g_soft_guard.magic == SOFT_RESET_GUARD_MAGIC)
+    {
+        if (g_soft_guard.soft_streak != 0xFFFFFFFFUL)
+            g_soft_guard.soft_streak++;
+    }
+    else
+    {
+        // magic 最后写：复位/掉电发生在写入途中时不会被误判为完整记录。
+        g_soft_guard.soft_streak = 1U;
+        g_soft_guard.magic = SOFT_RESET_GUARD_MAGIC;
+    }
+}
+
+uint32_t device_info_soft_reset_streak(void)
+{
+    if (g_soft_guard.magic != SOFT_RESET_GUARD_MAGIC)
+        return 0U;
+
+    return g_soft_guard.soft_streak;
 }
 
 /*
@@ -152,6 +200,8 @@ void device_info_boot_guard_tick(void)
         return;
 
     g_boot_guard.iwdg_streak = 0U;
+    // [Phase 22] 正常 60 s 后同时结束连续软件复位链。
+    g_soft_guard.soft_streak = 0U;
 }
 
 uint8_t device_info_reset_cause(void)

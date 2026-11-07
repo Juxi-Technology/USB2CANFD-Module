@@ -40,7 +40,6 @@
 
 /* USER CODE END PFP */
 
-extern void Error_Handler(void);
 /* USB Device Core handle declaration. */
 USBD_HandleTypeDef hUsbDeviceFS;
 extern USBD_DescriptorsTypeDef CDC_Desc;
@@ -61,9 +60,11 @@ extern USBD_DescriptorsTypeDef CDC_Desc;
 
 /**
   * Init USB device Library, add supported class and start the library
-  * @retval None
+  * @retval 0 on success, -1 on failure. [Phase 22] Failure now degrades
+  *         instead of calling Error_Handler(): a persistent USBD/PCD fault
+  *         would otherwise create an unguarded software-reset loop.
   */
-void MX_USB_Device_Init(void)
+int32_t MX_USB_Device_Init(void)
 {
   /* USER CODE BEGIN USB_Device_Init_PreTreatment */
 
@@ -71,20 +72,25 @@ void MX_USB_Device_Init(void)
 
   /* Init Device Library, add supported class and start the library. */
   if (USBD_Init(&hUsbDeviceFS, &CDC_Desc, DEVICE_FS) != USBD_OK) {
-    Error_Handler();
+    (void)USBD_DeInit(&hUsbDeviceFS);
+    return -1;
   }
   if (USBD_RegisterClass(&hUsbDeviceFS, &USBD_CDC) != USBD_OK) {
-    Error_Handler();
+    (void)USBD_DeInit(&hUsbDeviceFS);
+    return -1;
   }
   if (USBD_CDC_RegisterInterface(&hUsbDeviceFS, &USBD_Interface_fops_FS) != USBD_OK) {
-    Error_Handler();
+    (void)USBD_DeInit(&hUsbDeviceFS);
+    return -1;
   }
   if (USBD_Start(&hUsbDeviceFS) != USBD_OK) {
-    Error_Handler();
+    (void)USBD_DeInit(&hUsbDeviceFS);
+    return -1;
   }
   /* USER CODE BEGIN USB_Device_Init_PostTreatment */
 
   /* USER CODE END USB_Device_Init_PostTreatment */
+  return 0;
 }
 
 /**

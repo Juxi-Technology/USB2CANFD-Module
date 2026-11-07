@@ -325,6 +325,38 @@ Phase 21（按需心跳、防饿死与复位循环保护，2026-11-07）
       （默认 1）→ JUXI_IWDG_DEBUG_FREEZE；同步更新 docs/10、docs/12、
       docs/13 与本 NOTICE。
 
+Phase 22（全盘复核修复：CAN RX DLC、TX 会话/HAL 竞态、诊断可用性、
+        解析超时与软复位保护，2026-11-07）
+22.1. Source/App/slcan.c/.h：新增 slcan_normalize_rx_dlc()：ISO 11898-1
+      经典帧 DLC 9..15 按 8 字节处理，避免 HAL 按 DLCtoBytes 拷贝
+      Message RAM 残留并上报；ASCII/增强/批量三条 RX 路径共用。增强模式
+      TX 增加经典帧 DLC<=8 与远程帧长度校验。V/E/S/Y/M/A/H/f/F/X 不再
+      预先占用 CAN TX 消息池（池耗尽或建池失败时诊断仍可用）。
+22.2. Source/Bsp/can.c：使能 FDCAN_IT_TX_ABORT_COMPLETE 并新增
+      HAL_FDCAN_TxBufferAbortCallback()：DAR=1 下仲裁失败/错误取消的
+      帧计入 BEL/0x82 dropped 并递减挂起计数；ErrorCallback 不再重复
+      记账。can_tx_frame_count 改为 volatile，任务侧自增在临界区、提交
+      前记账；can_note_tx_drop() 按 IPSR 选择任务/ISR 临界区，避免跨
+      上下文读-改-写丢计数。新增 FDCAN HAL 互斥（osMutexNew）：can_tx_process_once 与
+      can_enable()/can_disable() 串行化；can_disable() 不再
+      osThreadSuspend(cantxTask)，避免暂停已进入 HAL 的任务并在 DeInit
+      后继续访问外设。
+22.3. Source/USB_Device/App/usbd_cdc_if.c：10 ms 空闲超时不再复位
+      PARSE_SLCAN/PARSE_DISCARD（慢速逐字节输入可完成命令）；0x55 半
+      进入 50 ms、H1 半帧 100 ms 显式超时；H1 长度字节 0 立即回 IDLE，
+      不再吞掉后续 138 字节。
+22.4. Source/USB_Device/App/usb_device.c/.h、Target/usbd_conf.c：
+      MX_USB_Device_Init() 返回 0/-1，USBD/PCD 初始化失败只降级（释放
+      USB 心跳、置 ERR_PERIPHINIT），不再 Error_Handler 软复位；
+      HAL_PCD_Init 失败返回 USBD_FAIL，USB 时钟配置失败只记录错误。
+22.5. Source/Core/Src/main.c、Source/Bsp/device_info.c/.h：新增
+      .noinit {magic "JXSF", soft_streak}；Error_Handler() 在复位前
+      递增，main() 与 IWDG streak 一样在 >= 3 时进入安全模式；正常
+      运行 60 s 后由 boot guard 清零。
+22.6. tests/host：新增经典 DLC 9..15、无 CAN TX 池时的 V/E/配置命令、
+      H1 长度 0、H1 半帧超时、慢速 ASCII 行等回归；修正增强帧测试向量
+      （0x81 → 0xF4 = 0x80 + 't'）。
+
 第三方组件
 ----------
 STM32G4 HAL            BSD-3-Clause

@@ -40,6 +40,7 @@ extern int stub_tx_count;
 extern uint8_t stub_usb_bytes[];
 extern size_t stub_usb_len;
 extern int stub_cdc_last_reason;
+extern int stub_alloc_fail;
 extern enum can_bus_state stub_bus_state;
 extern int stub_set_bitrate_calls;
 extern enum can_bitrate stub_last_bitrate;
@@ -360,6 +361,28 @@ static void test_parse_frame_encoding(void)
     /* Invalid DLC code must be rejected, not truncated to 0. */
     header.DataLength = 16U;
     CHECK(slcan_parse_frame(out, &header, data) == -1);
+
+    /* [Phase 22] ISO 11898-1: classic CAN DLC codes 9..15 mean 8 data bytes.
+     * HAL_FDCAN_GetRxMessage() copies DLCtoBytes[9..15] (12..64) bytes from
+     * message RAM; only the first 8 are valid for a classic frame. The
+     * encoder must clamp the code so the stale tail is never reported. */
+    header.RxFrameType = FDCAN_DATA_FRAME;
+    header.FDFormat = FDCAN_CLASSIC_CAN;
+    header.IdType = FDCAN_STANDARD_ID;
+    header.Identifier = 0x123U;
+    header.DataLength = FDCAN_DLC_BYTES_12; /* DLC code 9 */
+    for (i = 0; i < sizeof(data); i++)
+        data[i] = 0xA5U;
+    len = slcan_parse_frame(out, &header, data);
+    CHECK(len == 22);
+    CHECK(memcmp(out, "t1238A5A5A5A5A5A5A5A5\r", 23) == 0);
+
+    /* [Phase 22] The enhanced encoder applies the same classic clamp:
+     * header + length + ID(2) + DLC(1) + 8 data bytes. */
+    len = slcan_eh_parse_frame(out, &header, data);
+    CHECK(len == 13);
+    CHECK(out[1] == 11); /* ID(2) + DLC(1) + 8 data */
+    CHECK(out[4] == 8);  /* DLC code normalized from 9 to 8 */
 }
 
 static void test_dlc_table(void)
@@ -373,6 +396,14 @@ static void test_dlc_table(void)
 
     CHECK(hal_dlc_code_to_bytes(16U) == -1);
     CHECK(hal_dlc_code_to_bytes(0xFFFFFFFFU) == -1);
+
+    /* [Phase 22] Classic DLC > 8 is normalized to 8; FD is untouched. */
+    CHECK(slcan_normalize_rx_dlc(FDCAN_CLASSIC_CAN, FDCAN_DLC_BYTES_12)
+          == FDCAN_DLC_BYTES_8);
+    CHECK(slcan_normalize_rx_dlc(FDCAN_CLASSIC_CAN, FDCAN_DLC_BYTES_8)
+          == FDCAN_DLC_BYTES_8);
+    CHECK(slcan_normalize_rx_dlc(FDCAN_FD_CAN, FDCAN_DLC_BYTES_64)
+          == FDCAN_DLC_BYTES_64);
 }
 
 static void test_hex_tables(void)
@@ -533,6 +564,115 @@ static void test_config_applied_off_bus(void)
 }
 
 /* F-16: E is a text response and must end with CR like the other commands. */
+/* [Phase 22] V/E and configuration commands must not depend on the CAN TX
+ * message pool. Before the fix, slcan_parse_str() allocated a block for every
+ * command, so an exhausted pool (16 in-flight frames) or a failed can_init()
+ * turned the very diagnostics used to report ERR_PERIPHINIT into BEL. */
+static void test_diagnostics_without_can_pool(void)
+{
+    static const char expected_e[] = "CANable Error Register: 0\r";
+
+    stub_reset();
+    mirror_reset();
+    stub_alloc_fail = 1;
+    stub_bus_state = OFF_BUS;
+
+    CHECK(feed_str("V\r") == SLCAN_OK_NOT_RESPONSE);
+    CHECK(stub_usb_len == strlen((const char *)JUXI_VERSION_STRING));
+    CHECK(memcmp(stub_usb_bytes, JUXI_VERSION_STRING, stub_usb_len) == 0);
+
+    stub_usb_len = 0;
+    CHECK(feed_str("E\r") == SLCAN_OK_NOT_RESPONSE);
+    CHECK(stub_usb_len == sizeof(expected_e) - 1U);
+    CHECK(memcmp(stub_usb_bytes, expected_e, sizeof(expected_e) - 1U) == 0);
+
+    /* Configuration/identity commands must work without a pool block too. */
+    stub_usb_len = 0;
+    CHECK(feed_str("S6\r") == SLCAN_OK);
+    CHECK(stub_set_bitrate_calls == 1);
+    CHECK(feed_str("H1\r") == SLCAN_OK);
+    CHECK(feed_str("H0\r") == SLCAN_OK);
+    CHECK(feed_str("M0\r") == SLCAN_OK);
+    CHECK(stub_usb_len == 0);
+
+    /* A frame command still needs a block: it must fail cleanly (BEL), not
+     * crash or transmit a partial frame. */
+    CHECK(feed_str("t1238AABBCCDDEEFF00\r") == SLCAN_ERROR);
+    CHECK(stub_tx_count == 0);
+}
+
+static void test_enhanced_tx_parsing(void)
+{
+    /* Wire layout: header, length, payload (LE fields); see slcan.h. */
+    uint8_t buf[32];
+    int32_t rc;
+
+    /* Valid classic data frame: 0x123, DLC 1, one data byte. */
+    stub_reset();
+    memset(buf, 0xCC, sizeof(buf));
+    buf[0] = (uint8_t)(0x80 + 't');
+    buf[1] = 4; /* ID(2) + DLC(1) + data(1) */
+    buf[2] = 0x23;
+    buf[3] = 0x01;
+    buf[4] = 1;
+    buf[5] = 0xAA;
+    rc = slcan_eh_parse_str(buf);
+    CHECK(rc == SLCAN_OK_NOT_RESPONSE);
+    CHECK(stub_tx_count == 1);
+    CHECK(stub_tx_frames[0].header.IdType == FDCAN_STANDARD_ID);
+    CHECK(stub_tx_frames[0].header.Identifier == 0x123U);
+    CHECK(stub_tx_frames[0].header.FDFormat == FDCAN_CLASSIC_CAN);
+    CHECK(stub_tx_frames[0].header.DataLength == FDCAN_DLC_BYTES_1);
+    CHECK(stub_tx_frames[0].data[0] == 0xAAU);
+
+    /* [Phase 22] Classic DLC 9..15 must be rejected on TX, like ASCII. */
+    stub_reset();
+    memset(buf, 0xCC, sizeof(buf));
+    buf[0] = (uint8_t)(0x80 + 't');
+    buf[1] = 11; /* ID(2) + DLC(1) + 8 data bytes */
+    buf[2] = 0x23;
+    buf[3] = 0x01;
+    buf[4] = 9;
+    rc = slcan_eh_parse_str(buf);
+    CHECK(rc == SLCAN_ERROR);
+    CHECK(stub_tx_count == 0);
+
+    /* Valid classic remote frame: ID(2) + DLC(1), no data. */
+    stub_reset();
+    memset(buf, 0xCC, sizeof(buf));
+    buf[0] = (uint8_t)(0x80 + 'r');
+    buf[1] = 3;
+    buf[2] = 0x23;
+    buf[3] = 0x01;
+    buf[4] = 8;
+    rc = slcan_eh_parse_str(buf);
+    CHECK(rc == SLCAN_OK_NOT_RESPONSE);
+    CHECK(stub_tx_count == 1);
+    CHECK(stub_tx_frames[0].header.TxFrameType == FDCAN_REMOTE_FRAME);
+    CHECK(stub_tx_frames[0].header.DataLength == FDCAN_DLC_BYTES_8);
+
+    /* [Phase 22] A short remote frame must not send stale ID/DLC bytes. */
+    stub_reset();
+    memset(buf, 0xCC, sizeof(buf));
+    buf[0] = (uint8_t)(0x80 + 'r');
+    buf[1] = 1; /* shorter than ID(2) + DLC(1) */
+    buf[2] = 0x23;
+    rc = slcan_eh_parse_str(buf);
+    CHECK(rc == SLCAN_ERROR);
+    CHECK(stub_tx_count == 0);
+
+    /* A data frame whose length byte stops before DLC is invalid too. */
+    stub_reset();
+    memset(buf, 0xCC, sizeof(buf));
+    buf[0] = (uint8_t)(0x80 + 't');
+    buf[1] = 2; /* ID only, DLC missing */
+    buf[2] = 0x23;
+    buf[3] = 0x01;
+    rc = slcan_eh_parse_str(buf);
+    CHECK(rc == SLCAN_ERROR);
+    CHECK(stub_tx_count == 0);
+}
+
 static void test_e_response_cr(void)
 {
     static const char expected[] = "CANable Error Register: 0\r";
@@ -572,6 +712,8 @@ int main(void)
     test_config_rejected_on_bus();
     test_config_applied_off_bus();
     test_e_response_cr();
+    test_enhanced_tx_parsing();
+    test_diagnostics_without_can_pool();
 
     if (failures != 0)
     {

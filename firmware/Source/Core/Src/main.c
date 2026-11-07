@@ -152,8 +152,11 @@ int main(void)
    * CAN 初始化但不允许开通道（can_enable() 恒拒绝，不会发送），看门狗
    * 只监督默认任务，避免机器人反复复位。USB/CAN 任务继续运行，若健康
    * 则诊断仍可读。本启动周期内 boot guard 不主动清零；但任何非 IWDG
-   * 复位都会清零 streak，因此软件复位/重新上电可以退出安全模式。 */
-  if (device_info_iwdg_reset_streak() >= 3U)
+   * 复位都会清零 streak，因此软件复位/重新上电可以退出安全模式。
+   * [Phase 22] Error_Handler() 的连续软复位（soft_streak）同样计数，
+   * 避免持续性 USB/时钟初始化失败形成无保护的复位循环。 */
+  if ((device_info_iwdg_reset_streak() >= 3U) ||
+      (device_info_soft_reset_streak() >= 3U))
   {
     system_enter_safe_mode();
     system_mark_degraded(SYSTEM_DEGRADED_SAFE_MODE);
@@ -482,11 +485,22 @@ void StartDefaultTask(void *argument)
 	// CDC_Receive_FS() 会向 NULL 队列/池写入。
 	// [Phase 21] 失败不再导致 5 s 复位循环：释放 USB 两路心跳、标记降级，
 	// 继续启动 CAN 等其余可用功能；错误通过 V/ERR、0x07、0x8A 可诊断。
+	// [Phase 22] USBD/PCD 初始化失败同样只降级，不再 Error_Handler 软复位；
+	// 持续性 USB 故障不会再形成无保护的复位循环。
 	if (cdc_task_init() == 0)
 	{
-		MX_USB_Device_Init();
-		watchdog_require(WD_TASK_USBTX);
-		watchdog_require(WD_TASK_USBRX);
+		if (MX_USB_Device_Init() == 0)
+		{
+			watchdog_require(WD_TASK_USBTX);
+			watchdog_require(WD_TASK_USBRX);
+		}
+		else
+		{
+			error_assert(ERR_PERIPHINIT);
+			system_mark_degraded(SYSTEM_DEGRADED_USB);
+			watchdog_release(WD_TASK_USBTX);
+			watchdog_release(WD_TASK_USBRX);
+		}
 	}
 	else
 	{
@@ -584,6 +598,8 @@ void Error_Handler(void)
   __disable_irq();
 
   g_error_handler_code = error_reg();
+  /* [Phase 22] 软复位也纳入连续复位保护（device_info_init 读取）。 */
+  device_info_note_soft_reset();
   /* magic 最后写：code 未写完时不会被误判为一次完整记录。 */
   g_error_handler_magic = ERROR_HANDLER_MAGIC;
 

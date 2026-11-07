@@ -62,6 +62,9 @@ typedef struct {
     uint8_t enter_v2_len;
     uint32_t now_ms;
     uint32_t enter_pending_ms;
+    /* [Phase 22] partial-frame idle timers (line assembly has none) */
+    uint32_t magic_pending_ms;
+    uint32_t raw_pending_ms;
     unsigned enter_errors;
 } Parser;
 
@@ -155,6 +158,7 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
             /* [Phase 2] 0x55 0x00 enters bulk mode in enhance mode */
             else if (p->enhance && (byte == 0x55U))
             {
+                p->magic_pending_ms = p->now_ms;
                 p->state = PARSE_BULK_MAGIC;
             }
             else
@@ -162,7 +166,10 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
                 if (byte > SLCAN_EH_START)
                 {
                     if (p->enhance)
+                    {
+                        p->raw_pending_ms = p->now_ms;
                         p->state = PARSE_RAW_LENGTH;
+                    }
                 }
                 else
                 {
@@ -264,7 +271,9 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
         else if (p->state == PARSE_RAW_LENGTH)
         {
             p->raw_length = (uint16_t)byte + 2U;
-            if (p->raw_length > (SLCAN_MTU - 1))
+            /* [Phase 22] length 0 would make PARSE_RAW unreachable
+             * (data_index is already 2 when raw_length == 2). */
+            if ((byte == 0U) || (p->raw_length > (SLCAN_MTU - 1)))
             {
                 p->state = PARSE_IDLE;
             }
@@ -304,7 +313,9 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
     }
 }
 
-/* [Phase 3] 模拟 usbrxTask 空闲分支的超时处理。 */
+/* [Phase 3] 模拟 usbrxTask 空闲分支的超时处理。
+ * [Phase 22] 行组装（PARSE_SLCAN）与 DISCARD 不因空闲超时复位；只有
+ * 0x55 半进入和 H1 半帧有显式超时。 */
 static void parser_tick(Parser *p, uint32_t ms)
 {
     g_cur = p;
@@ -325,6 +336,16 @@ static void parser_tick(Parser *p, uint32_t ms)
         p->state = PARSE_IDLE;
         p->enter_v2_len = 0;
         p->enter_errors++;
+    }
+    else if (p->state == PARSE_BULK_MAGIC &&
+             (p->now_ms - p->magic_pending_ms) >= SLCAN_BULK_ENTER_TIMEOUT_MS)
+    {
+        p->state = PARSE_IDLE;
+    }
+    else if ((p->state == PARSE_RAW_LENGTH || p->state == PARSE_RAW) &&
+             (p->now_ms - p->raw_pending_ms) >= SLCAN_BULK_TIMEOUT_MS)
+    {
+        p->state = PARSE_IDLE;
     }
 }
 
@@ -384,8 +405,8 @@ static void test_short_line(void)
 
 static void test_short_enhanced_frame(void)
 {
-    /* 0x81 = 0x80 + 't'，长度字节 2（ID 2 + DLC 0），无数据 */
-    const uint8_t frame[] = {0x81, 0x02, 0xAA, 0xBB};
+    /* 0xF4 = 0x80 + 't'，长度字节 2（ID 2 + DLC 0），无数据 */
+    const uint8_t frame[] = {0xF4, 0x02, 0xAA, 0xBB};
     Parser p;
 
     printf("case: short enhanced frame\n");
@@ -455,7 +476,7 @@ static void test_enhanced_invalid_length(void)
 
     for (unsigned k = 0; k < sizeof(invalid); k++)
     {
-        uint8_t head[2] = {0x81, invalid[k]};
+        uint8_t head[2] = {0xF4, invalid[k]};
         uint8_t tail[300];
         Parser p;
 
@@ -475,6 +496,60 @@ static void test_enhanced_invalid_length(void)
         parser_sanity(&p, "invalid length stream");
         parser_free(&p);
     }
+}
+
+/* [Phase 22] A slow host (bytes >10 ms apart) must not lose a partial ASCII
+ * line: usbrxTask no longer resets PARSE_SLCAN on queue-idle timeout. */
+static void test_slow_line_survives_idle(void)
+{
+    Parser p;
+
+    printf("case: slow ASCII line across idle time\n");
+    parser_init(&p, 0);
+    feed(&p, (const uint8_t *)"V", 1);
+    parser_tick(&p, 200);
+    feed(&p, (const uint8_t *)"\r", 1);
+    check(p.parse_calls == 1, "slow line parsed exactly once");
+    check(p.last_parse_len == 1, "slow line length preserved");
+    check(p.state == PARSE_IDLE, "slow line ends in PARSE_IDLE");
+    parser_sanity(&p, "slow line");
+    parser_free(&p);
+}
+
+/* [Phase 22] 0xF4 0x00 (H1 't' with length 0) must not swallow the next
+ * command: raw_length would be 2 and PARSE_RAW could never complete. */
+static void test_h1_zero_length_resync(void)
+{
+    const uint8_t bad[] = {0xF4, 0x00};
+    Parser p;
+
+    printf("case: H1 zero length byte\n");
+    parser_init(&p, 1);
+    feed(&p, bad, sizeof(bad));
+    check(p.state == PARSE_IDLE, "zero length rejected");
+    feed(&p, (const uint8_t *)"V\r", 2);
+    check(p.parse_calls == 1, "next command parsed after zero length");
+    parser_sanity(&p, "H1 zero length");
+    parser_free(&p);
+}
+
+/* [Phase 22] A half H1 frame times out (100 ms) and the following line is
+ * parsed normally instead of being appended to the stale raw frame. */
+static void test_h1_partial_times_out(void)
+{
+    const uint8_t partial[] = {0xF4, 0x05, 0xAA}; /* needs 7 bytes total */
+    Parser p;
+
+    printf("case: H1 partial frame idle timeout\n");
+    parser_init(&p, 1);
+    feed(&p, partial, sizeof(partial));
+    check(p.state == PARSE_RAW, "partial frame waits for data");
+    parser_tick(&p, 150);
+    check(p.state == PARSE_IDLE, "partial frame timed out");
+    feed(&p, (const uint8_t *)"V\r", 2);
+    check(p.parse_calls == 1, "next command parsed after partial timeout");
+    parser_sanity(&p, "H1 partial timeout");
+    parser_free(&p);
 }
 
 static void test_bulk_enter_detection(void)
@@ -616,6 +691,9 @@ int main(void)
     test_ascii_boundary();
     test_ascii_overlong_stream();
     test_enhanced_invalid_length();
+    test_slow_line_survives_idle();
+    test_h1_zero_length_resync();
+    test_h1_partial_times_out();
     test_bulk_enter_detection();
     test_fuzz();
 

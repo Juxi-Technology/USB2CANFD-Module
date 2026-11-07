@@ -139,10 +139,14 @@ int32_t slcan_parse_frame(uint8_t *buf, FDCAN_RxHeaderTypeDef *frame_header, uin
 	}
 
 	// Add DLC to buffer
+	// [Phase 22] Classic DLC 9..15 is normalized to 8 data bytes; see
+	// slcan_normalize_rx_dlc().
+	uint32_t dlc_code = slcan_normalize_rx_dlc(frame_header->FDFormat,
+	                                           frame_header->DataLength);
 	buf[msg_idx++] =
 	    slcan_hex_digit_table[__hal_dlc_code_to_std_dlc_code(
-	                              frame_header->DataLength) & 0x0FU];
-	int8_t bytes = hal_dlc_code_to_bytes(frame_header->DataLength);
+	                              dlc_code) & 0x0FU];
+	int8_t bytes = hal_dlc_code_to_bytes(dlc_code);
 
 	// Check bytes value
 	if (bytes < 0)
@@ -213,18 +217,42 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 		buf[i] = nibble;
 	}
 
-	tx_msg = (can_tx_msg_t *)osMemoryPoolAlloc(can_tx_msg_MemPool, 0U);
-	if(tx_msg == NULL)
-		return SLCAN_ERROR;
+	// [Phase 22] 只有真正的帧命令才占用 CAN TX 池块。V/E/S/Y/M/A/H/f/F/X
+	// 在 TX 池耗尽（16 条在途帧）或 can_init() 建池失败时仍须可用——诊断
+	// 初始化失败本身依赖 V/E；旧实现对所有命令先分配，池空时回 BEL。
+	uint8_t is_frame_cmd = 0U;
+	switch (buf[0])
+	{
+	case 't':
+	case 'T':
+	case 'r':
+	case 'R':
+	case 'd':
+	case 'D':
+	case 'b':
+	case 'B':
+		is_frame_cmd = 1U;
+		break;
+	default:
+		break;
+	}
 
-	tx_msg->header.TxFrameType = FDCAN_DATA_FRAME;
-	tx_msg->header.FDFormat = FDCAN_CLASSIC_CAN;
-	tx_msg->header.IdType = FDCAN_STANDARD_ID;
-	tx_msg->header.BitRateSwitch = FDCAN_BRS_OFF;
-	tx_msg->header.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
-	tx_msg->header.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
-	tx_msg->header.MessageMarker = 0;
-	memset(tx_msg->data, 0x00, sizeof(tx_msg->data));
+	tx_msg = NULL;
+	if (is_frame_cmd != 0U)
+	{
+		tx_msg = (can_tx_msg_t *)osMemoryPoolAlloc(can_tx_msg_MemPool, 0U);
+		if(tx_msg == NULL)
+			return SLCAN_ERROR;
+
+		tx_msg->header.TxFrameType = FDCAN_DATA_FRAME;
+		tx_msg->header.FDFormat = FDCAN_CLASSIC_CAN;
+		tx_msg->header.IdType = FDCAN_STANDARD_ID;
+		tx_msg->header.BitRateSwitch = FDCAN_BRS_OFF;
+		tx_msg->header.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
+		tx_msg->header.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
+		tx_msg->header.MessageMarker = 0;
+		memset(tx_msg->data, 0x00, sizeof(tx_msg->data));
+	}
 
 	// Handle each incoming command
 	switch (buf[0])
@@ -619,7 +647,8 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
 	if (return_value != SLCAN_WAIT)
 	{
 	return_now:
-		osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
+		if (tx_msg != NULL)
+			osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
 		return return_value;
 	}
 	// if can disable
@@ -760,7 +789,11 @@ int32_t slcan_eh_parse_frame(uint8_t *buf, FDCAN_RxHeaderTypeDef *frame_header, 
 		}
 	}
 
-	int8_t bytes = hal_dlc_code_to_bytes(frame_header->DataLength);
+	// [Phase 22] Normalize classic DLC 9..15 to 8 bytes once for both the
+	// DLC field and the data copy (see slcan_normalize_rx_dlc()).
+	uint32_t dlc_code = slcan_normalize_rx_dlc(frame_header->FDFormat,
+	                                           frame_header->DataLength);
+	int8_t bytes = hal_dlc_code_to_bytes(dlc_code);
 	if (bytes < 0)
 		return -1;
 
@@ -770,8 +803,9 @@ int32_t slcan_eh_parse_frame(uint8_t *buf, FDCAN_RxHeaderTypeDef *frame_header, 
 		msg->header -= 32;
 
 		msg->frame.ext_frame.ext_id = frame_header->Identifier;
-		msg->frame.ext_frame.dlc = __hal_dlc_code_to_std_dlc_code(frame_header->DataLength);
-        
+		msg->frame.ext_frame.dlc =
+		    __hal_dlc_code_to_std_dlc_code(dlc_code);
+
 		if (frame_header->RxFrameType != FDCAN_REMOTE_FRAME)
 		{
 			memcpy(msg->frame.ext_frame.data, frame_data, bytes);
@@ -787,7 +821,8 @@ int32_t slcan_eh_parse_frame(uint8_t *buf, FDCAN_RxHeaderTypeDef *frame_header, 
 	else
 	{
 		msg->frame.std_frame.std_id = frame_header->Identifier;
-		msg->frame.std_frame.dlc = __hal_dlc_code_to_std_dlc_code(frame_header->DataLength);
+		msg->frame.std_frame.dlc =
+		    __hal_dlc_code_to_std_dlc_code(dlc_code);
 
 		if (frame_header->RxFrameType != FDCAN_REMOTE_FRAME)
 		{
@@ -850,6 +885,7 @@ int32_t slcan_eh_parse_str(uint8_t *buf)
 		data_len = msg->length - id_len - 1;
 		break;
 	case SLCAN_STD_REMOTE_HEADER + SLCAN_EH_START:
+		id_len = SLCAN_EH_STD_ID_LEN;
 		tx_msg->header.Identifier = msg->frame.std_frame.std_id;
 		tx_msg->header.TxFrameType = FDCAN_REMOTE_FRAME;
 		dlc = msg->frame.std_frame.dlc;
@@ -857,6 +893,7 @@ int32_t slcan_eh_parse_str(uint8_t *buf)
 		data_len = 0;
 		break;
 	case SLCAN_EXT_REMOTE_HEADER + SLCAN_EH_START:
+		id_len = SLCAN_EH_EXT_ID_LEN;
 		tx_msg->header.IdType = FDCAN_EXTENDED_ID;
 		tx_msg->header.Identifier = msg->frame.ext_frame.ext_id;
 		tx_msg->header.TxFrameType = FDCAN_REMOTE_FRAME;
@@ -913,6 +950,20 @@ int32_t slcan_eh_parse_str(uint8_t *buf)
 		return return_value;
 	}
 
+	// [Phase 22] 长度字节必须至少覆盖 ID+DLC；远程帧还必须精确等于
+	// ID+DLC。否则 union 中未接收的缓冲字节会被当作 ID/DLC 发到总线。
+	if (msg->length < (uint8_t)(id_len + 1U))
+	{
+		return_value = SLCAN_ERROR;
+		goto return_now;
+	}
+	if ((tx_msg->header.TxFrameType == FDCAN_REMOTE_FRAME) &&
+	    (msg->length != (uint8_t)(id_len + 1U)))
+	{
+		return_value = SLCAN_ERROR;
+		goto return_now;
+	}
+
 	// [Phase 6] 增强模式同样校验 11/29 位 ID 范围，避免硬件截断。
 	if (((tx_msg->header.IdType == FDCAN_STANDARD_ID) &&
 	     (tx_msg->header.Identifier > 0x7FFU)) ||
@@ -928,6 +979,13 @@ int32_t slcan_eh_parse_str(uint8_t *buf)
 	int8_t bytes_in_msg = hal_dlc_code_to_bytes(tx_msg->header.DataLength);
 
 	if ((bytes_in_msg < 0))
+	{
+		return_value = SLCAN_ERROR;
+		goto return_now;
+	}
+
+	// [Phase 22] 与 ASCII 路径一致：经典帧只允许 DLC 码 0..8。
+	if ((tx_msg->header.FDFormat == FDCAN_CLASSIC_CAN) && (dlc > 0x8U))
 	{
 		return_value = SLCAN_ERROR;
 		goto return_now;
@@ -975,6 +1033,19 @@ int8_t hal_dlc_code_to_bytes(uint32_t hal_dlc_code)
 		return -1;
 
 	return dlc_hal_to_bytes[hal_dlc_code];
+}
+
+// [Phase 22] ISO 11898-1: classic CAN DLC codes 9..15 mean 8 data bytes.
+// HAL_FDCAN_GetRxMessage() copies DLCtoBytes[] bytes for every frame format,
+// so a classic frame with a reserved DLC code would otherwise expose the stale
+// tail of the message RAM element. Normalize before ASCII/enhanced/binary
+// encoding; FD frames keep their DLC code.
+uint32_t slcan_normalize_rx_dlc(uint32_t fdf, uint32_t dlc)
+{
+	if ((fdf == FDCAN_CLASSIC_CAN) && (dlc > FDCAN_DLC_BYTES_8))
+		return FDCAN_DLC_BYTES_8;
+
+	return dlc;
 }
 
 // Convert a standard 0-F CANFD length code to a FDCAN_data_length_code

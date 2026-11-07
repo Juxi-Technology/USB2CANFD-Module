@@ -17,6 +17,9 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 覆盖：短有效行、139 字节边界行、超长 ASCII 行、增强模式 0xFE/0xFF 长度字节、
 丢弃后恢复、`0x55 0x00` / `0x55 0x00 0x01` / `0x55 0x00 0x02 flags crc` 进入协商、
 legacy v1 的 50 ms 超时、v2 坏 CRC、v2 半帧超时、100000 次随机 fuzz。
+Phase 22 追加：慢速逐字节输入（>10 ms 间隔）不丢整行；H1 长度字节 0 立即
+回 IDLE、不吞后续命令；H1 半帧 100 ms 超时后下一条命令正常解析。增强帧
+向量使用真实帧头 0xF4（0x80 + 't'）。
 
 该文件是 `firmware/Source/USB_Device/App/usbd_cdc_if.c` 中 ASCII 分发逻辑的
 逐行镜像；固件解析器改动时必须同步。v2 进入记录复用 `slcan_bin_decode_enter()`，
@@ -229,6 +232,9 @@ CAN/USB 记录桩；不模拟硬件。覆盖：
 - 139 字节扩展 FD 64 B 行（`SLCAN_MTU` 边界）；
 - DLC 表 0..15、越界 16/0xFFFFFFFF；标准/FD/扩展/RTR 输出逐字节比对；
 - `Y0`/`Y6`/`YA` 回 `\a` 且不调用 setter；`Y1..Y5` 正常；`SD`/`SE` 边界。
+- Phase 22：经典帧 DLC 9..15 归一化为 8 字节（不再上报 Message RAM 残留）；
+  CAN TX 池分配失败（`stub_alloc_fail`）时 V/E/S/H/M 等命令仍成功、帧命令
+  干净回 BEL。
 
 ## 8. Host 微基准（Phase 8）
 
