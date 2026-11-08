@@ -45,6 +45,23 @@ jobs:
             firmware/Source/Bsp/can_tx_account.c
           /tmp/can_tx_account_test
 
+          clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+            -I tests/host/stubs \
+            -I firmware/Source/Middlewares/ST/STM32_USB_Device_Library/Class/CDC/Inc \
+            -I firmware/Source/Middlewares/ST/STM32_USB_Device_Library/Core/Inc \
+            -I firmware/Source/Middlewares/ST/STM32_USB_Device_Library/Class/CDC/Src \
+            -o /tmp/usbd_cdc_wlength_test \
+            tests/host/usbd_cdc_wlength_test.c
+          /tmp/usbd_cdc_wlength_test
+
+          clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+            -I tests/host/stubs \
+            -I firmware/Source/Middlewares/ST/STM32_USB_Device_Library/Core/Inc \
+            -o /tmp/usbd_epreq_test \
+            tests/host/usbd_epreq_test.c \
+            firmware/Source/Middlewares/ST/STM32_USB_Device_Library/Core/Src/usbd_ctlreq.c
+          /tmp/usbd_epreq_test
+
       - name: ASCII command parser (compat and product identities)
         run: |
           for identity in 0 1; do

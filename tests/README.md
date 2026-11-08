@@ -23,7 +23,16 @@ Phase 22 追加：慢速逐字节输入（>10 ms 间隔）不丢整行；H1 长�
 （0x123）；超过 0x7FF 的标准 ID 会被真实解析器拒绝。
 Phase 23 追加：无 CR 残行/超长 DISCARD 在 1 s 空闲后放弃、下一条命令
 可解析；H1 100 ms 计时按字节刷新（60 ms/字节、总时长 >100 ms 的慢帧
-仍完整）；字节间隙 >100 ms 仍丢弃半帧。镜像必须与
+仍完整）；字节间隙 >100 ms 仍丢弃半帧。
+Phase 26 追加：H1 半帧超时后，剩余 payload 按声明长度丢弃（长度字节
+未到时先消费长度字节再丢弃），帧尾不会被重新解析成 ASCII 命令或新
+H1 帧；危险尾部 `"C\r"` 不再触发解析，随后新命令正常。
+Phase 26 复核修正：只有已知 H1 帧头（0xC2..0xF4）在 PARSE_RAW_LENGTH /
+PARSE_RAW_DISCARD_LENGTH 中重同步，其它 >136 仍按非法长度丢弃；丢弃态对
+“已知帧头 + 合法长度”做保守预判，并在每条 USB 消息首字节重新武装；
+预判 pending 已结束被放弃帧时当前字节重新处理；两个丢弃态 1 s 空闲超时
+并按字节刷新。payload 恰好匹配帧头+长度时可能误判、1 s 后恢复的旧帧尾
+按新输入解析，是协议无显式 abort 的取舍。镜像必须与
 `firmware/Source/USB_Device/App/usbd_cdc_if.c` 同步。
 
 该文件是 `firmware/Source/USB_Device/App/usbd_cdc_if.c` 中 ASCII 分发逻辑的
@@ -187,10 +196,11 @@ compat（显式）为 `firmware/build-compat/firmware-compat.elf/.hex/.map`。
 
 无本机工具链时用 `firmware/scripts/build_arm.sh`（Docker；默认 product，
 `USB_IDENTITY=compat` 环境变量选择 compat）。CI 见
-`.github/workflows/ci.yml`，会跑本文件的 1–5 节、第 9 节（Phase 23 TX
-记账）、第 7 节（两身份）、默认 product 与显式 compat 两个 ARM 变体、
-对应 `size` 和 `strings` 品牌隔离检查，并上传两组 `elf/hex/map`。第 8 节
-的微基准不进 CI（数字依赖宿主 CPU）。
+`.github/workflows/ci.yml`，会跑本文件的 1–5 节、第 7 节（两身份）、
+第 9 节（Phase 23 TX 记账）、第 11 节（Phase 25/27 USB 回归）、默认
+product 与显式 compat 两个 ARM 变体、对应 `size` 和 `strings` 品牌隔离
+检查，并上传两组 `elf/hex/map`。第 8 节的微基准不进 CI（数字依赖宿主
+CPU）。
 
 2026-11-06 Phase 12 实测（Docker Ubuntu 22.04 + arm-none-eabi-gcc 10.3，
 Phase 10 的 host 用例全部保持不变并通过）：
@@ -307,3 +317,51 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
    清零，不会因历史 1 次误入安全模式。
 7. **时钟失败停车**：让 `SystemClock_Config()` 持续失败（HSE 断开等），
    第 4 次应停车而不是无限复位；LED 可观察，调试器可读 `.noinit`。
+8. **H1 超时重同步**：H1 帧跨 USB 包发送，中间停顿 >100 ms 后分别验证：
+   (a) 恢复剩余 payload（含 `"C\r"`）→ 不执行命令；
+   (b) 停顿后重传完整帧（帧头在停顿后的第一条 USB 消息）→ 帧解析；
+   (c) 重传前夹一个在途 tail 字节 → 仍重同步；
+   (d) 帧头后、长度字节前停顿，再发完整帧 → 帧解析；
+   (e) 60 ms/字节慢帧仍完整；
+   (f) 长度字节前停顿后发 ASCII 命令 → 记录协议歧义（最多 1 s/137 字节
+       黑洞后恢复）。与 host 镜像结果对照。
+9. **USB 端点地址 P1**：在 ADDRESSED/CONFIGURED 态发
+   SET_FEATURE/CLEAR_FEATURE endpoint，`wIndex=0x0018/0x0009/0x00A2`
+   等 → 设备 STALL、不重启、`pClassData` 不变、CDC 继续收发；合法
+   endpoint 0x01/0x82 行为正常；USB fuzz 10 min 无 HardFault。
+10. **CDC 类 OUT wLength（P0）**：主机发 `bmRequestType=0x21`、
+    `wLength=0xFFFF` 的类 OUT 请求 → STALL、不重启、重新枚举正常、
+    0x8A uptime 连续；随后合法 SET_LINE_CODING（wLength=7）成功。
+
+## 11. USB class/core host 回归（Phase 25/27）
+
+Phase 25 的 CDC 类 OUT wLength 修复：
+
+```sh
+clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+  -I tests/host/stubs \
+  -I firmware/Source/Middlewares/ST/STM32_USB_Device_Library/Class/CDC/Inc \
+  -I firmware/Source/Middlewares/ST/STM32_USB_Device_Library/Core/Inc \
+  -I firmware/Source/Middlewares/ST/STM32_USB_Device_Library/Class/CDC/Src \
+  -o /tmp/usbd_cdc_wlength_test tests/host/usbd_cdc_wlength_test.c
+/tmp/usbd_cdc_wlength_test
+```
+
+覆盖：`wLength` 8/64/0xFFFF 在 arm EP0 前被 STALL、7 字节边界、
+零长度/IN/标准请求不变、NULL 句柄；修复前对旧 `usbd_cdc.c` 15 项失败。
+
+Phase 27 的端点地址修复：
+
+```sh
+clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+  -I tests/host/stubs \
+  -I firmware/Source/Middlewares/ST/STM32_USB_Device_Library/Core/Inc \
+  -o /tmp/usbd_epreq_test tests/host/usbd_epreq_test.c \
+  firmware/Source/Middlewares/ST/STM32_USB_Device_Library/Core/Src/usbd_ctlreq.c
+/tmp/usbd_epreq_test
+```
+
+覆盖：保留位 GET_STATUS/SET/CLEAR 被 STALL、合法端点行为不变、端点
+8–15 的 SET/CLEAR_FEATURE 回 Request Error；修复前 UBSan 报
+`index 34 out of bounds` 且 7 项失败。HAL PCD 寄存器路径不在 host
+覆盖内，见 §10 第 9 项。两个测试都在 CI 中运行。

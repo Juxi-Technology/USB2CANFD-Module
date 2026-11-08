@@ -204,6 +204,16 @@ USBD_StatusTypeDef USBD_StdItfReq(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef
   return ret;
 }
 
+/* [Phase 27] An endpoint is implemented only if its .is_used flag is set. */
+static int USBD_EP_IsUsed(USBD_HandleTypeDef *pdev, uint8_t ep_addr)
+{
+  if ((ep_addr & 0x80U) == 0x80U)
+  {
+    return (pdev->ep_in[ep_addr & 0x0FU].is_used != 0U);
+  }
+  return (pdev->ep_out[ep_addr & 0x0FU].is_used != 0U);
+}
+
 /**
   * @brief  USBD_StdEPReq
   *         Handle standard usb endpoint requests
@@ -217,6 +227,16 @@ USBD_StatusTypeDef USBD_StdEPReq(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef 
   uint8_t ep_addr;
   USBD_StatusTypeDef ret = USBD_OK;
   ep_addr = LOBYTE(req->wIndex);
+
+  /* [Phase 27] Endpoint address bits 4..6 are reserved. Reject them here so
+     they cannot alias ep_in[]/ep_out[] onto unrelated handle fields (the
+     GET_STATUS path) or reach the PCD with an out-of-range endpoint number
+     (SET_FEATURE/CLEAR_FEATURE). */
+  if ((ep_addr & 0x70U) != 0U)
+  {
+    USBD_CtlError(pdev, req);
+    return USBD_FAIL;
+  }
 
   switch (req->bmRequest & USB_REQ_TYPE_MASK)
   {
@@ -248,6 +268,11 @@ USBD_StatusTypeDef USBD_StdEPReq(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef 
               {
                 if ((ep_addr != 0x00U) && (ep_addr != 0x80U) && (req->wLength == 0x00U))
                 {
+                  if (USBD_EP_IsUsed(pdev, ep_addr) == 0)
+                  {
+                    USBD_CtlError(pdev, req);
+                    break;
+                  }
                   (void)USBD_LL_StallEP(pdev, ep_addr);
                 }
               }
@@ -282,6 +307,11 @@ USBD_StatusTypeDef USBD_StdEPReq(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef 
               {
                 if ((ep_addr & 0x7FU) != 0x00U)
                 {
+                  if (USBD_EP_IsUsed(pdev, ep_addr) == 0)
+                  {
+                    USBD_CtlError(pdev, req);
+                    break;
+                  }
                   (void)USBD_LL_ClearStallEP(pdev, ep_addr);
                 }
                 (void)USBD_CtlSendStatus(pdev);
@@ -304,8 +334,8 @@ USBD_StatusTypeDef USBD_StdEPReq(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef 
                 USBD_CtlError(pdev, req);
                 break;
               }
-              pep = ((ep_addr & 0x80U) == 0x80U) ? &pdev->ep_in[ep_addr & 0x7FU] : \
-                    &pdev->ep_out[ep_addr & 0x7FU];
+              pep = ((ep_addr & 0x80U) == 0x80U) ? &pdev->ep_in[ep_addr & 0x0FU] : \
+                    &pdev->ep_out[ep_addr & 0x0FU];
 
               pep->status = 0x0000U;
 
@@ -330,8 +360,8 @@ USBD_StatusTypeDef USBD_StdEPReq(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef 
                 }
               }
 
-              pep = ((ep_addr & 0x80U) == 0x80U) ? &pdev->ep_in[ep_addr & 0x7FU] : \
-                    &pdev->ep_out[ep_addr & 0x7FU];
+              pep = ((ep_addr & 0x80U) == 0x80U) ? &pdev->ep_in[ep_addr & 0x0FU] : \
+                    &pdev->ep_out[ep_addr & 0x0FU];
 
               if ((ep_addr == 0x00U) || (ep_addr == 0x80U))
               {

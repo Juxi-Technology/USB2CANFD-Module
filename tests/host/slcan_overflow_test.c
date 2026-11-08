@@ -33,6 +33,8 @@ typedef enum {
     PARSE_SLCAN,
     PARSE_RAW_LENGTH,
     PARSE_RAW,
+    PARSE_RAW_DISCARD_LENGTH, /* [Phase 26] timeout before length byte */
+    PARSE_RAW_DISCARD,        /* [Phase 26] discard declared payload */
     PARSE_DISCARD,
     PARSE_BULK_MAGIC,      /* [Phase 2] 0x55 seen, waiting for 0x00 */
     PARSE_BULK_ENTER_VER,  /* [Phase 3] 55 00 seen, waiting for version */
@@ -43,6 +45,10 @@ typedef struct {
     ParseState state;
     uint16_t data_index;
     uint16_t raw_length;
+    uint16_t raw_discard;       /* [Phase 26] abandoned H1 payload left */
+    uint8_t raw_discard_first;  /* [Phase 26] resync lookahead 0/1/2 */
+    uint8_t raw_discard_pending;
+    uint32_t raw_discard_pending_ms;
     uint8_t *data;              /* exactly SLCAN_MTU bytes */
     int enhance;
     unsigned parse_calls;       /* slcan_parse_str() calls */
@@ -134,9 +140,23 @@ static void bulk_note_crc_error_stub(void)
 
 /* --- mirror of the fixed usbrxTask() parser ---------------------------- */
 
+/* [Phase 26] H1 headers are 0x80 + t/T/r/R/d/D/b/B. */
+static int mirror_is_h1_header(uint8_t byte)
+{
+    return (byte == 0xC2U) || (byte == 0xC4U) || (byte == 0xD2U) ||
+           (byte == 0xD4U) || (byte == 0xE2U) || (byte == 0xE4U) ||
+           (byte == 0xF2U) || (byte == 0xF4U);
+}
+
 static void feed(Parser *p, const uint8_t *buf, uint32_t len)
 {
     g_cur = p;
+    /* [Phase 26] re-arm the retransmit lookahead at the start of each USB
+     * message so a retry after in-flight tail bytes can still resync */
+    if ((p->state == PARSE_RAW_DISCARD) && (p->raw_discard_first == 0U))
+    {
+        p->raw_discard_first = 1U;
+    }
     for (uint32_t i = 0; i < len; i++)
     {
         uint8_t byte = buf[i];
@@ -278,6 +298,14 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
         {
             /* [Phase 23] refresh the H1 timer per byte */
             p->raw_pending_ms = p->now_ms;
+            /* [Phase 26] only a known H1 header resyncs; other >136 bytes
+             * remain invalid lengths and are dropped */
+            if ((byte > (SLCAN_MTU - 3)) && (mirror_is_h1_header(byte) != 0))
+            {
+                p->data_index = 0;
+                p->state = PARSE_IDLE;
+                goto reprocess;
+            }
             p->raw_length = (uint16_t)byte + 2U;
             /* [Phase 22] length 0 would make PARSE_RAW unreachable
              * (data_index is already 2 when raw_length == 2). */
@@ -311,6 +339,80 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
                     }
                     p->state = PARSE_IDLE;
                 }
+            }
+        }
+        else if (p->state == PARSE_RAW_DISCARD_LENGTH)
+        {
+            /* [Phase 26] only a known H1 header resyncs; other >136 bytes
+             * remain invalid lengths and are dropped */
+            if ((byte > (SLCAN_MTU - 3)) && (mirror_is_h1_header(byte) != 0))
+            {
+                p->raw_discard = 0;
+                p->raw_discard_first = 0;
+                p->state = PARSE_IDLE;
+                goto reprocess;
+            }
+            p->raw_length = (uint16_t)byte + 2U;
+            if ((byte == 0U) || (p->raw_length > (SLCAN_MTU - 1)))
+            {
+                p->state = PARSE_IDLE;
+            }
+            else
+            {
+                p->raw_discard = byte;
+                p->raw_discard_first = 1U;
+                p->raw_discard_pending_ms = p->now_ms;
+                p->state = PARSE_RAW_DISCARD;
+            }
+        }
+        else if (p->state == PARSE_RAW_DISCARD)
+        {
+            /* [Phase 26] discard the abandoned tail; a known H1 header followed
+             * by a valid length is treated as a retransmitted frame */
+            uint8_t first = p->raw_discard_first;
+
+            p->raw_discard_first = 0U;
+            if ((first == 1U) && (mirror_is_h1_header(byte) != 0))
+            {
+                p->raw_discard_pending = byte;
+                p->raw_discard_first = 2U;
+                p->raw_discard_pending_ms = p->now_ms;
+            }
+            else if ((first == 2U) &&
+                     (byte != 0U) && (byte <= (SLCAN_MTU - 3)))
+            {
+                p->data[0] = p->raw_discard_pending;
+                p->data_index = 1U;
+                p->raw_discard = 0U;
+                p->raw_discard_first = 0U;
+                p->state = PARSE_RAW_LENGTH;
+                goto reprocess;
+            }
+            else
+            {
+                /* [Phase 26] debit the held byte first; if it closed the
+                 * abandoned frame, the current byte is new input */
+                if (first == 2U)
+                {
+                    if (p->raw_discard > 0U)
+                    {
+                        p->raw_discard--;
+                    }
+                    if (p->raw_discard == 0U)
+                    {
+                        p->state = PARSE_IDLE;
+                        goto reprocess;
+                    }
+                }
+                if (p->raw_discard > 0U)
+                {
+                    p->raw_discard--;
+                }
+                if (p->raw_discard == 0U)
+                {
+                    p->state = PARSE_IDLE;
+                }
+                p->raw_discard_pending_ms = p->now_ms;
             }
         }
         else if (p->state == PARSE_DISCARD)
@@ -358,6 +460,30 @@ static void parser_tick(Parser *p, uint32_t ms)
     else if ((p->state == PARSE_RAW_LENGTH || p->state == PARSE_RAW) &&
              (p->now_ms - p->raw_pending_ms) >= SLCAN_BULK_TIMEOUT_MS)
     {
+        /* [Phase 26] do not return to IDLE: the frame tail must not be
+         * reinterpreted as a new command/frame. If the length byte was
+         * received, discard the declared remainder; otherwise wait for the
+         * length byte and discard its payload. */
+        if (p->state == PARSE_RAW)
+        {
+            p->raw_discard = (uint16_t)(p->raw_length - p->data_index);
+            p->raw_discard_first = 1U;
+            p->raw_discard_pending_ms = p->now_ms;
+            p->state = PARSE_RAW_DISCARD;
+        }
+        else
+        {
+            p->raw_discard_first = 0U;
+            p->raw_discard_pending_ms = p->now_ms;
+            p->state = PARSE_RAW_DISCARD_LENGTH;
+        }
+    }
+    else if ((p->state == PARSE_RAW_DISCARD_LENGTH ||
+              p->state == PARSE_RAW_DISCARD) &&
+             (p->now_ms - p->raw_discard_pending_ms) >= SLCAN_LINE_IDLE_TIMEOUT_MS)
+    {
+        p->raw_discard = 0;
+        p->raw_discard_first = 0;
         p->state = PARSE_IDLE;
     }
     else if ((p->state == PARSE_SLCAN || p->state == PARSE_DISCARD) &&
@@ -401,6 +527,16 @@ static void parser_sanity(const Parser *p, const char *where)
     {
         failures++;
         printf("FAIL: %s: raw_length=%u out of range in PARSE_RAW\n", where, p->raw_length);
+    }
+    if (p->raw_discard > (SLCAN_MTU - 3))
+    {
+        failures++;
+        printf("FAIL: %s: raw_discard=%u out of range\n", where, p->raw_discard);
+    }
+    if (p->raw_discard_first > 2U)
+    {
+        failures++;
+        printf("FAIL: %s: raw_discard_first=%u\n", where, p->raw_discard_first);
     }
 }
 
@@ -556,11 +692,11 @@ static void test_h1_zero_length_resync(void)
     parser_free(&p);
 }
 
-/* [Phase 22] A half H1 frame times out (100 ms) and the following line is
- * parsed normally instead of being appended to the stale raw frame. */
+/* [Phase 26] A half H1 frame times out after 100 ms; the declared remaining
+ * payload is discarded, not parsed as a new command/frame. */
 static void test_h1_partial_times_out(void)
 {
-    const uint8_t partial[] = {0xF4, 0x05, 0xAA}; /* needs 7 bytes total */
+    const uint8_t partial[] = {0xF4, 0x05, 0xAA}; /* raw_length 7, 3 received */
     Parser p;
 
     printf("case: H1 partial frame idle timeout\n");
@@ -568,9 +704,13 @@ static void test_h1_partial_times_out(void)
     feed(&p, partial, sizeof(partial));
     check(p.state == PARSE_RAW, "partial frame waits for data");
     parser_tick(&p, 150);
-    check(p.state == PARSE_IDLE, "partial frame timed out");
+    check(p.state == PARSE_RAW_DISCARD, "partial frame switches to discard");
+    check(p.raw_discard == 4, "remaining payload count is 4");
+    feed(&p, (const uint8_t *)"C\rXX", 4); /* dangerous tail: 'C' + CR */
+    check(p.parse_calls == 0, "frame tail is not parsed as a command");
+    check(p.state == PARSE_IDLE, "discard ends after the declared payload");
     feed(&p, (const uint8_t *)"V\r", 2);
-    check(p.parse_calls == 1, "next command parsed after partial timeout");
+    check(p.parse_calls == 1, "next command parses after the discard");
     parser_sanity(&p, "H1 partial timeout");
     parser_free(&p);
 }
@@ -637,21 +777,247 @@ static void test_h1_slow_frame_survives(void)
     parser_free(&p);
 }
 
-/* [Phase 23] A gap longer than 100 ms still aborts the half frame, and the
- * following ASCII command is parsed normally. */
+/* [Phase 26] A gap longer than 100 ms aborts the half frame; the declared
+ * remaining payload is discarded so its bytes cannot execute as a command. */
 static void test_h1_gap_timeout(void)
 {
-    const uint8_t head[] = {0xF4, 0x03, 0xAA};
+    const uint8_t head[] = {0xF4, 0x03, 0xAA}; /* raw_length 5, 3 received */
     Parser p;
 
-    printf("case: H1 gap > 100 ms aborts mid-frame\n");
+    printf("case: H1 gap > 100 ms discards the declared tail\n");
     parser_init(&p, 1);
     feed(&p, head, sizeof(head));
     parser_tick(&p, 101);
-    check(p.state == PARSE_IDLE, "H1 frame aborted after gap");
+    check(p.state == PARSE_RAW_DISCARD, "H1 gap switches to discard");
+    check(p.raw_discard == 2, "remaining payload count is 2");
+    feed(&p, (const uint8_t *)"C\r", 2); /* would close CAN if parsed */
+    check(p.parse_calls == 0, "H1 frame tail not parsed as ASCII");
+    check(p.state == PARSE_IDLE, "discard ends after the declared payload");
     feed(&p, (const uint8_t *)"V\r", 2);
-    check(p.parse_calls == 1, "ASCII command parsed after H1 gap");
+    check(p.parse_calls == 1, "ASCII command parses after the discard");
     parser_sanity(&p, "H1 gap timeout");
+    parser_free(&p);
+}
+
+/* [Phase 26] If the gap happens before the H1 length byte, the next byte is
+ * consumed as the length and its declared payload is discarded. */
+static void test_h1_length_gap_timeout(void)
+{
+    const uint8_t head[] = {0xF4}; /* header only */
+    const uint8_t length_byte[] = {0x03};
+    Parser p;
+
+    printf("case: H1 gap before the length byte\n");
+    parser_init(&p, 1);
+    feed(&p, head, sizeof(head));
+    parser_tick(&p, 101);
+    check(p.state == PARSE_RAW_DISCARD_LENGTH, "gap waits for the length byte");
+    feed(&p, length_byte, sizeof(length_byte));
+    check(p.state == PARSE_RAW_DISCARD, "length byte switches to discard");
+    check(p.raw_discard == 3, "payload count comes from the length byte");
+    feed(&p, (const uint8_t *)"C\rX", 3);
+    check(p.parse_calls == 0, "payload tail not parsed as a command");
+    check(p.state == PARSE_IDLE, "discard ends after the declared payload");
+    feed(&p, (const uint8_t *)"V\r", 2);
+    check(p.parse_calls == 1, "next command parses after the discard");
+    parser_sanity(&p, "H1 length gap timeout");
+    parser_free(&p);
+}
+
+/* [Phase 26] A retransmitted full frame after a header-only gap is reparsed
+ * from its header instead of being consumed as a length. */
+static void test_h1_length_gap_retransmit(void)
+{
+    const uint8_t head[] = {0xF4};
+    const uint8_t retry[] = {0xF4, 0x03, 0x23, 0x01, 0x00};
+    Parser p;
+
+    printf("case: H1 header-only gap then retransmitted frame\n");
+    parser_init(&p, 1);
+    feed(&p, head, sizeof(head));
+    parser_tick(&p, 101);
+    check(p.state == PARSE_RAW_DISCARD_LENGTH, "gap waits for the length byte");
+    feed(&p, retry, sizeof(retry));
+    check(p.eh_parse_calls == 1, "retransmitted frame parsed");
+    check(p.parse_calls == 0, "retransmitted frame not parsed as ASCII");
+    check(p.state == PARSE_IDLE, "retransmitted frame ends in PARSE_IDLE");
+    parser_sanity(&p, "H1 length gap retransmit");
+    parser_free(&p);
+}
+
+/* [Phase 26] A frame retransmitted after a partial-frame gap is recognized
+ * by its known header + valid length and reparsed. */
+static void test_h1_discard_retransmit(void)
+{
+    const uint8_t partial[] = {0xF4, 0x03, 0xAA}; /* remaining payload 2 */
+    const uint8_t retry[] = {0xF4, 0x03, 0x23, 0x01, 0x00};
+    Parser p;
+
+    printf("case: H1 partial frame then retransmitted frame\n");
+    parser_init(&p, 1);
+    feed(&p, partial, sizeof(partial));
+    parser_tick(&p, 150);
+    check(p.state == PARSE_RAW_DISCARD, "partial frame in discard");
+    check(p.raw_discard == 2, "remaining payload count is 2");
+    feed(&p, retry, sizeof(retry));
+    check(p.eh_parse_calls == 1, "retransmitted frame parsed");
+    check(p.parse_calls == 0, "retransmitted frame not parsed as ASCII");
+    check(p.state == PARSE_IDLE, "retransmitted frame ends in PARSE_IDLE");
+    parser_sanity(&p, "H1 discard retransmit");
+    parser_free(&p);
+}
+
+/* [Phase 26] When the held lookahead byte is the last abandoned payload byte,
+ * the next byte is provably new input and must be reprocessed, not eaten. */
+static void test_h1_discard_one_byte_retransmit(void)
+{
+    const uint8_t partial[] = {0xE4, 0x01}; /* raw_length 3, 1 byte outstanding */
+    const uint8_t tail_then_retry[] = {0xC2, 0xF4, 0x03, 0x23, 0x01, 0x00};
+    Parser p;
+
+    printf("case: H1 one-byte tail then retransmitted frame\n");
+    parser_init(&p, 1);
+    feed(&p, partial, sizeof(partial));
+    parser_tick(&p, 101);
+    check(p.state == PARSE_RAW_DISCARD, "one outstanding byte in discard");
+    check(p.raw_discard == 1, "remaining payload count is 1");
+    feed(&p, tail_then_retry, sizeof(tail_then_retry));
+    check(p.eh_parse_calls == 1, "retransmitted frame parsed after the tail");
+    check(p.parse_calls == 0, "retransmitted frame not parsed as ASCII");
+    check(p.state == PARSE_IDLE, "retransmitted frame ends in PARSE_IDLE");
+    parser_sanity(&p, "H1 one-byte tail retransmit");
+    parser_free(&p);
+}
+
+/* [Phase 26] The lookahead is re-armed at each USB message, so a retry that
+ * follows in-flight tail bytes can still resync. */
+static void test_h1_discard_after_tail_retransmit(void)
+{
+    const uint8_t partial[] = {0xE4, 0x03, 0xAA}; /* remaining payload 2 */
+    const uint8_t tail[] = {0x22};
+    const uint8_t retry[] = {0xF4, 0x03, 0x23, 0x01, 0x00};
+    Parser p;
+
+    printf("case: H1 in-flight tail byte then retransmitted frame\n");
+    parser_init(&p, 1);
+    feed(&p, partial, sizeof(partial));
+    parser_tick(&p, 150);
+    check(p.state == PARSE_RAW_DISCARD, "partial frame in discard");
+    feed(&p, tail, sizeof(tail)); /* one in-flight tail byte, new message */
+    check(p.state == PARSE_RAW_DISCARD, "tail byte discarded");
+    check(p.raw_discard == 1, "one payload byte left");
+    feed(&p, retry, sizeof(retry)); /* retry starts a new USB message */
+    check(p.eh_parse_calls == 1, "retransmitted frame parsed after the tail");
+    check(p.parse_calls == 0, "retransmitted frame not parsed as ASCII");
+    check(p.state == PARSE_IDLE, "retransmitted frame ends in PARSE_IDLE");
+    parser_sanity(&p, "H1 tail then retransmit");
+    parser_free(&p);
+}
+
+/* [Phase 26] A retransmitted header arriving in the live PARSE_RAW_LENGTH
+ * state is reparsed instead of being consumed as an invalid length. */
+static void test_h1_length_retransmit_before_timeout(void)
+{
+    const uint8_t head[] = {0xF4};
+    const uint8_t retry[] = {0xF4, 0x03, 0x23, 0x01, 0x00};
+    Parser p;
+
+    printf("case: H1 retransmit before the timeout\n");
+    parser_init(&p, 1);
+    feed(&p, head, sizeof(head));
+    check(p.state == PARSE_RAW_LENGTH, "header waits for a length");
+    feed(&p, retry, sizeof(retry));
+    check(p.eh_parse_calls == 1, "retransmitted frame parsed");
+    check(p.parse_calls == 0, "retransmitted frame not parsed as ASCII");
+    check(p.state == PARSE_IDLE, "retransmitted frame ends in PARSE_IDLE");
+    parser_sanity(&p, "H1 length retransmit");
+    parser_free(&p);
+}
+
+/* [Phase 26] The discard states must not swallow input forever when the host
+ * stops sending the abandoned tail. */
+static void test_h1_discard_idle_timeout(void)
+{
+    const uint8_t partial[] = {0xF4, 0x05, 0xAA}; /* remaining payload 4 */
+    Parser p;
+
+    printf("case: H1 discard idle timeout\n");
+    parser_init(&p, 1);
+    feed(&p, partial, sizeof(partial));
+    parser_tick(&p, 150);
+    check(p.state == PARSE_RAW_DISCARD, "partial frame in discard");
+    parser_tick(&p, SLCAN_LINE_IDLE_TIMEOUT_MS - 1U);
+    check(p.state == PARSE_RAW_DISCARD, "discard holds before 1 s");
+    parser_tick(&p, 1U);
+    check(p.state == PARSE_IDLE, "discard times out at 1 s");
+    feed(&p, (const uint8_t *)"V\r", 2);
+    check(p.parse_calls == 1, "command parses after the discard timeout");
+    parser_sanity(&p, "H1 discard idle timeout");
+    parser_free(&p);
+}
+
+/* [Phase 26] Every discarded byte refreshes the 1 s timer; a slow tail must
+ * not be cut short (and a missing refresh must fail this test). */
+static void test_h1_discard_refresh(void)
+{
+    const uint8_t partial[] = {0xF4, 0x05, 0xAA}; /* remaining payload 4 */
+    const uint8_t tail[] = {0x22};
+    Parser p;
+
+    printf("case: H1 discard timer refreshes per byte\n");
+    parser_init(&p, 1);
+    feed(&p, partial, sizeof(partial));
+    parser_tick(&p, 150);
+    check(p.state == PARSE_RAW_DISCARD, "partial frame in discard");
+    parser_tick(&p, 500);
+    check(p.state == PARSE_RAW_DISCARD, "discard holds at 500 ms");
+    feed(&p, tail, sizeof(tail));
+    check(p.state == PARSE_RAW_DISCARD, "tail byte discarded");
+    parser_tick(&p, SLCAN_LINE_IDLE_TIMEOUT_MS - 1U);
+    check(p.state == PARSE_RAW_DISCARD, "timer refreshed by the tail byte");
+    parser_tick(&p, 1U);
+    check(p.state == PARSE_IDLE, "timeout after 1 s of silence");
+    feed(&p, (const uint8_t *)"V\r", 2);
+    check(p.parse_calls == 1, "command parses after the timeout");
+    parser_free(&p);
+}
+
+static void test_h1_length_idle_timeout(void)
+{
+    const uint8_t head[] = {0xF4};
+    Parser p;
+
+    printf("case: H1 length-wait idle timeout\n");
+    parser_init(&p, 1);
+    feed(&p, head, sizeof(head));
+    parser_tick(&p, 101);
+    check(p.state == PARSE_RAW_DISCARD_LENGTH, "gap waits for the length byte");
+    parser_tick(&p, SLCAN_LINE_IDLE_TIMEOUT_MS - 1U);
+    check(p.state == PARSE_RAW_DISCARD_LENGTH, "length wait holds before 1 s");
+    parser_tick(&p, 1U);
+    check(p.state == PARSE_IDLE, "length wait times out at 1 s");
+    feed(&p, (const uint8_t *)"V\r", 2);
+    check(p.parse_calls == 1, "command parses after the timeout");
+    parser_sanity(&p, "H1 length idle timeout");
+    parser_free(&p);
+}
+
+static void test_h1_length_zero_after_gap(void)
+{
+    const uint8_t head[] = {0xF4};
+    const uint8_t zero[] = {0x00};
+    Parser p;
+
+    printf("case: H1 zero length after a gap\n");
+    parser_init(&p, 1);
+    feed(&p, head, sizeof(head));
+    parser_tick(&p, 101);
+    check(p.state == PARSE_RAW_DISCARD_LENGTH, "gap waits for the length byte");
+    feed(&p, zero, sizeof(zero));
+    check(p.state == PARSE_IDLE, "zero length resyncs");
+    feed(&p, (const uint8_t *)"V\r", 2);
+    check(p.parse_calls == 1, "command parses after the zero length");
+    parser_sanity(&p, "H1 length zero after gap");
     parser_free(&p);
 }
 
@@ -801,6 +1167,16 @@ int main(void)
     test_discard_idle_timeout();
     test_h1_slow_frame_survives();
     test_h1_gap_timeout();
+    test_h1_length_gap_timeout();
+    test_h1_length_gap_retransmit();
+    test_h1_discard_retransmit();
+    test_h1_discard_one_byte_retransmit();
+    test_h1_discard_after_tail_retransmit();
+    test_h1_length_retransmit_before_timeout();
+    test_h1_discard_idle_timeout();
+    test_h1_discard_refresh();
+    test_h1_length_idle_timeout();
+    test_h1_length_zero_after_gap();
     test_bulk_enter_detection();
     test_fuzz();
 

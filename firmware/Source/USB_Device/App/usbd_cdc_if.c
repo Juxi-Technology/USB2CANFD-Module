@@ -193,6 +193,8 @@ typedef enum {
     PARSE_SLCAN,
     PARSE_RAW_LENGTH,
     PARSE_RAW,
+    PARSE_RAW_DISCARD_LENGTH, // [Phase 26] H1 超时：长度字节未到
+    PARSE_RAW_DISCARD,        // [Phase 26] H1 超时：丢弃声明的剩余 payload
     PARSE_DISCARD,
     PARSE_BULK_MAGIC,      // [Phase 2] 已收到 0x55，等待 0x00
     PARSE_BULK_ENTER_VER,  // [Phase 3] 已收到 55 00，等待版本字节
@@ -207,6 +209,13 @@ static ParseState usbrx_parse_state = PARSE_IDLE;
 static uint32_t usbrx_magic_ms = 0U;
 static uint32_t usbrx_raw_ms = 0U;
 static uint32_t usbrx_line_ms = 0U;
+/* [Phase 26] 被放弃 H1 帧仍待丢弃的 payload 字节数。 */
+static uint16_t usbrx_raw_discard = 0U;
+/* [Phase 26] 丢弃态重同步预判：first=1 时等待第二字节，pending 保存第一
+ * 字节；ms 是丢弃态最后一次活动的时刻，用于 1 s 空闲超时。 */
+static uint8_t usbrx_raw_discard_first = 0U;
+static uint8_t usbrx_raw_discard_pending = 0U;
+static uint32_t usbrx_raw_discard_ms = 0U;
 /* USER CODE END PV */
 
 /** @addtogroup STM32_USB_OTG_DEVICE_LIBRARY
@@ -1475,11 +1484,23 @@ static void usb_rx_reset_session(uint16_t *data_index, uint16_t *raw_length)
     usbrx_parse_state = PARSE_IDLE;
     usbrx_magic_ms = 0U;
     usbrx_raw_ms = 0U;
+    usbrx_raw_discard = 0U;
+    usbrx_raw_discard_first = 0U;
+    usbrx_raw_discard_pending = 0U;
+    usbrx_raw_discard_ms = 0U;
     usbrx_line_ms = 0U;
     *data_index = 0U;
     *raw_length = 0U;
 }
 /* USER CODE END BULK_HELPERS */
+
+/* [Phase 26] H1 帧头是 0x80 + 8 个 ASCII 帧命令（t/T/r/R/d/D/b/B）。 */
+static int usbrx_is_h1_header(uint8_t byte)
+{
+  return (byte == 0xC2U) || (byte == 0xC4U) || (byte == 0xD2U) ||
+         (byte == 0xD4U) || (byte == 0xE2U) || (byte == 0xE4U) ||
+         (byte == 0xF2U) || (byte == 0xF4U);
+}
 
 void usbrxTask(void *argument)
 {
@@ -1556,6 +1577,14 @@ void usbrxTask(void *argument)
           break;
         }
         byte = usb_rx_msg.buf[i];
+
+        // [Phase 26] 复核修正：重传帧可能从一个新的 USB 消息开始；在每条
+        // 消息的首字节重新武装一次预判，避免只在超时后的第一条消息生效。
+        if ((i == 0U) && (usbrx_parse_state == PARSE_RAW_DISCARD) &&
+            (usbrx_raw_discard_first == 0U))
+        {
+          usbrx_raw_discard_first = 1U;
+        }
 
         // [Phase 2] 批量模式：所有字节交给纯逻辑状态机（支持跨 USB 包累积）。
         if (bulk_mode_active)
@@ -1715,13 +1744,21 @@ void usbrxTask(void *argument)
           // [Phase 23] 随每个字节刷新 H1 半帧计时，慢速分片帧不会被
           // 帧首开始计算的 100 ms 超时中途清掉。
           usbrx_raw_ms = HAL_GetTick();
+          // [Phase 26] 复核修正：只有已知 H1 帧头（0xC2..0xF4）才按新输入
+          // 重同步；其它 > SLCAN_MTU-3 的字节仍按非法长度丢弃（保持原语义）。
+          if ((byte > (SLCAN_MTU - 3U)) && (usbrx_is_h1_header(byte) != 0))
+          {
+            data_index = 0U;
+            usbrx_parse_state = PARSE_IDLE;
+            goto reprocess;
+          }
           // [FIX-P0-OVF] raw_length 用 uint16_t 计算：uint8_t 下 0xFE/0xFF + 2
           // 会回绕成 0/1，使 PARSE_RAW 无边界地持续写入 data[]。
           // 合法总长 = 1 字节头 + 1 字节长度 + payload：下界为 2，上界为 SLCAN_MTU-1。
           raw_length = (uint16_t)byte + 2U;
           // [Phase 22] 长度 0 会让 PARSE_RAW 永不完成（raw_length == 2，
           // 写完长度字节后 data_index 已是 2），后续命令会被静默吞掉。
-          if ((byte == 0U) || (raw_length > (SLCAN_MTU - 1)))
+          if ((byte == 0U) || (raw_length > (SLCAN_MTU - 1U)))
           {
             usbrx_parse_state = PARSE_IDLE;
           }
@@ -1753,6 +1790,86 @@ void usbrxTask(void *argument)
               }
               usbrx_parse_state = PARSE_IDLE;
             }
+          }
+        }
+        else if(usbrx_parse_state == PARSE_RAW_DISCARD_LENGTH)
+        {
+          // [Phase 26] H1 半帧超时时长度字节还没到：把下一字节当成长度，
+          // 丢弃它声明的 payload，而不是把帧尾重新解析成命令/新帧。
+          // [Phase 26] 复核修正：只有已知 H1 帧头才重同步；其它 >136 的
+          // 字节不可能是长度，仍按非法长度回 IDLE。
+          if ((byte > (SLCAN_MTU - 3U)) && (usbrx_is_h1_header(byte) != 0))
+          {
+            usbrx_raw_discard = 0U;
+            usbrx_raw_discard_first = 0U;
+            usbrx_parse_state = PARSE_IDLE;
+            goto reprocess;
+          }
+          raw_length = (uint16_t)byte + 2U;
+          if ((byte == 0U) || (raw_length > (SLCAN_MTU - 1U)))
+          {
+            usbrx_parse_state = PARSE_IDLE;
+          }
+          else
+          {
+            usbrx_raw_discard = (uint16_t)byte;
+            usbrx_raw_discard_first = 1U;
+            usbrx_raw_discard_ms = HAL_GetTick();
+            usbrx_parse_state = PARSE_RAW_DISCARD;
+          }
+        }
+        else if(usbrx_parse_state == PARSE_RAW_DISCARD)
+        {
+          // [Phase 26] 丢弃被放弃帧的剩余 payload；计数到 0 后下一字节
+          // 才是新输入。复核修正：主机可能在超时后重传/重启一个新 H1 帧；
+          // 对丢弃态的前两个字节做一次保守预判（已知帧头 + 合法长度），
+          // 命中则重同步到新帧。payload 恰好以“帧头+合法长度”开头的概率
+          // 很低，但这是协议没有显式 abort 时的取舍。
+          uint8_t first = usbrx_raw_discard_first;
+
+          usbrx_raw_discard_first = 0U;
+          if ((first == 1U) && (usbrx_is_h1_header(byte) != 0))
+          {
+            usbrx_raw_discard_pending = byte;
+            usbrx_raw_discard_first = 2U;
+            usbrx_raw_discard_ms = HAL_GetTick();
+          }
+          else if ((first == 2U) &&
+                   (byte != 0U) && (byte <= (SLCAN_MTU - 3U)))
+          {
+            data[0] = usbrx_raw_discard_pending;
+            data_index = 1U;
+            usbrx_raw_discard = 0U;
+            usbrx_raw_discard_first = 0U;
+            usbrx_parse_state = PARSE_RAW_LENGTH;
+            goto reprocess;
+          }
+          else
+          {
+            // [Phase 26] 复核修正：first==2 时 pending 字节还未扣账。先扣
+            // pending；如果它已经结束被放弃帧，当前字节是新输入，必须
+            // 重新处理而不是一起吞掉。
+            if (first == 2U)
+            {
+              if (usbrx_raw_discard > 0U)
+              {
+                usbrx_raw_discard--;
+              }
+              if (usbrx_raw_discard == 0U)
+              {
+                usbrx_parse_state = PARSE_IDLE;
+                goto reprocess;
+              }
+            }
+            if (usbrx_raw_discard > 0U)
+            {
+              usbrx_raw_discard--;
+            }
+            if (usbrx_raw_discard == 0U)
+            {
+              usbrx_parse_state = PARSE_IDLE;
+            }
+            usbrx_raw_discard_ms = HAL_GetTick();
           }
         }
         else if(usbrx_parse_state == PARSE_DISCARD)
@@ -1821,8 +1938,35 @@ void usbrxTask(void *argument)
       {
         // [Phase 23] H1 半帧 100 ms 无新字节则丢弃；计时在每个字节上
         // 刷新（见 PARSE_RAW_LENGTH/PARSE_RAW），慢速分片帧不会被误杀。
+        // [Phase 26] 不能直接回 PARSE_IDLE：帧尾 payload 会被当成新命令/
+        // 新帧。长度已收到时按 raw_length - data_index 丢弃剩余 payload；
+        // 长度未收到时进入 PARSE_RAW_DISCARD_LENGTH 等长度字节。
         if ((HAL_GetTick() - usbrx_raw_ms) >= SLCAN_BULK_TIMEOUT_MS)
         {
+          if (usbrx_parse_state == PARSE_RAW)
+          {
+            usbrx_raw_discard = (uint16_t)(raw_length - data_index);
+            usbrx_raw_discard_first = 1U;
+            usbrx_raw_discard_ms = HAL_GetTick();
+            usbrx_parse_state = PARSE_RAW_DISCARD;
+          }
+          else
+          {
+            usbrx_raw_discard_first = 0U;
+            usbrx_raw_discard_ms = HAL_GetTick();
+            usbrx_parse_state = PARSE_RAW_DISCARD_LENGTH;
+          }
+        }
+      }
+      else if ((usbrx_parse_state == PARSE_RAW_DISCARD_LENGTH) ||
+               (usbrx_parse_state == PARSE_RAW_DISCARD))
+      {
+        // [Phase 26] 丢弃态也要有界：主机放弃帧/重启后不能永久吞输入。
+        if ((HAL_GetTick() - usbrx_raw_discard_ms) >=
+            SLCAN_LINE_IDLE_TIMEOUT_MS)
+        {
+          usbrx_raw_discard = 0U;
+          usbrx_raw_discard_first = 0U;
           usbrx_parse_state = PARSE_IDLE;
         }
       }

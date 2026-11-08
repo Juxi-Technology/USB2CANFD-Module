@@ -607,13 +607,21 @@ uint8_t USBD_LL_IsStallEP(USBD_HandleTypeDef *pdev, uint8_t ep_addr)
 {
   PCD_HandleTypeDef *hpcd = (PCD_HandleTypeDef*) pdev->pData;
 
+  /* [Phase 27] The PCD arrays hold dev_endpoints entries; the raw endpoint
+     address (including reserved bits 4..6) must not index them directly. */
+  if (((ep_addr & 0x70U) != 0U) ||
+      ((ep_addr & 0x0FU) >= hpcd->Init.dev_endpoints))
+  {
+    return 1U;
+  }
+
   if((ep_addr & 0x80) == 0x80)
   {
-    return hpcd->IN_ep[ep_addr & 0x7F].is_stall;
+    return hpcd->IN_ep[ep_addr & 0x0FU].is_stall;
   }
   else
   {
-    return hpcd->OUT_ep[ep_addr & 0x7F].is_stall;
+    return hpcd->OUT_ep[ep_addr & 0x0FU].is_stall;
   }
 }
 

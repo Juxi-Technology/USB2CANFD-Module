@@ -613,10 +613,23 @@ static uint8_t USBD_CDC_Setup(USBD_HandleTypeDef *pdev,
         }
         else
         {
-          hcdc->CmdOpCode = req->bRequest;
-          hcdc->CmdLength = (uint8_t)req->wLength;
+          /* [Phase 25] The host supplies wLength and the HAL control OUT
+             data stage copies up to wLength bytes into hcdc->data without a
+             buffer-size check. CDC class requests are at most
+             CDC_REQ_MAX_DATA_SIZE bytes, so reject anything larger instead of
+             arming the transfer. */
+          if (req->wLength > CDC_REQ_MAX_DATA_SIZE)
+          {
+            USBD_CtlError(pdev, req);
+            ret = USBD_FAIL;
+          }
+          else
+          {
+            hcdc->CmdOpCode = req->bRequest;
+            hcdc->CmdLength = (uint8_t)req->wLength;
 
-          (void)USBD_CtlPrepareRx(pdev, (uint8_t *)hcdc->data, req->wLength);
+            (void)USBD_CtlPrepareRx(pdev, (uint8_t *)hcdc->data, req->wLength);
+          }
         }
       }
       else

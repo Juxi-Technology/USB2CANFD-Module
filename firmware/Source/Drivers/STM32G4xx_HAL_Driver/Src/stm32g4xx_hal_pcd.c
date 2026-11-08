@@ -1445,7 +1445,10 @@ HAL_StatusTypeDef HAL_PCD_EP_SetStall(PCD_HandleTypeDef *hpcd, uint8_t ep_addr)
 {
   PCD_EPTypeDef *ep;
 
-  if (((uint32_t)ep_addr & EP_ADDR_MSK) > hpcd->Init.dev_endpoints)
+  /* [Phase 27] Reject reserved endpoint-address bits and endpoint numbers
+     beyond the PCD's endpoint count; index OUT_ep with a masked address. */
+  if (((ep_addr & 0x70U) != 0U) ||
+      ((ep_addr & 0x0FU) >= hpcd->Init.dev_endpoints))
   {
     return HAL_ERROR;
   }
@@ -1457,7 +1460,7 @@ HAL_StatusTypeDef HAL_PCD_EP_SetStall(PCD_HandleTypeDef *hpcd, uint8_t ep_addr)
   }
   else
   {
-    ep = &hpcd->OUT_ep[ep_addr];
+    ep = &hpcd->OUT_ep[ep_addr & EP_ADDR_MSK];
     ep->is_in = 0U;
   }
 
@@ -1483,7 +1486,9 @@ HAL_StatusTypeDef HAL_PCD_EP_ClrStall(PCD_HandleTypeDef *hpcd, uint8_t ep_addr)
 {
   PCD_EPTypeDef *ep;
 
-  if (((uint32_t)ep_addr & 0x0FU) > hpcd->Init.dev_endpoints)
+  /* [Phase 27] Same endpoint-address validation as HAL_PCD_EP_SetStall. */
+  if (((ep_addr & 0x70U) != 0U) ||
+      ((ep_addr & 0x0FU) >= hpcd->Init.dev_endpoints))
   {
     return HAL_ERROR;
   }

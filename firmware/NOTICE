@@ -14,8 +14,8 @@
 仓库根 LICENSE 为 GPL-3.0 全文副本。
 
 本文件是修改声明（GPL-3.0 §5(a)）。Phase 0–19 的修改日期为 2026-11-06；
-Phase 20–22 为 2026-11-07；Phase 23–24 为 2026-11-08。
-代码注释使用 [FIX-*]（Phase 0 修复）与 [Phase N]（Phase 1–24 功能/审计）标注。
+Phase 20–22 为 2026-11-07；Phase 23–27 为 2026-11-08。
+代码注释使用 [FIX-*]（Phase 0 修复）与 [Phase N]（Phase 1–27 功能/审计）标注。
 
 修改列表（按阶段）
 --------------------------------
@@ -415,6 +415,63 @@ Phase 24（提高模块稳定性：槽位台账、TXBCR 会话取消与 HIL 准�
 24.5. 说明：Phase 23 的 23.2 seen 位图记账由 24.1–24.3 取代；
       device_info soft_streak 清零、诊断停车、解析器行超时沿用 Phase 23
       实现（本阶段补充验证与 HIL 判据）。
+
+Phase 25（P0：USB CDC 类 OUT 控制请求长度校验，2026-11-08）
+25.1. Source/Middlewares/ST/STM32_USB_Device_Library/Class/CDC/Src/usbd_cdc.c：
+      USBD_CDC_Setup() 的类 OUT 分支在 USBD_CtlPrepareRx() 前检查
+      wLength <= CDC_REQ_MAX_DATA_SIZE（7）；超长请求调用 USBD_CtlError()
+      并返回 USBD_FAIL。原实现把主机声明的 16 位 wLength 原样交给 EP0
+      数据阶段，而 HAL 按接收包长度线性推进 hcdc->data（512 B）且不做
+      边界检查，主机可用异常控制请求覆盖相邻 .bss / FreeRTOS heap；IN
+      分支原本已用同一上限夹取。
+25.2. tests/host/usbd_cdc_wlength_test.c、tests/host/stubs/usbd_conf.h：
+      新增 host 回归，直接编译真实 usbd_cdc.c，验证 wLength 8/64/0xFFFF
+      被拒绝、7 字节边界正常、零长度/IN/标准请求不变、NULL 句柄安全。
+      该测试已接入 CI 与 tests/README（§11）。
+
+Phase 26（H1 半帧超时尾部丢弃，2026-11-08）
+26.1. Source/USB_Device/App/usbd_cdc_if.c：H1 半帧 100 ms 超时不再直接回
+      PARSE_IDLE。PARSE_RAW（长度已收）按 raw_length - data_index 进入
+      PARSE_RAW_DISCARD，丢弃声明剩余 payload；PARSE_RAW_LENGTH（长度未收）
+      进入 PARSE_RAW_DISCARD_LENGTH，把下一字节当长度并丢弃其 payload。
+      被放弃帧的尾部不会再被重新解释成 ASCII 命令或新的 H1 帧。
+26.2. tests/host/slcan_overflow_test.c：H1 gap 用例改为验证危险尾部
+      （"C\r"）被丢弃、随后新命令可解析；新增长度字节未到时的 gap 用例；
+      镜像状态机同步。
+26.3. 复核修正：只有已知 H1 帧头（0xC2..0xF4）在 PARSE_RAW_LENGTH /
+      PARSE_RAW_DISCARD_LENGTH 中按新输入重同步，其它 > SLCAN_MTU-3 的
+      字节仍按非法长度丢弃；PARSE_RAW_DISCARD 对“已知帧头 + 合法长度”做
+      保守预判，并在每条 USB 消息首字节重新武装，重传帧可重同步；预判命中
+      pending 字节后先扣账，若已结束被放弃帧则当前字节重新处理（不再多吞
+      一个字节）；两个丢弃态增加 1 s 空闲超时并按字节刷新。payload 恰好以
+      “帧头+合法长度”开头时仍可能误判，1 s 后恢复的旧帧尾仍按新输入解析，
+      这是协议无显式 abort 的取舍。
+26.4. tests：新增“帧头-only 间隙后重传”“部分帧后重传”“单字节尾+重传”
+      “在途尾字节+重传”“超时前重传”“丢弃态 1 s 超时/按字节刷新”
+      “长度等待 1 s 超时”“间隙后 0 长度”用例；parser_sanity 增加丢弃
+      计数/预判状态边界；镜像同步。
+
+Phase 27（USB 端点地址 P1 修复，2026-11-08）
+27.1. Source/Middlewares/ST/STM32_USB_Device_Library/Core/Src/usbd_ctlreq.c：
+      USBD_StdEPReq() 在分发前拒绝端点地址保留位（wIndex bit4–6）；
+      GET_STATUS(endpoint) 的 ep_in[]/ep_out[] 索引从 wIndex&0x7F 改为
+      &0x0F，与 .is_used 检查一致，避免别名到 pClassData 等字段。
+27.2. Source/Drivers/STM32G4xx_HAL_Driver/Src/stm32g4xx_hal_pcd.c：
+      HAL_PCD_EP_SetStall()/HAL_PCD_EP_ClrStall() 拒绝保留位和
+      endpoint >= dev_endpoints；SetStall 的 OUT 分支改用
+      OUT_ep[ep_addr & EP_ADDR_MSK]（原为裸 ep_addr）。
+27.3. Source/USB_Device/Target/usbd_conf.c：USBD_LL_IsStallEP() 对端点地址
+      做同样的校验/掩码，避免 IN_ep[]/OUT_ep[] 越界。
+27.4. tests/host/usbd_epreq_test.c：新增 host 回归，直接编译真实
+      usbd_ctlreq.c，验证保留位 GET_STATUS/SET_FEATURE/CLEAR_FEATURE 被
+      STALL、合法端点行为不变、CONFIGURED 未用/已用端点的 SET/CLEAR
+      行为；修复前 UBSan 抓到 index 34 out of bounds，修复后通过。
+      HAL PCD 的寄存器路径无法 host 覆盖，HIL 判据见 tests/README §10
+      第 9 项。
+27.5. [Phase 27 复核] USBD_StdEPReq() 的 CONFIGURED SET_FEATURE/
+      CLEAR_FEATURE(ENDPOINT_HALT) 在调用 LL 前检查 .is_used；未实现端点
+      回 USBD_CtlError（Request Error），不再出现“HAL 拒绝 + 成功状态”。
+      两个 USB host 测试都已接入 CI 与 tests/README §11。
 
 第三方组件
 ----------
