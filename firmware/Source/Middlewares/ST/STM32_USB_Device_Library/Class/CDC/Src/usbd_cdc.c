@@ -171,7 +171,7 @@ __ALIGN_BEGIN static uint8_t USBD_CDC_CfgHSDesc[USB_CDC_CONFIG_DESC_SIZ] __ALIGN
 #else
   0x80,                                       /* bmAttributes: Bus Powered according to user configuration */
 #endif
-  USBD_MAX_POWER,                             /* MaxPower 100 mA */
+  USBD_MAX_POWER,                             /* MaxPower in 2 mA units (Phase 28: 0xFA = 500 mA) */
 
   /*---------------------------------------------------------------------------*/
 
@@ -270,7 +270,7 @@ __ALIGN_BEGIN static uint8_t USBD_CDC_CfgFSDesc[USB_CDC_CONFIG_DESC_SIZ] __ALIGN
 #else
   0x80,                                       /* bmAttributes: Bus Powered according to user configuration */
 #endif
-  USBD_MAX_POWER,                             /* MaxPower 100 mA */
+  USBD_MAX_POWER,                             /* MaxPower in 2 mA units (Phase 28: 0xFA = 500 mA) */
 
   /*---------------------------------------------------------------------------*/
 
@@ -367,7 +367,7 @@ __ALIGN_BEGIN static uint8_t USBD_CDC_OtherSpeedCfgDesc[USB_CDC_CONFIG_DESC_SIZ]
 #else
   0x80,                                       /* bmAttributes: Bus Powered according to user configuration */
 #endif
-  USBD_MAX_POWER,                             /* MaxPower 100 mA */
+  USBD_MAX_POWER,                             /* MaxPower in 2 mA units (Phase 28: 0xFA = 500 mA) */
 
   /*Interface Descriptor */
   0x09,                                       /* bLength: Interface Descriptor size */

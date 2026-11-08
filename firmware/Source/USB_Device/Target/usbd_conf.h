@@ -84,6 +84,11 @@
 #define USBD_LPM_ENABLED     1U
 /*---------- -----------*/
 #define USBD_SELF_POWERED     0U
+/*---------- -----------*/
+/* [Phase 28] bMaxPower：板载 CA-IS2062A 典型 105 mA / 最大 150 mA（5 V）
+ * 加 MCU，超过默认 100 mA 预算；按 USB 2.0 总线供电上限申请 500 mA
+ * （0xFA，2 mA 单位），避免主机按 100 mA 限流。 */
+#define USBD_MAX_POWER     0xFAU
 
 /****************************************/
 /* #define for FS and HS identification */

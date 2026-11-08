@@ -423,6 +423,17 @@ static void feed(Parser *p, const uint8_t *buf, uint32_t len)
             {
                 p->state = PARSE_IDLE;
             }
+            /* [Phase 28 复核] known H1 headers cannot be part of an ASCII
+             * line tail; resync so a frame's 0x0D length byte is not taken
+             * as a line CR */
+            else if ((byte > SLCAN_EH_START) && p->enhance &&
+                     (mirror_is_h1_header(byte) != 0))
+            {
+                p->data_index = 0;
+                p->raw_pending_ms = p->now_ms;
+                p->state = PARSE_RAW_LENGTH;
+                p->data[p->data_index++] = byte;
+            }
         }
     }
 }
@@ -489,8 +500,11 @@ static void parser_tick(Parser *p, uint32_t ms)
     else if ((p->state == PARSE_SLCAN || p->state == PARSE_DISCARD) &&
              (p->now_ms - p->line_pending_ms) >= SLCAN_LINE_IDLE_TIMEOUT_MS)
     {
+        /* [Phase 28] keep discarding to the next CR instead of returning to
+         * IDLE, so the abandoned line's tail cannot execute as a command */
         p->data_index = 0;
-        p->state = PARSE_IDLE;
+        p->state = PARSE_DISCARD;
+        p->line_pending_ms = p->now_ms;
     }
 }
 
@@ -715,8 +729,9 @@ static void test_h1_partial_times_out(void)
     parser_free(&p);
 }
 
-/* [Phase 23] A partial ASCII line without CR must not swallow the next
- * command forever: after 1 s of silence the line is abandoned. */
+/* [Phase 23/28] A partial ASCII line without CR must not swallow the next
+ * command forever, and its tail must not execute: after 1 s of silence the
+ * line is discarded up to the next CR. */
 static void test_partial_line_idle_timeout(void)
 {
     Parser p;
@@ -727,16 +742,43 @@ static void test_partial_line_idle_timeout(void)
     parser_tick(&p, 999);
     check(p.state == PARSE_SLCAN, "line kept before 1 s");
     parser_tick(&p, 2);
-    check(p.state == PARSE_IDLE, "partial line dropped after 1 s");
+    check(p.state == PARSE_DISCARD, "partial line discarded after 1 s");
+    feed(&p, (const uint8_t *)"C\r", 2); /* tail must not execute */
+    check(p.parse_calls == 0, "abandoned tail is not parsed as a command");
+    check(p.state == PARSE_IDLE, "discard ends at CR");
     feed(&p, (const uint8_t *)"V\r", 2);
-    check(p.parse_calls == 1, "next command parsed after idle timeout");
+    check(p.parse_calls == 1, "next command parsed after the CR");
     check(p.last_parse_len == 1, "abandoned bytes are not prepended");
     parser_sanity(&p, "partial line timeout");
     parser_free(&p);
 }
 
-/* [Phase 23] DISCARD (overlong line) must also time out instead of eating
- * every future command until a CR that never comes. */
+/* [Phase 28 复核] After a timed-out ASCII line, a known H1 header must
+ * resync even while DISCARD is armed; otherwise the frame's 0x0D length
+ * byte (extended 8-byte frame) is consumed as a line CR and the frame is
+ * lost, with its tail reparsed as ASCII. */
+static void test_discard_h1_resync(void)
+{
+    /* 0xD4 = 0x80 + 'T'; length 0x0D = 4-byte ID + DLC + 8 data bytes. */
+    const uint8_t frame[] = {0xD4, 0x0D, 0xE5, 0x50, 0xFF, 0x18, 0x08,
+                             1, 2, 3, 4, 5, 6, 7, 8};
+    Parser p;
+
+    printf("case: DISCARD resyncs on a known H1 header\n");
+    parser_init(&p, 1);
+    feed(&p, (const uint8_t *)"t1", 2);
+    parser_tick(&p, 1001);
+    check(p.state == PARSE_DISCARD, "line timeout arms DISCARD");
+    feed(&p, frame, sizeof(frame));
+    check(p.eh_parse_calls == 1, "H1 frame parsed after DISCARD");
+    check(p.state == PARSE_IDLE, "H1 frame ends in PARSE_IDLE");
+    check(p.parse_calls == 0, "no ASCII command from the frame tail");
+    parser_sanity(&p, "DISCARD H1 resync");
+    parser_free(&p);
+}
+
+/* [Phase 23/28] DISCARD (overlong line) also stays in discard until CR; the
+ * timeout must not let the abandoned tail be parsed as a new command. */
 static void test_discard_idle_timeout(void)
 {
     uint8_t over[200];
@@ -750,9 +792,12 @@ static void test_discard_idle_timeout(void)
     parser_tick(&p, 999);
     check(p.state == PARSE_DISCARD, "DISCARD kept before 1 s");
     parser_tick(&p, 2);
-    check(p.state == PARSE_IDLE, "DISCARD drops after 1 s");
+    check(p.state == PARSE_DISCARD, "DISCARD keeps discarding after 1 s");
+    feed(&p, (const uint8_t *)"C\r", 2); /* tail must not execute */
+    check(p.parse_calls == 0, "abandoned tail is not parsed as a command");
+    check(p.state == PARSE_IDLE, "discard ends at CR");
     feed(&p, (const uint8_t *)"V\r", 2);
-    check(p.parse_calls == 1, "command parsed after DISCARD timeout");
+    check(p.parse_calls == 1, "command parsed after the CR");
     parser_sanity(&p, "DISCARD timeout");
     parser_free(&p);
 }
@@ -1165,6 +1210,7 @@ int main(void)
     test_h1_partial_times_out();
     test_partial_line_idle_timeout();
     test_discard_idle_timeout();
+    test_discard_h1_resync();
     test_h1_slow_frame_survives();
     test_h1_gap_timeout();
     test_h1_length_gap_timeout();

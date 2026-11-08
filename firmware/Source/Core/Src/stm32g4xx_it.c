@@ -22,6 +22,7 @@
 #include "stm32g4xx_it.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "fault.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -36,7 +37,19 @@
 
 /* Private macro -------------------------------------------------------------*/
 /* USER CODE BEGIN PM */
-
+/* [Phase 28] 异常入口：按 EXC_RETURN 的 bit2 选择 MSP/PSP，把硬件压栈帧
+ * 和 EXC_RETURN 交给 fault.c 记录现场后复位/停车。naked 保证编译器不生成
+ * 任何入口代码破坏现场。 */
+#define FAULT_HANDLER_ENTRY()                     \
+  __asm volatile                                  \
+  (                                               \
+    "tst   lr, #4              \n"                \
+    "ite   eq                  \n"                \
+    "mrseq r0, msp             \n"                \
+    "mrsne r0, psp             \n"                \
+    "mov   r1, lr              \n"                \
+    "b     fault_handler_c     \n"                \
+  )
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
@@ -69,76 +82,56 @@ extern TIM_HandleTypeDef htim15;
 /**
   * @brief This function handles Non maskable interrupt.
   */
-void NMI_Handler(void)
+/* [Phase 28] 现场记录与复位/停车见 fault.c。 */
+__attribute__((naked)) void NMI_Handler(void)
 {
-  /* USER CODE BEGIN NonMaskableInt_IRQn 0 */
-
-  /* USER CODE END NonMaskableInt_IRQn 0 */
   /* USER CODE BEGIN NonMaskableInt_IRQn 1 */
-   while (1)
-  {
-  }
+  FAULT_HANDLER_ENTRY();
   /* USER CODE END NonMaskableInt_IRQn 1 */
 }
 
 /**
   * @brief This function handles Hard fault interrupt.
   */
-void HardFault_Handler(void)
+/* [Phase 28] 现场记录与复位/停车见 fault.c。 */
+__attribute__((naked)) void HardFault_Handler(void)
 {
-  /* USER CODE BEGIN HardFault_IRQn 0 */
-
-  /* USER CODE END HardFault_IRQn 0 */
-  while (1)
-  {
-    /* USER CODE BEGIN W1_HardFault_IRQn 0 */
-    /* USER CODE END W1_HardFault_IRQn 0 */
-  }
+  /* USER CODE BEGIN W1_HardFault_IRQn 0 */
+  FAULT_HANDLER_ENTRY();
+  /* USER CODE END W1_HardFault_IRQn 0 */
 }
 
 /**
   * @brief This function handles Memory management fault.
   */
-void MemManage_Handler(void)
+/* [Phase 28] 现场记录与复位/停车见 fault.c。 */
+__attribute__((naked)) void MemManage_Handler(void)
 {
-  /* USER CODE BEGIN MemoryManagement_IRQn 0 */
-
-  /* USER CODE END MemoryManagement_IRQn 0 */
-  while (1)
-  {
-    /* USER CODE BEGIN W1_MemoryManagement_IRQn 0 */
-    /* USER CODE END W1_MemoryManagement_IRQn 0 */
-  }
+  /* USER CODE BEGIN W1_MemoryManagement_IRQn 0 */
+  FAULT_HANDLER_ENTRY();
+  /* USER CODE END W1_MemoryManagement_IRQn 0 */
 }
 
 /**
   * @brief This function handles Prefetch fault, memory access fault.
   */
-void BusFault_Handler(void)
+/* [Phase 28] 现场记录与复位/停车见 fault.c。 */
+__attribute__((naked)) void BusFault_Handler(void)
 {
-  /* USER CODE BEGIN BusFault_IRQn 0 */
-
-  /* USER CODE END BusFault_IRQn 0 */
-  while (1)
-  {
-    /* USER CODE BEGIN W1_BusFault_IRQn 0 */
-    /* USER CODE END W1_BusFault_IRQn 0 */
-  }
+  /* USER CODE BEGIN W1_BusFault_IRQn 0 */
+  FAULT_HANDLER_ENTRY();
+  /* USER CODE END W1_BusFault_IRQn 0 */
 }
 
 /**
   * @brief This function handles Undefined instruction or illegal state.
   */
-void UsageFault_Handler(void)
+/* [Phase 28] 现场记录与复位/停车见 fault.c。 */
+__attribute__((naked)) void UsageFault_Handler(void)
 {
-  /* USER CODE BEGIN UsageFault_IRQn 0 */
-
-  /* USER CODE END UsageFault_IRQn 0 */
-  while (1)
-  {
-    /* USER CODE BEGIN W1_UsageFault_IRQn 0 */
-    /* USER CODE END W1_UsageFault_IRQn 0 */
-  }
+  /* USER CODE BEGIN W1_UsageFault_IRQn 0 */
+  FAULT_HANDLER_ENTRY();
+  /* USER CODE END W1_UsageFault_IRQn 0 */
 }
 
 /**

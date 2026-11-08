@@ -216,7 +216,17 @@ See http://www.FreeRTOS.org/RTOS-Cortex-M3-M4.html. */
 /* Normal assert() semantics without relying on the provision of an assert.h
 header file. */
 /* USER CODE BEGIN 1 */
-#define configASSERT( x ) if ((x) == 0) {taskDISABLE_INTERRUPTS(); for( ;; );}
+/* [Phase 28] 断言不再静默死循环：记录 __FILE__/行号到 .noinit 后软复位；
+ * 连续复位达到 RESET_LOOP_THRESHOLD 后诊断停车。实现见 Bsp/fault.c。 */
+#ifdef __cplusplus
+extern "C" {
+#endif
+void vAssertCalled(const char *pcFile, unsigned long ulLine) __attribute__((noreturn));
+#ifdef __cplusplus
+}
+#endif
+
+#define configASSERT( x ) if( ( x ) == 0 ) vAssertCalled( __FILE__, __LINE__ )
 /* USER CODE END 1 */
 
 /* Definitions that map the FreeRTOS port interrupt handlers to their CMSIS

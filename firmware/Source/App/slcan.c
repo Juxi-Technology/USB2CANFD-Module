@@ -848,6 +848,26 @@ int32_t slcan_eh_parse_frame(uint8_t *buf, FDCAN_RxHeaderTypeDef *frame_header, 
 	return msg_len + 2;
 }
 
+/* [Phase 28] Minimum H1 payload length for the header (ID + DLC). */
+static uint8_t slcan_eh_min_length(uint8_t header)
+{
+	switch (header)
+	{
+	case SLCAN_EXT_HEADER + SLCAN_EH_START:
+	case SLCAN_EXT_REMOTE_HEADER + SLCAN_EH_START:
+	case SLCAN_EXT_FD_HEADER + SLCAN_EH_START:
+	case SLCAN_EXT_FDBRS_HEADER + SLCAN_EH_START:
+		return 5U; /* 4-byte ID + DLC */
+	case SLCAN_STD_HEADER + SLCAN_EH_START:
+	case SLCAN_STD_REMOTE_HEADER + SLCAN_EH_START:
+	case SLCAN_STD_FD_HEADER + SLCAN_EH_START:
+	case SLCAN_STD_FDBRS_HEADER + SLCAN_EH_START:
+		return 3U; /* 2-byte ID + DLC */
+	default:
+		return 0U;
+	}
+}
+
 int32_t slcan_eh_parse_str(uint8_t *buf)
 {
 	int32_t return_value = SLCAN_WAIT;
@@ -859,6 +879,12 @@ int32_t slcan_eh_parse_str(uint8_t *buf)
 	can_tx_msg_t *tx_msg;
 
 	slcan_eh_msg_t *msg = (slcan_eh_msg_t *)buf;
+	uint8_t min_len = slcan_eh_min_length(msg->header);
+
+	/* [Phase 28] Reject a short frame before the switch reads the union's
+	 * ID/DLC fields; the H1 parser's calling contract is not enough. */
+	if ((min_len == 0U) || (msg->length < min_len))
+		return SLCAN_ERROR;
 
 	if(can_is_enable() == OFF_BUS)
 		return SLCAN_ERROR;

@@ -105,6 +105,11 @@ static int32_t mirror_feed(uint8_t byte)
         if ((byte == '\r') || (byte == '\n'))
             return NO_PARSE;
 
+        /* [Phase 28] H0 drops a leading byte > 0x80 (firmware stays IDLE and
+         * the next byte restarts the line); mirror that here. */
+        if ((byte > SLCAN_EH_START) && (slcan_is_enhance_mode() == 0U))
+            return NO_PARSE;
+
         mirror_state = MIRROR_LINE;
         mirror_line[mirror_len++] = byte;
         return NO_PARSE;
@@ -694,6 +699,39 @@ static void test_e_response_cr(void)
     CHECK(stub_usb_len == 0);
 }
 
+/* [Phase 28] A leading byte > 0x80 is dropped in H0 (the firmware stays in
+ * PARSE_IDLE and the next byte restarts the line). */
+static void test_h0_high_byte_prefix(void)
+{
+    stub_reset();
+    mirror_reset();
+    slcan_reset_enhance_mode();
+
+    printf("case: H0 leading >0x80 byte is dropped\n");
+    CHECK(feed_str("\xFFV\r") == SLCAN_OK_NOT_RESPONSE);
+    CHECK(stub_usb_len == (sizeof(JUXI_VERSION_STRING) - 1U));
+}
+
+/* [Phase 28] A short H1 frame must be rejected before the union's ID/DLC
+ * fields are read, without allocating a CAN TX message. */
+static void test_h1_short_frame(void)
+{
+    uint8_t buf[SLCAN_MTU];
+
+    stub_reset();
+
+    printf("case: H1 short frame rejected before union reads\n");
+    memset(buf, 0, sizeof(buf));
+    buf[0] = SLCAN_STD_HEADER + SLCAN_EH_START;
+    buf[1] = 2U; /* 2-byte ID + DLC = 3 */
+    CHECK(slcan_eh_parse_str(buf) == SLCAN_ERROR);
+
+    buf[0] = SLCAN_EXT_HEADER + SLCAN_EH_START;
+    buf[1] = 4U; /* 4-byte ID + DLC = 5 */
+    CHECK(slcan_eh_parse_str(buf) == SLCAN_ERROR);
+    CHECK(stub_tx_count == 0);
+}
+
 int main(void)
 {
     failures = 0;
@@ -713,6 +751,8 @@ int main(void)
     test_config_applied_off_bus();
     test_e_response_cr();
     test_enhanced_tx_parsing();
+    test_h0_high_byte_prefix();
+    test_h1_short_frame();
     test_diagnostics_without_can_pool();
 
     if (failures != 0)

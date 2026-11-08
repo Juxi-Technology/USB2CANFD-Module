@@ -28,7 +28,8 @@ ARG IWDG=1
 ARG USB_IDENTITY=product
 ARG DEBUG_FREEZE=1
 
-RUN make -j"$(nproc)" IWDG="${IWDG}" USB_IDENTITY="${USB_IDENTITY}" \
+RUN rm -rf build build-compat \
+    && make -j"$(nproc)" IWDG="${IWDG}" USB_IDENTITY="${USB_IDENTITY}" \
     DEBUG_FREEZE="${DEBUG_FREEZE}" \
     && if [ "${USB_IDENTITY}" = "compat" ]; then \
          test -f build-compat/firmware-compat.elf \

@@ -14,8 +14,8 @@
 仓库根 LICENSE 为 GPL-3.0 全文副本。
 
 本文件是修改声明（GPL-3.0 §5(a)）。Phase 0–19 的修改日期为 2026-11-06；
-Phase 20–22 为 2026-11-07；Phase 23–27 为 2026-11-08。
-代码注释使用 [FIX-*]（Phase 0 修复）与 [Phase N]（Phase 1–27 功能/审计）标注。
+Phase 20–22 为 2026-11-07；Phase 23–28 为 2026-11-08。
+代码注释使用 [FIX-*]（Phase 0 修复）与 [Phase N]（Phase 1–28 功能/审计）标注。
 
 修改列表（按阶段）
 --------------------------------
@@ -472,6 +472,48 @@ Phase 27（USB 端点地址 P1 修复，2026-11-08）
       CLEAR_FEATURE(ENDPOINT_HALT) 在调用 LL 前检查 .is_used；未实现端点
       回 USBD_CtlError（Request Error），不再出现“HAL 拒绝 + 成功状态”。
       两个 USB host 测试都已接入 CI 与 tests/README §11。
+
+Phase 28（P2/P3 收尾：故障现场、CRS 与协议加固，2026-11-08）
+28.1. 新增 Source/Bsp/fault.c/.h：.noinit 的 g_fault_record（56 B，
+      magic 0x464C5452）记录 kind/vector/CFSR/HFSR/MMFAR/BFAR/PC/LR/
+      xPSR/SP/EXC_RETURN（异常）或 file/line/PC/SP（configASSERT）；
+      stm32g4xx_it.c 的 NMI/HardFault/MemManage/BusFault/UsageFault
+      改为 20 B naked 包装，按 EXC_RETURN bit2 选择 MSP/PSP。记录后与
+      Error_Handler 相同：软复位并递增 soft streak，连续第 4 次诊断
+      停车；压栈帧不在 RAM 内时不读 PC/LR/xPSR，避免二次 Fault。
+      复核补充：记录前先清零 magic，字段写完并 __DSB() 后才写回，防止
+      -O2 重排/异步复位留下“看似完整”的混合现场；删除 NVIC_SystemReset()
+      之后不可达的停车兜底。
+28.2. FreeRTOSConfig.h：configASSERT 从关闭中断死循环改为
+      vAssertCalled(__FILE__, __LINE__)，记录断言点后复位/停车。
+28.3. system.c/.h：system_park_forever() 从 main.c 移出共用；
+      RESET_LOOP_THRESHOLD 移至 system.h；新增 system_crs_init()，
+      用 USB SOF（RELOAD 47999、FELIM 34、不分频、上升沿）自动微调
+      HSI48，不覆盖 CR.TRIM；main() 在 SystemClock_Config() 之后、
+      USB 初始化之前调用。
+28.4. usbd_conf.h：USBD_MAX_POWER 100 mA -> 0xFA（500 mA，2 mA
+      单位），覆盖板载 CA-IS2062A 典型 105 mA / 最大 150 mA 加 MCU；
+      usbd_cdc.c 三处配置描述符的 MaxPower 注释同步（描述符值本就
+      引用该宏）。
+28.5. usbd_cdc_if.c：ASCII 行 1 s 超时后不再回 PARSE_IDLE，保持
+      PARSE_DISCARD 到下一个 CR；残行尾部/紧随其后的命令不会被当作
+      新命令执行。复核补充：丢弃态在 H1 模式下对已知 H1 帧头（>0x80）
+      重同步，避免扩展 8 字节帧的长度字节 0x0D 被当成行尾。host 镜像
+      同步并更新两个超时用例，新增 DISCARD H1 重同步用例。
+28.6. slcan.c：slcan_eh_parse_str() 增加按帧头的最小长度检查
+      （标准 3 / 扩展 5 = ID + DLC），短帧在读取 union 前返回错误。
+28.7. can.c：can_tx_session_gen（32 位）在 'C' 递增；
+      can_tx_process_once() 在出队前快照代际、提交前在 HAL 锁内比较，
+      丢弃“已出队、尚未提交”的上一会话帧（'C' 已清空软件队列，这是
+      唯一可能跨会话的帧）。不需要逐帧存储，也不受 MessageMarker 8 位
+      限制/回绕影响。host 无法覆盖该时序，HIL 见 tests/README §10
+      第 4 项。
+28.8. tests/README：HIL 新增第 11–16 项（异常/断言现场、CRS、
+      bMaxPower、H1 短帧、ASCII 超时判据）；docs/06/08/10/12 与
+      README/firmware README 同步；Dockerfile 构建前清理
+      build/build-compat，避免切换 IWDG/身份变体时复用旧对象；
+      product 目标构建 60704/528/27944（RAM 28472、Flash 61272），
+      compat 60740/532/27948，IWDG=0 60448/528/27928。
 
 第三方组件
 ----------

@@ -127,37 +127,10 @@ __attribute__((section(".noinit"))) volatile uint32_t g_error_handler_magic;
 __attribute__((section(".noinit"))) volatile uint32_t g_error_handler_code;
 
 /*
- * [Phase 23] 连续复位阈值与诊断停车模式。
- *
- * Phase 21/22 的 IWDG/软复位 streak 只能在“下一次启动”里决定是否进入
- * 安全模式；但时钟配置、默认任务创建等故障发生在调度器启动前，安全
- * 模式管不到它们，设备仍会无界软复位。这里在不可恢复路径（Error_Handler
- * 与栈溢出钩子）里检查 streak：已经连续 RESET_LOOP_THRESHOLD 次软复位
- * 仍再次失败，说明故障是持续性的，于是停止复位，直接喂 IWDG 并慢闪
- * LEDRDY，保留现场给调试器。一次性错误（streak 尚未到阈值）仍按原逻辑
- * 软复位。
- *
- * 停车循环运行在异常/中断栈（MSP）或已经 __disable_irq() 的上下文，
- * 不使用 FreeRTOS/newlib；watchdog_park_feed() 绕过心跳策略直接写 IWDG。
+ * [Phase 23] 连续复位阈值与诊断停车实现已移至 system.c/system.h
+ * （RESET_LOOP_THRESHOLD、system_park_forever）；[Phase 28] 起 fault.c
+ * 的 CPU 异常/configASSERT 路径也共用同一复位环策略。
  */
-#define RESET_LOOP_THRESHOLD 3U
-
-static void system_park_forever(void) __attribute__((noreturn));
-static void system_park_forever(void)
-{
-  __disable_irq();
-
-  for (;;)
-  {
-    watchdog_park_feed();
-    BOARD_LEDRDY_TOGGLE();
-    /* 粗略 ~100 ms 忙等：停车模式没有可用的 RTOS tick/HAL_Delay。 */
-    for (volatile uint32_t i = 0U; i < 2000000U; i++)
-    {
-      __NOP();
-    }
-  }
-}
 
 /* USER CODE END 0 */
 
@@ -216,7 +189,9 @@ int main(void)
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
-
+  /* [Phase 28] HSI48 已由 SystemClock_Config() 打开；启用 CRS 用 USB SOF
+   * 自动微调，保证 USB FS 时钟精度。必须在 USB 初始化之前。 */
+  system_crs_init();
   /* USER CODE END SysInit */
 
   /* Init scheduler */

@@ -292,7 +292,7 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 该测试在 CI 中运行。真实 `can.c` 的 HAL 调用、`TXBCR` abort、中断/RTOS
 互斥不在 host 覆盖内，原因与 HIL 判据见下。
 
-## 10. Phase 24 上板 HIL 清单（host 不可覆盖）
+## 10. 上板 HIL 清单（Phase 24–28，host 不可覆盖）
 
 以下项目依赖 FDCAN 寄存器、NVIC/FreeRTOS 时序或 IWDG/`.noinit`，host
 测试无法覆盖；每项给出判据：
@@ -307,10 +307,14 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
    BEL/`0x82 dropped`（错误中断、50 ms tick、提交前结清三路兜底）。
 4. **C→O 快速切换无旧帧**：TX FIFO 有在途帧时发 `C`，紧接着 `O` 并
    观察总线；旧帧不得进入新会话；被取消帧按 BEL/`0x82 dropped` 记账
-   （批量模式在会话关闭时清零，属既有语义）。
-5. **慢速输入**：ASCII 行按 ≥20 ms/字节发送仍能完成；停止 >1 s 后
-   残行被放弃，下一条命令正常；H1 帧按 60 ms/字节慢速发送完整接收，
-   任意间隙 >100 ms 丢弃半帧。
+   （批量模式在会话关闭时清零，属既有语义）。Phase 28 起还要覆盖
+   “帧已从软件队列取走、尚未提交给硬件”的窗口：快速连续 C/O，旧帧
+   出队前快照的代际与当前会话不符，必须在 HAL 锁内丢弃并计 dropped，
+   不得在 `O` 之后上线。
+5. **慢速输入与行超时**：ASCII 行按 ≥20 ms/字节发送仍能完成；停止
+   >1 s 后残行被放弃，且 Phase 28 起超时后保持丢弃态直到下一个 CR：
+   紧跟残行发送的 `C\r`/`V\r` 不执行，再发一次 `V\r` 正常。H1 帧按
+   60 ms/字节慢速发送完整接收，任意间隙 >100 ms 丢弃半帧。
 6. **连续 3 次软复位**：调试器强制连续 3 次 `Error_Handler()` 软复位，
    第 4 次启动应进入诊断停车（LEDRDY 慢闪、IWDG 被喂、不再复位）；
    另验证偶发 1 次软复位后正常运行 60 s，`device_info_soft_reset_streak()`
@@ -332,6 +336,39 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 10. **CDC 类 OUT wLength（P0）**：主机发 `bmRequestType=0x21`、
     `wLength=0xFFFF` 的类 OUT 请求 → STALL、不重启、重新枚举正常、
     0x8A uptime 连续；随后合法 SET_LINE_CODING（wLength=7）成功。
+11. **CPU 异常现场（Phase 28）**：用调试器制造异常：置
+    `SCB->ICSR.NMIPENDSET`（NMI）、把 PC 指向非法地址（HardFault），
+    或在 SHCSR 使能 MemManage/BusFault/UsageFault 后访问越权地址。
+    复位后读 `.noinit` 的 `g_fault_record`：`magic == 0x464C5452`
+    （"FLTR"）、`kind == 1`、`vector` 为对应 IPSR（2/3/4/5/6）、
+    `cfsr/hfsr` 与 `pc/lr/psr/sp` 合理；0x8A `reset_cause` 显示
+    software reset。连续注入第 4 次时应诊断停车（LEDRDY 慢闪、
+    IWDG 被喂、不复位）。
+12. **configASSERT 现场（Phase 28）**：在调试器中调用
+    `vAssertCalled("test", 1)`（或临时注入一次内核断言）；复位后
+    `g_fault_record.kind == 2`、`file/line` 指向断言点、`pc` 为返回
+    地址、`vector == 0`（线程）或异常号；串口/枚举恢复正常。断言来自
+    ISR 时 `vector != 0`，同样记录后复位。
+13. **CRS 与 HSI48（Phase 28）**：USB 枚举后读 `CRS->CR`
+    （CEN/AUTOTRIMEN=1）与 `CRS->CFGR`（SYNCSRC=USB、RELOAD=47999、
+    FELIM=34）；插拔 USB 后 CRS->ISR 的 SOF 同步标志正常翻转，长时间
+    运行后 `CRS->CR.TRIM` 不应长期贴边（0/63）。无 USB 时设备仍能
+    以 HSI48 自身精度完成枚举（首次插入可能重试）。
+14. **bMaxPower（Phase 28）**：`lsusb -v` / USB 描述符 dump 确认配置
+    描述符 `bMaxPower = 250`（500 mA，单位 2 mA），`bmAttributes`
+    仍为总线供电；主机不再按 100 mA 限流，带载（CAN 收发器 105–150 mA）
+    枚举后不复位/不断链。
+15. **H1 短帧（Phase 28）**：发标准帧头 + `length=2`、扩展帧头 +
+    `length=4` 的 H1 帧（低于 ID+DLC 最小长度）→ 设备静默丢弃、不
+    HardFault、后续合法 H1 帧和 ASCII 命令正常；host 镜像
+    `test_h1_short_frame` 覆盖同一向量。
+16. **ASCII 行超时判据（Phase 28）**：发半行（如 `"t123"`）后停 >1 s，
+    再发 `"C\r"` → 无 ACK/BEL；随后再发 `"C\r"` → 正常 `\r`。
+    与 host 的 `test_partial_line_idle_timeout`/`test_discard_idle_timeout`
+    语义一致（超时后丢弃到 CR，不把残行或紧随其后的命令当新命令执行）。
+    H1 模式下再验证复核修正：超时后发送扩展 8 字节帧（长度字节 0x0D）
+    应正常解析，不被丢弃态当作行尾（host 用例
+    `test_discard_h1_resync`）。
 
 ## 11. USB class/core host 回归（Phase 25/27）
 

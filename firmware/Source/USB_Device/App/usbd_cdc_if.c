@@ -1882,6 +1882,18 @@ void usbrxTask(void *argument)
           {
             usbrx_parse_state = PARSE_IDLE;
           }
+          // [Phase 28 复核] 已知 H1 帧头（>0x80）不可能是 ASCII 残行的
+          // 一部分；H1 模式下按新帧重同步。否则丢弃态会把帧内的 0x0D
+          // （扩展 8 字节帧的长度字节）当成行尾，把帧尾当 ASCII 解析。
+          else if ((byte > SLCAN_EH_START) &&
+                   (slcan_is_enhance_mode() != 0U) &&
+                   (usbrx_is_h1_header(byte) != 0))
+          {
+            data_index = 0U;
+            usbrx_raw_ms = HAL_GetTick();
+            usbrx_parse_state = PARSE_RAW_LENGTH;
+            data[data_index++] = byte;
+          }
         }
       }
       if (stale != 0U)
@@ -1973,12 +1985,15 @@ void usbrxTask(void *argument)
       else if ((usbrx_parse_state == PARSE_SLCAN) ||
                (usbrx_parse_state == PARSE_DISCARD))
       {
-        // [Phase 23] 残缺行/丢弃态空闲超时：主机停止发送 1 s 后放弃
-        // 本行，避免下一条命令被拼接到旧行尾，或 DISCARD 永久吞输入。
+        // [Phase 23] 残缺行/丢弃态空闲超时：主机停止发送 1 s 后放弃本行。
+        // [Phase 28] 不能直接回 PARSE_IDLE：残行尾部会被当成新命令执行
+        // （例如孤立的 'C' + CR）。超时后继续丢弃到下一个 CR，再回 IDLE；
+        // 主机在超时后发的新命令会被丢弃到其 CR，之后恢复。
         if ((HAL_GetTick() - usbrx_line_ms) >= SLCAN_LINE_IDLE_TIMEOUT_MS)
         {
           data_index = 0U;
-          usbrx_parse_state = PARSE_IDLE;
+          usbrx_parse_state = PARSE_DISCARD;
+          usbrx_line_ms = HAL_GetTick();
         }
       }
     }

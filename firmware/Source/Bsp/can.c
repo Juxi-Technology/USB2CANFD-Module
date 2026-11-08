@@ -21,6 +21,14 @@ extern FDCAN_HandleTypeDef can_handle;
 
 // static FDCAN_FilterTypeDef filter;
 enum can_bus_state bus_state;
+/* [Phase 28] CAN 会话代际：'C' 递增。can_tx_process_once 在出队前快照
+ * 代际，并在 HAL 锁内比较：若出队后发生了 C（以及随后的 O），该帧属于
+ * 上一会话，丢弃。can_disable() 会清空软件 TX 队列，所以唯一的陈旧帧
+ * 就是 cantxTask 已取出、尚未提交的那一帧；出队前快照足以覆盖该窗口，
+ * 不需要每帧存储（MessageMarker 只有 8 位，USB 突发可在 cantxTask 被
+ * 抢占期间完成 >256 次 C/O，8 位会回绕）。快照与出队之间若恰好发生
+ * C/O，新会话的第一帧可能被保守丢弃（计入 dropped），方向是安全的。 */
+static volatile uint32_t can_tx_session_gen = 0U;
 uint32_t can_mode = FDCAN_MODE_NORMAL;
 FunctionalState can_autoretransmit = DISABLE;
 uint16_t can_std_filter_id = 0;
@@ -548,7 +556,8 @@ static volatile uint8_t can_initialized = 0U;
 // usbrxTask 等待 cantxTask 的一小段 HAL 调用不会造成优先级反转。
 static void can_hal_lock(void)
 {
-    // ISR 里调用是编程错误；configASSERT 会关中断并等待 IWDG 复位。
+    // ISR 里调用是编程错误；configASSERT 记录现场后软复位（连续失败则
+    // 诊断停车），见 fault.c。
     configASSERT(__get_IPSR() == 0U);
     if (can_hal_mutex != NULL)
     {
@@ -1063,6 +1072,8 @@ void can_disable(void)
     // [Phase 3] 先置 OFF_BUS：此后 RX ISR 只把帧读走丢弃，不再入队；
     // cantxTask 出队后也会丢弃，不会再把帧提交给 FDCAN。
     bus_state = OFF_BUS;
+    // [Phase 28] 进入新会话代际；已出队未提交的旧帧在锁内比较后丢弃。
+    can_tx_session_gen++;
 
     // [Phase 3] 消息池只在 can_init() 创建一次，这里不再 delete/new。
     // [Phase 22] 不再 suspend cantxTask：usbrxTask（优先级更高）可在它的
@@ -1768,6 +1779,8 @@ int32_t can_tx(can_tx_msg_t *tx_msg)
         return SLCAN_ERROR;
     }
 
+    // [Phase 28] 不再需要逐帧标记：can_tx_process_once 在出队前快照代际。
+
     // If when we increment the head we're going to hit the tail
     // (if we're filling the last spot in the queue)
     if (uxQueueSpacesAvailable(can_tx_Queue) == 0)
@@ -1826,11 +1839,15 @@ void cantxTask(void *argument)
 void can_tx_process_once(void)
 {
     uint32_t status;
+    uint32_t session_gen;
     can_tx_msg_t *tx_msg;
 
     FDCAN_ProtocolStatusTypeDef ProtocolStatus = {0};
     for (;;)
     {
+        // [Phase 28] 出队前快照会话代际：出队后、提交前若发生 C/O，
+        // 锁内比较会发现代际变化并丢弃该帧（见 can_tx_session_gen 注释）。
+        session_gen = can_tx_session_gen;
         if (xQueueReceive(can_tx_Queue, &tx_msg, 0) != pdPASS)
         {
             BOARD_LEDTX_OFF();
@@ -1850,6 +1867,16 @@ void can_tx_process_once(void)
         // 复查 bus_state，避免关通道过程中把旧帧提交给已 DeInit 的外设。
         can_hal_lock();
         if (bus_state != ON_BUS)
+        {
+            can_hal_unlock();
+            osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
+            can_note_tx_drop();
+            continue;
+        }
+
+        // [Phase 28] 出队发生在 'C' 之前、加锁发生在 'O' 之后时，
+        // bus_state 已是新会话的 ON_BUS；用出队前的代际快照把旧帧丢弃。
+        if (session_gen != can_tx_session_gen)
         {
             can_hal_unlock();
             osMemoryPoolFree(can_tx_msg_MemPool, tx_msg);
