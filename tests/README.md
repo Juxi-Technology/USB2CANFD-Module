@@ -196,10 +196,12 @@ compat（显式）为 `firmware/build-compat/firmware-compat.elf/.hex/.map`。
 
 无本机工具链时用 `firmware/scripts/build_arm.sh`（Docker；默认 product，
 `USB_IDENTITY=compat` 环境变量选择 compat）。CI 见
-`.github/workflows/ci.yml`，会跑本文件的 1–5 节、第 7 节（两身份）、
-第 9 节（Phase 23 TX 记账）、第 11 节（Phase 25/27 USB 回归）、默认
-product 与显式 compat 两个 ARM 变体、对应 `size` 和 `strings` 品牌隔离
-检查，并上传两组 `elf/hex/map`。第 8 节的微基准不进 CI（数字依赖宿主
+`.github/workflows/ci.yml`，会跑本文件的 1–5 节（含
+`tools/usb_identity.py --self-test`）、第 7 节（两身份）、第 9 节
+（Phase 23 TX 记账）、第 11 节（Phase 25/27/29 USB 回归）、默认
+product 与显式 compat 两个 ARM 变体、IWDG=0→默认的变体重编检查、对应
+`size` 和 `strings` 品牌隔离检查，并上传两组 `elf/hex/map`。第 8 节的
+微基准不进 CI（数字依赖宿主
 CPU）。
 
 2026-11-06 Phase 12 实测（Docker Ubuntu 22.04 + arm-none-eabi-gcc 10.3，
@@ -333,6 +335,8 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
    SET_FEATURE/CLEAR_FEATURE endpoint，`wIndex=0x0018/0x0009/0x00A2`
    等 → 设备 STALL、不重启、`pClassData` 不变、CDC 继续收发；合法
    endpoint 0x01/0x82 行为正常；USB fuzz 10 min 无 HardFault。
+   Phase 29 起另验证 `wValue≠ENDPOINT_HALT` 的 SET/CLEAR_FEATURE →
+   STALL（旧 CLEAR_FEATURE 不完成状态阶段，主机会超时）。
 10. **CDC 类 OUT wLength（P0）**：主机发 `bmRequestType=0x21`、
     `wLength=0xFFFF` 的类 OUT 请求 → STALL、不重启、重新枚举正常、
     0x8A uptime 连续；随后合法 SET_LINE_CODING（wLength=7）成功。
@@ -354,10 +358,11 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
     FELIM=34）；插拔 USB 后 CRS->ISR 的 SOF 同步标志正常翻转，长时间
     运行后 `CRS->CR.TRIM` 不应长期贴边（0/63）。无 USB 时设备仍能
     以 HSI48 自身精度完成枚举（首次插入可能重试）。
-14. **bMaxPower（Phase 28）**：`lsusb -v` / USB 描述符 dump 确认配置
+14. **bMaxPower（Phase 28/29）**：`lsusb -v` / USB 描述符 dump 确认配置
     描述符 `bMaxPower = 250`（500 mA，单位 2 mA），`bmAttributes`
-    仍为总线供电；主机不再按 100 mA 限流，带载（CAN 收发器 105–150 mA）
-    枚举后不复位/不断链。
+    仍为总线供电；CDC 中断通知端点 `bInterval = 16`（Phase 29 修正
+    旧值 0，USB 2.0 §9.6.6 要求全速中断端点 1..255）。主机不再按
+    100 mA 限流，带载（CAN 收发器 105–150 mA）枚举后不复位/不断链。
 15. **H1 短帧（Phase 28）**：发标准帧头 + `length=2`、扩展帧头 +
     `length=4` 的 H1 帧（低于 ID+DLC 最小长度）→ 设备静默丢弃、不
     HardFault、后续合法 H1 帧和 ASCII 命令正常；host 镜像
@@ -370,7 +375,7 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
     应正常解析，不被丢弃态当作行尾（host 用例
     `test_discard_h1_resync`）。
 
-## 11. USB class/core host 回归（Phase 25/27）
+## 11. USB class/core host 回归（Phase 25/27/29）
 
 Phase 25 的 CDC 类 OUT wLength 修复：
 
@@ -400,5 +405,8 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 
 覆盖：保留位 GET_STATUS/SET/CLEAR 被 STALL、合法端点行为不变、端点
 8–15 的 SET/CLEAR_FEATURE 回 Request Error；修复前 UBSan 报
-`index 34 out of bounds` 且 7 项失败。HAL PCD 寄存器路径不在 host
-覆盖内，见 §10 第 9 项。两个测试都在 CI 中运行。
+`index 34 out of bounds` 且 7 项失败。Phase 29 增加 `wValue≠
+ENDPOINT_HALT` 的 SET/CLEAR_FEATURE 用例：两者都必须 STALL 且不发
+状态阶段（旧 CLEAR_FEATURE 会挂起主机控制传输，SET_FEATURE 会静默
+ACK）。HAL PCD 寄存器路径不在 host 覆盖内，见 §10 第 9 项。两个测试
+都在 CI 中运行。

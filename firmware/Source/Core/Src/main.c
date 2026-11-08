@@ -430,10 +430,13 @@ void ledrdyTask(void *argument)
     }
 
     tick_now = osKernelGetTickCount();
-		
+
+		// [Phase 29] 用有符号差值做回绕安全比较：32 位 1 kHz tick 每
+		// 49.7 天回绕一次，绝对比较（tick_now >= tick）在回绕后可能把
+		// 截止时间误判成“还没到”，LEDRDY 会停闪近一个完整周期。
 		if (led_state & LED_STATE_BLINK_200MS)
     {
-      if (tick_now >= tick)
+      if ((int32_t)(tick_now - tick) >= 0)
       {
         tick = tick_now + 200;
         BOARD_LEDRDY_TOGGLE();
@@ -442,7 +445,7 @@ void ledrdyTask(void *argument)
     // [Phase 21] 安全模式指示：50 ms 快速闪烁（CAN 禁用、仅 USB 诊断）。
     else if (led_state & LED_STATE_BLINK_50MS)
     {
-      if (tick_now >= tick)
+      if ((int32_t)(tick_now - tick) >= 0)
       {
         tick = tick_now + 50;
         BOARD_LEDRDY_TOGGLE();
@@ -450,12 +453,12 @@ void ledrdyTask(void *argument)
     }
     else if (led_state & LED_STATE_ON)
     {
-			if(tick_now>= tick+1000)
+			if ((int32_t)(tick_now - tick) >= 1000)
 			{
 				tick = tick_now;
 				BOARD_LEDRDY_OFF();
 			}
-			else if(tick_now>= tick+10)
+			else if ((int32_t)(tick_now - tick) >= 10)
 			{
 				BOARD_LEDRDY_ON();
 			}

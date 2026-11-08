@@ -157,8 +157,9 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 | 23 | `Source/Bsp/can.c/.h`、新增 `can_tx_account.c/.h`、`device_info.c`、`main.c`、`watchdog.c/.h`、`error.c`、`slcan.c/.h`、`usbd_cdc_if.c`、`tests/host/` | TX 完成/取消记账改为 ISR 读取 TXBTO/TXBCF 粘滞位差分（per-buffer seen；Phase 24 起改为 per-slot 台账）+ 预提交 TFQPI 记账、静态 HAL 互斥（省 88 B heap）、GPIO 提前初始化与诊断停车、栈溢出 streak、1 s 行超时、H1 每字节计时、会话回 H0、PRIMASK 原子 error_assert、RX 入队失败归还池块 |
 | 24–27 | `Source/Bsp/can.c/.h`、`can_tx_account.c/.h`、`Source/USB_Device/App/usbd_cdc_if.c`、ST CDC/core/HAL、`usbd_conf.c`、`tests/host/`、`.github/workflows/ci.yml`、docs | TX 记账改为 per-slot pending 台账 + TXBCR 会话取消 + 50 ms TXBCF 轮询；H1 半帧超时丢弃帧尾并按已知帧头/合法长度重同步（1 s 空闲超时）；修复 CDC 类 OUT wLength 越界、端点地址保留位/越界索引与未实现端点协议；新增 host 回归接入 CI；同步 docs/06/07/08/10/12 |
 | 28 | 新增 `Source/Bsp/fault.c/.h`、`system.c/.h`、`stm32g4xx_it.c`、`FreeRTOSConfig.h`、`main.c`、`can.c`、`slcan.c`、`usbd_cdc_if.c`、`usbd_conf.h`、`tests/host/`、docs | NMI/HardFault/MemManage/BusFault/UsageFault 现场记录到 `.noinit`（`g_fault_record`）并按复位环策略复位/停车；`configASSERT` 改为 `vAssertCalled`；启用 CRS（USB SOF 微调 HSI48）；ASCII 行超时后丢弃到 CR（已知 H1 帧头可重同步）；H1 短帧在读取 union 前拒绝；C→O 用出队前 32 位会话代际快照丢弃旧帧；`USBD_MAX_POWER=0xFA`；同步 tests/README、docs/06/08/10/12 与 HIL 11–16 |
+| 29 | `Makefile`、`.gitignore`、`can.c`、`main.c`、`usbd_conf.h`、ST `usbd_ctlreq.c`、`tests/host/usbd_epreq_test.c`、CI、docs | 构建变体配置戳记（IWDG/身份切换强制重编）；CAN 时间戳 TSCV/TSW 双读重试；LED tick 回绕安全比较；CDC bInterval=0x10；非法 feature selector 的 SET/CLEAR_FEATURE 回 Request Error；CI 增加 usb_identity self-test 与变体重编检查；同步 NOTICE/docs/README |
 
-代码注释使用 `[FIX-*]`（Phase 0）与 `[Phase N]`（Phase 1–28）标注。
+代码注释使用 `[FIX-*]`（Phase 0）与 `[Phase N]`（Phase 1–29）标注。
 
 ## GPL-3.0 发布义务（摘要）
 

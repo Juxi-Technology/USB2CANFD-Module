@@ -341,6 +341,32 @@ static void test_clear_feature_configured_used(void)
     CHECK(class_setup_calls == 1U);
 }
 
+/* [Phase 29] An unsupported feature selector must be a Request Error.
+ * CLEAR_FEATURE previously left the status stage unarmed (host timeout);
+ * SET_FEATURE silently ACKed it. */
+static void test_set_feature_configured_invalid_value(void)
+{
+    printf("case: SET_FEATURE with an invalid wValue\n");
+    run(0x02U, USB_REQ_SET_FEATURE, 0x0002U, 0x0001U, 0U,
+        USBD_STATE_CONFIGURED, 1);
+
+    CHECK(error_stalls());
+    CHECK(stall_seen(0x01U) == 0);
+    CHECK(status_calls == 0U);
+}
+
+static void test_clear_feature_configured_invalid_value(void)
+{
+    printf("case: CLEAR_FEATURE with an invalid wValue\n");
+    run(0x02U, USB_REQ_CLEAR_FEATURE, 0x0002U, 0x0001U, 0U,
+        USBD_STATE_CONFIGURED, 1);
+
+    CHECK(error_stalls());
+    CHECK(clear_calls == 0U);
+    CHECK(status_calls == 0U);
+    CHECK(class_setup_calls == 0U);
+}
+
 int main(void)
 {
     failures = 0;
@@ -357,6 +383,8 @@ int main(void)
     test_set_feature_configured_used();
     test_clear_feature_configured_unused();
     test_clear_feature_configured_used();
+    test_set_feature_configured_invalid_value();
+    test_clear_feature_configured_invalid_value();
 
     if (failures != 0)
     {

@@ -264,18 +264,22 @@ USBD_StatusTypeDef USBD_StdEPReq(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef 
               break;
 
             case USBD_STATE_CONFIGURED:
-              if (req->wValue == USB_FEATURE_EP_HALT)
+              /* [Phase 29] 只有 ENDPOINT_HALT + 非控制端点 + wLength=0
+               * 是合法请求；其它 wValue/目标按 USB 2.0 §9.4.5 回
+               * Request Error，不再静默 ACK。 */
+              if ((req->wValue != USB_FEATURE_EP_HALT) ||
+                  (ep_addr == 0x00U) || (ep_addr == 0x80U) ||
+                  (req->wLength != 0x00U))
               {
-                if ((ep_addr != 0x00U) && (ep_addr != 0x80U) && (req->wLength == 0x00U))
-                {
-                  if (USBD_EP_IsUsed(pdev, ep_addr) == 0)
-                  {
-                    USBD_CtlError(pdev, req);
-                    break;
-                  }
-                  (void)USBD_LL_StallEP(pdev, ep_addr);
-                }
+                USBD_CtlError(pdev, req);
+                break;
               }
+              if (USBD_EP_IsUsed(pdev, ep_addr) == 0)
+              {
+                USBD_CtlError(pdev, req);
+                break;
+              }
+              (void)USBD_LL_StallEP(pdev, ep_addr);
               (void)USBD_CtlSendStatus(pdev);
 
               break;
@@ -303,20 +307,24 @@ USBD_StatusTypeDef USBD_StdEPReq(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef 
               break;
 
             case USBD_STATE_CONFIGURED:
-              if (req->wValue == USB_FEATURE_EP_HALT)
+              /* [Phase 29] 非法 wValue/控制端点必须回 Request Error。
+               * 旧代码在此路径既不完成状态阶段也不 STALL，主机的控制
+               * 传输会一直等到超时（USB 2.0 §9.4.5）。 */
+              if ((req->wValue != USB_FEATURE_EP_HALT) ||
+                  ((ep_addr & 0x7FU) == 0x00U) ||
+                  (req->wLength != 0x00U))
               {
-                if ((ep_addr & 0x7FU) != 0x00U)
-                {
-                  if (USBD_EP_IsUsed(pdev, ep_addr) == 0)
-                  {
-                    USBD_CtlError(pdev, req);
-                    break;
-                  }
-                  (void)USBD_LL_ClearStallEP(pdev, ep_addr);
-                }
-                (void)USBD_CtlSendStatus(pdev);
-                ret = (USBD_StatusTypeDef)pdev->pClass->Setup(pdev, req);
+                USBD_CtlError(pdev, req);
+                break;
               }
+              if (USBD_EP_IsUsed(pdev, ep_addr) == 0)
+              {
+                USBD_CtlError(pdev, req);
+                break;
+              }
+              (void)USBD_LL_ClearStallEP(pdev, ep_addr);
+              (void)USBD_CtlSendStatus(pdev);
+              ret = (USBD_StatusTypeDef)pdev->pClass->Setup(pdev, req);
               break;
 
             default:

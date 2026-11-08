@@ -128,7 +128,23 @@ ASM_SOURCES := $(SRC_DIR)/Core/Startup/startup_stm32g431cbtx.s
 OBJECTS := $(addprefix $(BUILD_DIR)/,$(C_SOURCES:.c=.o) $(ASM_SOURCES:.s=.o))
 DEPS    := $(OBJECTS:.o=.d)
 
-.PHONY: all clean size size-compat product compat
+# [Phase 29] Variant switches (USB_IDENTITY/IWDG/DEBUG_FREEZE) only change
+# CFLAGS, so without this stamp `make IWDG=0` after a normal build would say
+# "Nothing to be done" and silently reuse objects from the other variant.
+# The stamp content is the full compile command; every object depends on it,
+# so a variant change forces a rebuild (and an unchanged build stays cached).
+BUILD_CONFIG := $(BUILD_DIR)/.build-config
+
+.DEFAULT_GOAL := all
+
+.PHONY: all clean size size-compat product compat FORCE
+
+FORCE:
+
+$(BUILD_CONFIG): FORCE
+	@mkdir -p $(dir $@)
+	@printf '%s\n' '$(CC) $(CFLAGS)' > $@.tmp
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 
 all: $(BUILD_DIR)/$(TARGET).elf $(BUILD_DIR)/$(TARGET).hex
 
@@ -143,11 +159,11 @@ compat:
 size-compat:
 	$(MAKE) USB_IDENTITY=compat size
 
-$(BUILD_DIR)/%.o: %.c Makefile
+$(BUILD_DIR)/%.o: %.c Makefile $(BUILD_CONFIG)
 	@mkdir -p $(dir $@)
 	$(CC) -c $(CFLAGS) $< -o $@
 
-$(BUILD_DIR)/%.o: %.s Makefile
+$(BUILD_DIR)/%.o: %.s Makefile $(BUILD_CONFIG)
 	@mkdir -p $(dir $@)
 	$(AS) -c $(ASFLAGS) $< -o $@
 

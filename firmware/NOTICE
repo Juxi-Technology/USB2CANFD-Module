@@ -14,8 +14,8 @@
 仓库根 LICENSE 为 GPL-3.0 全文副本。
 
 本文件是修改声明（GPL-3.0 §5(a)）。Phase 0–19 的修改日期为 2026-11-06；
-Phase 20–22 为 2026-11-07；Phase 23–28 为 2026-11-08。
-代码注释使用 [FIX-*]（Phase 0 修复）与 [Phase N]（Phase 1–28 功能/审计）标注。
+Phase 20–22 为 2026-11-07；Phase 23–29 为 2026-11-08。
+代码注释使用 [FIX-*]（Phase 0 修复）与 [Phase N]（Phase 1–29 功能/审计）标注。
 
 修改列表（按阶段）
 --------------------------------
@@ -514,6 +514,27 @@ Phase 28（P2/P3 收尾：故障现场、CRS 与协议加固，2026-11-08）
       build/build-compat，避免切换 IWDG/身份变体时复用旧对象；
       product 目标构建 60704/528/27944（RAM 28472、Flash 61272），
       compat 60740/532/27948，IWDG=0 60448/528/27928。
+
+Phase 29（全盘复核修复，2026-11-08）
+29.1. Makefile：新增 $(BUILD_DIR)/.build-config 配置戳记（内容为完整
+      编译命令），所有对象依赖它；USB_IDENTITY/IWDG/DEBUG_FREEZE 切换
+      时强制重编。修复 `make IWDG=0` 在默认构建后输出 “Nothing to be
+      done” 并复用 IWDG 对象，以及共享 BUILD_DIR 切换身份时链出错误
+      镜像的问题。`.gitignore` 忽略文档化的 BUILD_DIR=out。
+29.2. can.c：can_get_device_tick() 对 IR.TSW 与 TSCV 成对双读重试，
+      避免 16 位计数器在两次读之间回绕时返回超前 65536 tick 的样本。
+29.3. main.c：ledrdyTask 改用 (int32_t)(now - deadline) 差值比较，32 位
+      tick 49.7 天回绕后不再停闪。
+29.4. usbd_conf.h：CDC_FS_BINTERVAL 0 -> 0x10（USB 2.0 §9.6.6 全速
+      中断端点 bInterval 1..255）。
+29.5. usbd_ctlreq.c：CONFIGURED 下 SET/CLEAR_FEATURE 的非法 feature
+      selector、控制端点或非零 wLength 回 USBD_CtlError；旧 CLEAR 路径
+      不完成状态阶段（主机控制传输超时），SET 路径静默 ACK。
+29.6. tests/host/usbd_epreq_test.c：新增两条非法 wValue 用例；CI 增加
+      tools/usb_identity.py --self-test 与 IWDG=0→默认的变体重编检查。
+29.7. docs/08/12、tests/README、README、firmware README 同步；product
+      目标构建 60732/528/27944（RAM 28472、Flash 61300），compat
+      60768/532/27948，IWDG=0 60476/528/27928。
 
 第三方组件
 ----------

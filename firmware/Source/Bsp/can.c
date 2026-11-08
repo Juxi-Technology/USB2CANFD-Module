@@ -1270,6 +1270,8 @@ uint32_t can_get_device_tick(void)
     uint32_t epoch;
     uint16_t now;
     uint32_t primask;
+    uint32_t tsw_before;
+    uint32_t tsw_after;
 
     if (bus_state != ON_BUS)
         return 0U;
@@ -1277,14 +1279,24 @@ uint32_t can_get_device_tick(void)
     primask = __get_PRIMASK();
     __disable_irq();
 
-    epoch = can_rx_ts_epoch;
-    now = HAL_FDCAN_GetTimestampCounter(&can_handle);
-    if (__HAL_FDCAN_GET_FLAG(&can_handle,
-                             FDCAN_FLAG_TIMESTAMP_WRAPAROUND) != 0U)
+    // [Phase 29] 计数器与回绕标志成对读取：__disable_irq() 只挡住 TSW
+    // 中断，挡不住 16 位硬件计数器继续计数。若回绕发生在 TSCV 与
+    // IR.TSW 之间，旧代码会把回绕前的低 16 位配上递增后的 epoch，返回
+    // 比真实值大 65536 tick 的样本。前后各读一次 TSW，不一致就重试；
+    // 回绕周期（≥65 ms）远大于重试窗口。
+    do
     {
-        // 回绕已发生但 TSW 中断尚未服务，当前时间属于下一个 epoch。
+        tsw_before = (__HAL_FDCAN_GET_FLAG(&can_handle,
+                         FDCAN_FLAG_TIMESTAMP_WRAPAROUND) != 0U) ? 1U : 0U;
+        now = HAL_FDCAN_GetTimestampCounter(&can_handle);
+        tsw_after = (__HAL_FDCAN_GET_FLAG(&can_handle,
+                        FDCAN_FLAG_TIMESTAMP_WRAPAROUND) != 0U) ? 1U : 0U;
+    } while (tsw_before != tsw_after);
+
+    epoch = can_rx_ts_epoch;
+    // 回绕已发生但 TSW 中断尚未服务，当前时间属于下一个 epoch。
+    if (tsw_after != 0U)
         epoch++;
-    }
 
     if (primask == 0U)
         __enable_irq();

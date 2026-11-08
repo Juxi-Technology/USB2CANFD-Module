@@ -54,7 +54,10 @@
 
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN PV */
-#define CDC_FS_BINTERVAL                            0x0U
+/* [Phase 29] USB 2.0 §9.6.6：全速中断端点 bInterval 必须为 1..255。
+ * 旧值 0 超出范围，严格的主机/USB-IF 描述符校验器会拒绝配置；
+ * 0x10 = 16 ms，与 ST CDC 类默认值一致。 */
+#define CDC_FS_BINTERVAL                            0x10U
 /* USER CODE END PV */
 /**
   * @}

@@ -24,6 +24,8 @@ patches/
 /downloads/
 /build/
 /build-*/
+# documented `make BUILD_DIR=out ...` example
+/out/
 # local changes only
 make/local.mk
 

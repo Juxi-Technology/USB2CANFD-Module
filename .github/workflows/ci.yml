@@ -77,6 +77,7 @@ jobs:
       - name: Python self-tests
         run: |
           python3 -I tools/juxi_canfd.py --self-test
+          python3 -I tools/usb_identity.py --self-test
           python3 -I examples/python/slcan_ascii_min.py --self-test
           python3 -I examples/python/bulk_binary_min.py --self-test
 
@@ -88,6 +89,15 @@ jobs:
 
       - name: ARM build (product identity, default, IWDG on)
         run: make -C firmware
+
+      - name: Variant switch rebuilds objects (Phase 29)
+        run: |
+          make -C firmware IWDG=0
+          if arm-none-eabi-objdump -d firmware/build/Source/Bsp/watchdog.o | grep -q '40003000'; then
+            echo 'error: IWDG=0 reused IWDG-enabled objects'; exit 1
+          fi
+          make -C firmware
+          arm-none-eabi-objdump -d firmware/build/Source/Bsp/watchdog.o | grep -q '40003000'
 
       - name: ARM build (compat identity, IWDG on)
         run: make -C firmware compat
