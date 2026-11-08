@@ -258,11 +258,13 @@ cangaroo `readMessage()`（`SLCANInterface.cpp:1043-1259`）：
   所以增强帧 TX 完成同样回 `\r`（Phase 14 的同一 ACK 路径）。cangaroo
   在增强模式下仍用同一套 `_send_wait_respond` 计数，因此这一点是兼容的。
   `[KNOWN，HIGH]`
-- 协议错误/取消不再按 `can_tx_frame_count > 0` 门槛记账（Phase 23）：
-  `canrxTask` 读取 TXBCF 粘滞位做 per-buffer 差分，DAR=1（默认 `A0`）
-  下每个被取消的请求回一个 `\a`；TXC/TCF 中断只唤醒任务，不直接记账。
+- 协议错误/取消不再按 `can_tx_frame_count > 0` 门槛记账（Phase 24–27）：
+  per-slot pending 台账（`can_tx_account.c`）只统计仍 pending 的槽位；
+  TXC/TCF/Error/FIFO-empty ISR 通过台账直接记账，DAR=1（默认 `A0`）下
+  每个被取消的请求回一个 `\a`；`canrxTask` 每 50 ms 轮询 TXBCF/TXBTO
+  兜底 TCF 不触发；`can_disable` 用 TXBCR 取消并记账后再 Stop/DeInit。
   纯接收期间的总线错误仍不会误报成 TX 失败（只有提交过的请求才会
-  出现在 TXBCF 中）。`[KNOWN]`
+  出现在台账/TXBCF 中）。`[KNOWN]`
 
 ### 5.4 cangaroo 不解析错误帧
 

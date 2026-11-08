@@ -1,6 +1,6 @@
 # USB2CANFD-Module
 
-USB 转 CAN FD 模块（自研）—— 当前处于**固件 Phase 23（第二轮全盘复核修复）完成、host 测试与 product/compat/IWDG=0 三种 ARM 构建通过**阶段；产品规格与硬件设计仍需拍板，**尚未在实物上验证**。**Phase 14 评估中的 P0/P1 栈问题已在 Phase 15 修复；Phase 23 修的是 TX 完成/取消记账（TXBTO/TXBCF 粘滞位）、启动复位环、解析器超时与静态互斥，仍需按 `docs/10 §6` 上板终判，不能据此判定可出货。**
+USB 转 CAN FD 模块（自研）—— 当前处于**固件 Phase 27（USB CDC/端点 P0/P1、H1 超时、TX 记账收尾）完成、host 测试与 product/compat/IWDG=0 三种 ARM 构建通过**阶段；产品规格与硬件设计仍需拍板，**尚未在实物上验证**。Phase 14 评估中的 P0/P1 栈问题已在 Phase 15 修复；Phase 23–27 修的是 TX 完成/取消记账（per-slot 台账）、启动复位环、解析器超时、H1 帧尾重同步、CDC wLength 与 USB 端点地址越界/别名；仍需按 `docs/10 §6` 上板终判，不能据此判定可出货。
 
 ## 一句话定位
 
@@ -14,7 +14,7 @@ USB 转 CAN FD 模块（自研）—— 当前处于**固件 Phase 23（第二�
 | 参考实现分析 | ✅ 完成 | 见 `docs/01-参考项目分析.md` |
 | 产品规格冻结 | ⏳ 等待决策 | 需回答 `docs/03-待确认问题.md` |
 | 硬件设计 | ⬜ 未开始 | `hardware/` 为空 |
-| 固件开发 | ✅ Phase 0–23 完成（host 验证 + ARM 三变体构建）；⚠️ 未上板 | 基线修复、二进制批量模式、时间戳、CRC16 v2、自动波特率、过滤器、错误事件/总线统计、时间同步、触发录制、cangaroo 协议复核、回放/实时/JSON 工具；Phase 6 全盘复核；Phase 7 目标构建/IWDG/复位原因/设备信息/双身份；Phase 9–11 品牌、默认 Juxi、VID/PID 工具与合规清单；Phase 12–13 静态 RAM 与 newlib reent 优化；Phase 14–19 TX ACK 计数化、栈/内存加固、USB 会话边界、RX rearm token、S/Y/E/0x82/RX FIFO 收尾；Phase 20–21 丢弃计数、按需心跳与复位循环保护；Phase 22 经典 DLC/H1 校验/解析超时/USB 降级/软复位 streak；**Phase 23 重做 TX 完成/取消记账（ISR 读取 TXBTO/TXBCF 粘滞位差分 + 预提交 TFQPI 记账）、静态化 HAL 互斥、启动复位环诊断停车、解析器行超时**。串口协议见 `docs/08`、构建与量产见 `docs/10`、内存审计见 `docs/12`、Phase 14 评估见 `docs/13`（其 P0/P1 已在 Phase 15 修复） |
+| 固件开发 | ✅ Phase 0–27 完成（host 验证 + ARM 三变体构建）；⚠️ 未上板 | 基线修复、二进制批量模式、时间戳、CRC16 v2、自动波特率、过滤器、错误事件/总线统计、时间同步、触发录制、cangaroo 协议复核、回放/实时/JSON 工具；Phase 6 全盘复核；Phase 7 目标构建/IWDG/复位原因/设备信息/双身份；Phase 9–11 品牌、默认 Juxi、VID/PID 工具与合规清单；Phase 12–13 静态 RAM 与 newlib reent 优化；Phase 14–19 TX ACK 计数化、栈/内存加固、USB 会话边界、RX rearm token、S/Y/E/0x82/RX FIFO 收尾；Phase 20–21 丢弃计数、按需心跳与复位循环保护；Phase 22 经典 DLC/H1 校验/解析超时/USB 降级/软复位 streak；Phase 23 重做 TX 完成/取消记账、静态化 HAL 互斥、启动复位环诊断停车、解析器行超时；**Phase 24–27 将 TX 记账改为 per-slot pending 台账 + TXBCR 会话取消 + 50 ms TXBCF 轮询，修复 H1 半帧超时帧尾重同步、CDC 类 OUT wLength 越界、USB 端点地址保留位/越界索引与未实现端点协议，新增 host 回归接入 CI**。串口协议见 `docs/08`、构建与量产见 `docs/10`、内存审计见 `docs/12`、Phase 14 评估见 `docs/13`（其 P0/P1 已在 Phase 15 修复） |
 | 样机与验证 | ⬜ 未开始 | `out/` 用于构建产物与测试记录；尚无实物测试 |
 | 许可证路线 | ✅ 已确认 | GPL-3.0：可基于参考固件修改，衍生固件 GPL-3.0（2026-11-06，见 `docs/05`） |
 
@@ -35,7 +35,7 @@ USB2CANFD-Module/
 │   ├── 09-全盘复核报告.md         # Phase 6 全盘复核：发现、修复、测试与遗留风险
 │   ├── 10-构建与量产配置.md       # ARM 构建、IWDG/复位原因、设备信息、USB 身份/INF/合规
 │   ├── 11-VID-PID申请与产品化操作手册.md # 自有 VID/PID 申请、替换、驱动签名、GPL 交付与法务清单
-│   ├── 12-内存占用优化.md          # 静态 RAM 审计、heap/栈估算、Phase 12–14 内存变化
+│   ├── 12-内存占用优化.md          # 静态 RAM 审计、heap/栈估算、Phase 12–27 内存变化
 │   └── 13-全盘评估-Phase14.md      # Phase 14 全盘评估：P0/P1 风险、构建/测试实测、出货结论
 ├── examples/                     # 可运行例程（标准库 Python + 可移植 C）
 │   ├── python/slcan_ascii_min.py # ASCII SLCAN 收发 + 内存假设备自测
@@ -89,5 +89,5 @@ USB2CANFD-Module/
 1. 阅读 `docs/03-待确认问题.md`，逐项拍板（P0 问题优先）。
 2. 冻结 `docs/02-产品定位与需求草案.md` 中的候选规格。
 3. 启动原理图设计与关键器件询价（CA-IS2062A、STM32G431CBT6 供货）。
-4. **上板验收 Phase 23 的修复**：TXBTO/TXBCF 粘滞位与 DAR=1 取消记账、诊断停车的 IWDG 喂狗、解析器 1 s 行超时/H1 计时、`0x8A` 的 `heap_free/heap_min`（预期约 1552 B）必须按 `docs/10 §6` 与 `docs/08 §7.4` 实测；host 测试与目标构建通过不等于固件集成正确。Phase 14 评估中的栈 P0/P1 已在 Phase 15 修复（ledrdyTask 512 B、usbrxTask 1024 B、栈溢出检测）。需要 cangaroo 兼容时显式 `make -C firmware compat` 产出 `firmware/build-compat/firmware-compat.elf/.hex/.map`。
+4. **上板验收 Phase 23–27 的修复**：TX per-slot 台账/TXBCR abort、诊断停车的 IWDG 喂狗、解析器 1 s 行超时、H1 帧尾重同步/1 s 超时、CDC 类 OUT wLength、USB 端点地址保留位/越界；`0x8A` 的 `heap_free/heap_min`（预期约 1552 B）必须按 `docs/10 §6` 与 `tests/README §10` 实测；host 测试与目标构建通过不等于固件集成正确。Phase 14 评估中的栈 P0/P1 已在 Phase 15 修复（ledrdyTask 512 B、usbrxTask 1024 B、栈溢出检测）。需要 cangaroo 兼容时显式 `make -C firmware compat` 产出 `firmware/build-compat/firmware-compat.elf/.hex/.map`。
 5. 同时建立 `docs/05` 的源码/发布合规流程；product 身份量产前按 `docs/11-VID-PID申请与产品化操作手册.md` 申请自有 VID/PID、用 `tools/usb_identity.py` 替换并校验、更新并签名 Windows INF、完成 GPL 源码交付与法务/商标/CE/FCC 检查，并按 `docs/10 §4.7` 完成发布前检查；取得 ST USB 库 SLA0044 与 GPL-3.0 兼容性的法务结论。

@@ -154,9 +154,10 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 | 10 | `docs/10`、`docs/07`、`docs/08`、根 `README`、`firmware/README`、`NOTICE`、`tests/README` | 发布前合规清单 a–e（VID/PID、SLA0044、INF 签名、GPL 源码交付、商标）与默认身份说明 |
 | 11–21 | `Makefile`、`Dockerfile`、`scripts/build_arm.sh`、`Source/App/slcan.c`、`Source/Bsp/can.c/.h`、`watchdog.c/.h`、`device_info.c/.h`、`system.c/.h`、`main.c`、`usbd_cdc_if.c`、`FreeRTOSConfig.h` | 品牌集中化、静态 RAM/newlib reent 优化、TX ACK 计数化、栈/malloc 加固、USB 会话边界与 rearm token、S/Y/E/0x82、丢弃计数、按需心跳与复位循环保护 |
 | 22 | `Source/App/slcan.c/.h`、`Source/Bsp/can.c/.h`、`device_info.c/.h`、`main.c`、`usbd_cdc_if.c`、`usb_device.c/.h`、`usbd_conf.c`、`tests/host/` | 经典 DLC 9..15 归一化、H1 长度/远程帧校验、解析半帧超时、无池诊断命令、FDCAN HAL 互斥、USB 初始化降级、软复位 streak、慢速行回归 |
-| 23 | `Source/Bsp/can.c/.h`、新增 `can_tx_account.c/.h`、`device_info.c`、`main.c`、`watchdog.c/.h`、`error.c`、`slcan.c/.h`、`usbd_cdc_if.c`、`tests/host/` | TX 完成/取消记账改为 ISR 读取 TXBTO/TXBCF 粘滞位差分（per-buffer seen）+ 预提交 TFQPI 记账、静态 HAL 互斥（省 88 B heap）、GPIO 提前初始化与诊断停车、栈溢出 streak、1 s 行超时、H1 每字节计时、会话回 H0、PRIMASK 原子 error_assert、RX 入队失败归还池块 |
+| 23 | `Source/Bsp/can.c/.h`、新增 `can_tx_account.c/.h`、`device_info.c`、`main.c`、`watchdog.c/.h`、`error.c`、`slcan.c/.h`、`usbd_cdc_if.c`、`tests/host/` | TX 完成/取消记账改为 ISR 读取 TXBTO/TXBCF 粘滞位差分（per-buffer seen；Phase 24 起改为 per-slot 台账）+ 预提交 TFQPI 记账、静态 HAL 互斥（省 88 B heap）、GPIO 提前初始化与诊断停车、栈溢出 streak、1 s 行超时、H1 每字节计时、会话回 H0、PRIMASK 原子 error_assert、RX 入队失败归还池块 |
+| 24–27 | `Source/Bsp/can.c/.h`、`can_tx_account.c/.h`、`Source/USB_Device/App/usbd_cdc_if.c`、ST CDC/core/HAL、`usbd_conf.c`、`tests/host/`、`.github/workflows/ci.yml`、docs | TX 记账改为 per-slot pending 台账 + TXBCR 会话取消 + 50 ms TXBCF 轮询；H1 半帧超时丢弃帧尾并按已知帧头/合法长度重同步（1 s 空闲超时）；修复 CDC 类 OUT wLength 越界、端点地址保留位/越界索引与未实现端点协议；新增 host 回归接入 CI；同步 docs/06/07/08/10/12 |
 
-代码注释使用 `[FIX-*]`（Phase 0）与 `[Phase N]`（Phase 1–23）标注。
+代码注释使用 `[FIX-*]`（Phase 0）与 `[Phase N]`（Phase 1–27）标注。
 
 ## GPL-3.0 发布义务（摘要）
 

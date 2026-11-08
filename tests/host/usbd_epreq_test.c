@@ -5,8 +5,9 @@
  *   1. USBD_StdEPReq() validates wIndex&0x0F against ep_in[].is_used but then
  *      indexes ep_in[]/ep_out[] with wIndex&0x7F. Reserved endpoint-address
  *      bits 4..6 alias the index onto unrelated USBD_HandleTypeDef fields; on
- *      the 32-bit target &ep_in[34] is exactly &pClassData, so a GET_STATUS
- *      endpoint request can overwrite the class handle pointer.
+ *      the 32-bit target &ep_in[34] is exactly &pClassData. The host run
+ *      catches the out-of-bounds index via UBSan and the send-buffer
+ *      equality; the sentinel check is target-layout dependent.
  *   2. HAL_PCD_EP_SetStall() indexes OUT_ep[ep_addr] with the raw endpoint
  *      address while its guard masks with EP_ADDR_MSK; the guard can never
  *      reject, so SET_FEATURE/CLEAR_FEATURE endpoint requests with reserved
@@ -232,6 +233,21 @@ static void test_get_status_valid_endpoint(void)
     CHECK(pClassData_is_sentinel());
 }
 
+/* [Phase 27] OUT-direction reserved-bit GET_STATUS (0x0021) is the alias that
+ * leaves the handle on the 32-bit target; the host run catches it via
+ * UBSan/send pointer. */
+static void test_get_status_out_reserved_bits(void)
+{
+    printf("case: GET_STATUS OUT endpoint with reserved wIndex bits\n");
+    run(0x82U, USB_REQ_GET_STATUS, 0U, 0x0021U, 2U,
+        USBD_STATE_CONFIGURED, 1);
+
+    CHECK(error_stalls());
+    CHECK(send_calls == 0U);
+    CHECK(is_stall_calls == 0U);
+    CHECK(pClassData_is_sentinel());
+}
+
 /* SET_FEATURE(endpoint) in ADDRESSED state must not pass reserved bits to the
  * PCD; the old code calls USBD_LL_StallEP(0x18) and the HAL indexes OUT_ep[24]. */
 static void test_set_feature_reserved_bits_rejected(void)
@@ -332,6 +348,7 @@ int main(void)
     fake_class.Setup = fake_class_setup;
 
     test_get_status_reserved_bits_rejected();
+    test_get_status_out_reserved_bits();
     test_get_status_valid_endpoint();
     test_set_feature_reserved_bits_rejected();
     test_set_feature_valid_endpoint();
