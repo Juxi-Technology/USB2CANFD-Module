@@ -37,6 +37,17 @@
 ;   Manager before installing this one. DriverVer below must be newer than
 ;   the previously installed package for an in-place update to win.
 ;
+;   The same applies to ST's Virtual COM Port driver on machines that have it
+;   installed: its INF matches the whole device by ST's own VID/PID (the
+;   0483:5740 pair for the compat identity), outranks usbccgp's
+;   USB\COMPOSITE match, and hides the second function. Remove that package
+;   (pnputil /delete-driver) or use the product identity for development.
+;   The compat identity is not a shipping configuration.
+;
+;   MI_00 (SLCAN) and MI_02 (UART) use distinct model strings below so Device
+;   Manager can tell the two ports apart once this INF is installed. Without
+;   it, both are the in-box generic "USB Serial Device (COMx)".
+;
 ; To stamp a catalog, run the WDK inf2cat + signtool steps described in
 ; docs/10-构建与量产配置.md. Replace the placeholders below and delete the
 ; "CatalogFile" line if you are only installing a test-signed package.
@@ -54,12 +65,12 @@ DriverVer=11/15/2026,1.1.0.0
 %MFGNAME%=Juxi,NTamd64,NTarm64
 
 [Juxi.NTamd64]
-%DEVNAME%=Juxi_Install, USB\VID_1209&PID_0001&MI_00
-%DEVNAME%=Juxi_Install, USB\VID_1209&PID_0001&MI_02
+%DEVNAME_SLCAN%=Juxi_Install, USB\VID_1209&PID_0001&MI_00
+%DEVNAME_UART%=Juxi_Install, USB\VID_1209&PID_0001&MI_02
 
 [Juxi.NTarm64]
-%DEVNAME%=Juxi_Install, USB\VID_1209&PID_0001&MI_00
-%DEVNAME%=Juxi_Install, USB\VID_1209&PID_0001&MI_02
+%DEVNAME_SLCAN%=Juxi_Install, USB\VID_1209&PID_0001&MI_00
+%DEVNAME_UART%=Juxi_Install, USB\VID_1209&PID_0001&MI_02
 
 [Juxi_Install.NTamd64]
 Include=usbser.inf
@@ -79,4 +90,5 @@ Needs=USBSER.NT.Services
 
 [Strings]
 MFGNAME="Juxi (development placeholder)"
-DEVNAME="Juxi USB2CANFD (CDC, development)"
+DEVNAME_SLCAN="Juxi USB2CANFD SLCAN (development)"
+DEVNAME_UART="Juxi USB2CANFD UART (development)"

@@ -375,22 +375,27 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
     应正常解析，不被丢弃态当作行尾（host 用例
     `test_discard_h1_resync`）。
 17. **USB-UART 透传（Phase 30）**：硬件先确认 OUT 排针改装——装
-    R11/R12、拆 R9/R10，外部设备 TX→OUT_RXD、RX→OUT_TXD、共地。
-    Linux 插上后应出现两个 ttyACM；macOS 应出现两个
-    `/dev/cu.usbmodem*`（及对应 `tty.usbmodem*`）；Windows 10/11 通常
-    自动出现两个 COM 口（显式命名用 `&MI_00`/`&MI_02` 复合 INF）。打开
-    第二个口（115200 8N1）与外部串口设备双向互通，同时第一个口 `V\r` /
-    `O` / `C` 正常。串口助手改用 1 Mbps（以及 1200/300 等低波特率）后
-    外部设备同步应跟随（`SET_LINE_CODING` + PRESC/BRR）；热插拔/重枚举
-    后两个口恢复。主机持续写第二个口时应被 NAK 反压、`write()` 阻塞而
+    R11/R12、拆 R9/R10，外部设备 TX→OUT_RXD、RX→OUT_TXD、共地；
+    CN1 没有 3V3 引脚，外部串口设备必须单独供电。Linux 插上后应出现
+    两个 `ttyACM*`；macOS 应出现两个 `/dev/cu.usbmodem*`（及对应
+    `tty.usbmodem*`，没有 ttyACM）；Windows 10/11 通常自动出现两个
+    COM 口；未装复合 INF 时两个都显示 “USB Serial Device (COMx)”，
+    按 `&MI_00`/`&MI_02` 区分（显式命名用复合 INF）。打开第二个口
+    （115200 8N1）与外部串口设备双向互通，同时第一个口 `V\r` / `O` /
+    `C` 正常。串口助手改用 1 Mbps（以及 1200/300 等低波特率）后外部
+    设备同步应跟随（`SET_LINE_CODING` + PRESC/BRR）；热插拔/重枚举后
+    两个口恢复。主机持续写第二个口时应被 NAK 反压、`write()` 阻塞而
     `uart_tx_drop_count` 不增长；主机暂停读取时只允许 UART→USB 方向丢
     字节（`uart_rx_drop_count` 增长），设备不重启；用示波器核对实际
-    波特率误差。另需对两个批量端点做一次 SET_FEATURE/CLEAR_FEATURE
-    (ENDPOINT_HALT)（Linux 打开接口时可能自动 clear_halt）：SLCAN 与
-    UART 两个方向都应恢复，不能永久停发。compat 构建还需用原版
-    cangaroo 连接，确认它选中的是 SLCAN 口（接口 0，`&MI_00`），而不是
-    透传口；两个口共享 VID/PID/序列号，扫描型工具可能选错。复合枚举/
-    两个 COM 口/INF 不在 host 覆盖内。
+    波特率误差。对两个批量端点做 SET_FEATURE/CLEAR_FEATURE
+    (ENDPOINT_HALT)（Linux 打开接口时可能自动 clear_halt）：SET 之后
+    GET_STATUS 应报告 halted，固件不得在后台发送/收包时把 STALL 静默
+    改回 VALID；CLEAR 之后 SLCAN 与 UART 两个方向都应恢复，不能永久
+    停发。总线挂起/恢复（主机睡眠或 `usb_suspend`）期间桥接任务不得
+    向挂起的端点提交，恢复后不应突然涌出大量旧 UART 字节。compat 构建
+    还需用原版 cangaroo 连接，确认它选中的是 SLCAN 口（接口 0，
+    `&MI_00`），而不是透传口；两个口共享 VID/PID/序列号，扫描型工具
+    可能选错。复合枚举/两个 COM 口/INF 不在 host 覆盖内。
 
 ## 11. USB class/core host 回归（Phase 25/27/29）
 
@@ -452,7 +457,8 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 ```
 
 覆盖：FIFO/满环/回绕/非法参数/丢弃计数、120 MHz 下常见波特率的 BRR
-与误差、PRESC 预分频选择（1200/300/110/50 baud，8 Mbps 拒绝）、描述符
-逐字节长度链、IAD/接口/端点地址唯一性、other-speed 描述符与 device
-qualifier。复合 USB 的枚举、两个 COM 口、端点 CLEAR_FEATURE 状态恢复、
-UART 吞吐与流控不在 host 覆盖内，见 §10 第 17 项。
+与误差、全部 12 个 PRESC 分频档各有向量（1200/800/400/300/200/160/
+130/110/50/20/10 baud 与 115200；8 Mbps 拒绝）、PRESC+BRR 的逆运算、
+描述符逐字节长度链、IAD/接口/端点地址唯一性、other-speed 描述符与
+device qualifier。复合 USB 的枚举、两个 COM 口、端点 CLEAR_FEATURE
+状态恢复、UART 吞吐与流控不在 host 覆盖内，见 §10 第 17 项。

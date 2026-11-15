@@ -22,6 +22,7 @@
 #include "usbd_cdc_if.h"
 
 /* USER CODE BEGIN INCLUDE */
+#include "usbd_cdc_composite.h"
 #include "slcan.h"
 #include "slcan_bin.h"
 #include "slcan_bulk.h"
@@ -524,6 +525,21 @@ static int8_t CDC_Receive_FS(uint8_t* Buf, uint32_t *Len)
   uint8_t *usb_rx_buf;
   BaseType_t queued;
 
+  /*
+   * [Phase 30 复核] This packet was accepted only because CLEAR_FEATURE
+   * temporarily re-validated an OUT endpoint whose RX pool was exhausted;
+   * it lives in the static discard buffer, not in the message pool, and a
+   * second CLEAR_FEATURE may re-arm the same buffer before usbrxTask runs.
+   * Drop it (the host's transfer would have been NAKed without the discard
+   * arm) and park the endpoint so the token path restores a real buffer.
+   */
+  if (Buf == usbd_cdc_discard_buffer())
+  {
+    (void)USBD_CDC_SetRxBuffer(&hUsbDeviceFS, NULL);
+    osSemaphoreRelease(usb_rx_full_lock_Semaphore);
+    return (USBD_OK);
+  }
+
   usb_rx_msg_buf.buf = Buf;
   usb_rx_msg_buf.len = (uint16_t)Len[0];
   // [Phase 17] 本回调与 CDC_DeInit_FS() 同在 USB IRQ 上下文，二者不会
@@ -552,7 +568,13 @@ static int8_t CDC_Receive_FS(uint8_t* Buf, uint32_t *Len)
       // 时返回 USBD_FAIL。此时刚分配的块既没有挂到端点，也不会被
       // CDC_DeInit_FS() 释放，必须在这里归还池，避免热插拔泄漏。
       if (USBD_CDC_SetRxBuffer(&hUsbDeviceFS, usb_rx_buf) == USBD_OK)
-        USBD_CDC_ReceivePacket(&hUsbDeviceFS);
+      {
+        // [Phase 30 复核] 主机可能在本包到达后 SET_FEATURE(HALT)；此时
+        // 重新武装会把 RX 从 STALL 改回 VALID，悄悄解除主机的 pause。
+        // 保留 RxBuffer 绑定但不武装，CLEAR_FEATURE 恢复路径会用它重挂。
+        if (USBD_LL_IsStallEP(&hUsbDeviceFS, CDC_OUT_EP) == 0U)
+          USBD_CDC_ReceivePacket(&hUsbDeviceFS);
+      }
       else
         osMemoryPoolFree(usb_rx_msg_MemPool, usb_rx_buf);
     }
@@ -703,7 +725,12 @@ static uint8_t usb_tx_submit(uint8_t *buf, uint32_t len)
   uint8_t result = USBD_FAIL;
 
   taskENTER_CRITICAL();
-  if (USBD_CDC_SetTxBuffer(&hUsbDeviceFS, buf, len) == USBD_OK)
+  // [Phase 30 复核] 主机 SET_FEATURE(HALT) 后不能再提交：HAL_PCD_EP_Transmit()
+  // 会把 IN 端点从 STALL 改回 VALID，而 is_stall 仍为 1，HALT 被静默解除。
+  // 读 is_stall 与提交都放在同一临界区，避免与 USB ISR 的 SET_FEATURE 竞争。
+  if (USBD_LL_IsStallEP(&hUsbDeviceFS, CDC_IN_EP) != 0U)
+    result = USBD_FAIL;
+  else if (USBD_CDC_SetTxBuffer(&hUsbDeviceFS, buf, len) == USBD_OK)
     result = USBD_CDC_TransmitPacket(&hUsbDeviceFS);
   taskEXIT_CRITICAL();
 
@@ -803,6 +830,15 @@ static void usb_rx_rearm_from_token(void)
   {
     // 端点已武装：token 是断链前的旧会话残留，丢弃。
     taskEXIT_CRITICAL();
+    return;
+  }
+
+  // [Phase 30 复核] 主机 HALT 时不要武装：HAL_PCD_EP_Receive() 会把 OUT
+  // 端点从 STALL 改回 VALID，静默解除 HALT。归还 token，等 CLEAR_FEATURE。
+  if (USBD_LL_IsStallEP(&hUsbDeviceFS, CDC_OUT_EP) != 0U)
+  {
+    taskEXIT_CRITICAL();
+    osSemaphoreRelease(usb_rx_full_lock_Semaphore);
     return;
   }
 

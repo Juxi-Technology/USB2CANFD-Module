@@ -93,6 +93,15 @@ Phase 10 实测（2026-11-06，Docker Ubuntu 22.04 + arm-none-eabi-gcc 10.3）�
 > 若用 CubeMX 重新生成代码，`usbd_desc.h/.c` 可能被覆盖回 WeAct 字符串；
 > 重新生成后必须检查并用 `juxi_brand.h` 的宏恢复。CubeIDE 工程名/文件名
 > 也保留上游名称，仅作历史兼容，不影响 Makefile 产物。
+>
+> **Phase 30 起 `.ioc` 已明显落后于源码，不要用它重新生成工程**：
+> `.ioc` 中没有 USART1/PA9/PA10、没有双 CDC 复合类（composite
+> class、IAD 描述符、CDC2 端点/PMA 分配、`USBD_MAX_NUM_INTERFACES=4`），
+> 也没有 Phase 25–30 对 USB core/HAL 的修补。以 CubeMX 覆盖生成会
+> 删除/回退这些内容，导致第二个 CDC 消失甚至 USB 无法枚举。**源码树
+> 与 Makefile 是唯一权威**；如确需用 CubeMX，只能先在 `.ioc` 中手工
+> 补上 USART1 与相应外设配置，再把生成结果与现有源码逐文件比对，
+> 不得直接覆盖 `USB_Device/`、`Middlewares/ST/` 或 `Bsp/uart*.c`。
 
 工具链使用 STM32CubeIDE 自带的 GNU Arm Embedded Toolchain（`arm-none-eabi-gcc`）。
 

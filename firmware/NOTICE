@@ -568,11 +568,27 @@ Phase 30（USB-UART 透传 / 复合双 CDC，2026-11-15）
 30.6. tests/host/usbd_cdc_composite_desc_test.c 校验描述符长度链/接口/
       IAD/端点/qualifier；CI 增加两个 host 测试。
 30.7. docs/08/10/11/12、tests/README、README、firmware README 同步；
-      product 目标构建 65476/372/29404（RAM 29776、Flash 65888），
-      compat 65512/376/29400，IWDG=0 65236/372/29388。Windows INF 已按
-      复合 CDC 改为两个子功能（&MI_00/&MI_02，去掉整机硬件 ID）；
-      Linux/macOS 自动出现两个 ttyACM。硬件需装 R11/R12、拆 R9/R10，
-      OUT 排针才接到 USART1。
+      product 目标构建 65652/372/29404（RAM 29776、Flash 66064），
+      compat 65688/376/29400（Flash 66104），IWDG=0 65412/372/29388
+      （RAM 29760、Flash 65824）。Windows INF 已按复合 CDC 改为两个
+      子功能（&MI_00/&MI_02，去掉整机硬件 ID），两个子功能使用不同
+      的 DEVNAME；Linux 出现两个 ttyACM、macOS 两个 usbmodem（不是
+      ttyACM）。硬件需装 R11/R12、拆 R9/R10，OUT 排针才接到 USART1；
+      CN1 只有 OUT_TXD/OUT_RXD/GND，没有 3V3，外部设备必须单独供电。
+30.8. 第二轮全局复核（2026-11-16）：所有 class 侧 PrepareReceive/
+      Transmit 前检查 USBD_LL_IsStallEP（HAL 不检查 is_stall，会静默
+      解除 SET_FEATURE(HALT)），composite_init 对四个批量端点显式
+      ClearStall（HAL 跨总线复位保留 is_stall，USB 2.0 要求复位清除
+      halt）；SLCAN 丢弃缓冲收到的包在 CDC_Receive_FS 直接丢弃（不再
+      排队静态缓冲）；CDC2 OUT 的 CLEAR_FEATURE 先 arm 一次复位 HAL
+      的 xfer_count 再按空间 NAK（避免旧尾字节重复写 UART）；
+      usbd_cdc2_write 上限 63 B；ready/write/out_poll 检查 dev_state
+      == CONFIGURED（挂起期间不提交）；uart_set_baud 同波特率短路；
+      uart_baud_from_brr 增加 PRESC；main 在时钟配置后立即 uart_init()
+      （PA9 不再浮空约 1 s）。文档修正 PB8/BOOT0 网络（U4/R13/R16/
+      R8/SW1/R2；R14/R17 属 CAN_TXD）、CN1 无 3V3、Windows 通用设备名、
+      macOS usbmodem、udev 接口号/ModemManager、ST VCP 驱动冲突与
+      .ioc 漂移警告。
 
 第三方组件
 ----------

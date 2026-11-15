@@ -462,7 +462,11 @@ docs/10 §1.4]`
 | cangaroo | 原版 cangaroo 连接 | product 预期**不**被识别；见 4.6 |
 | 回归 | `tests/README.md` 第 1–7、9、11、12 节 | host 测试、USB 回归与 self-test 全部通过 |
 
-`[KNOWN/COMMON]`
+> 注意：未安装本仓库的复合 INF 时，两个子设备都由系统 `usbser.inf`
+> 绑定，设备管理器里都显示 “USB Serial Device (COMx)”，显示名不区分
+> SLCAN/UART；按硬件 ID `&MI_00`/`&MI_02` 或 COM 号区分，不要凭显示名
+> 判断。Linux 的 `ttyACM*` 编号也不保证固定，udev 规则要按接口号
+> （见 §6.4）。`[KNOWN/COMMON]`
 
 ### 4.6 需要同步的文档/代码（工具不会自动改）
 
@@ -543,8 +547,10 @@ make -C firmware
   `DriverVer=11/15/2026,1.1.0.0` 都是占位/待替换值（Phase 30 复合 CDC
   的模板版本；正式发布时改为更新的版本号）；
 - `MFGNAME="Juxi (development placeholder)"`、
-  `DEVNAME="Juxi USB2CANFD (CDC, development)"` 带开发字样，发布前必须
-  改成正式名称。`[KNOWN，INF 文件]`
+  `DEVNAME_SLCAN`/`DEVNAME_UART`（SLCAN/UART 两个子功能分别命名，
+  发布前改成正式名称）带开发字样，发布前必须改。安装本 INF 前，
+  两个口在设备管理器中都显示通用名 “USB Serial Device (COMx)”，
+  不能靠显示名区分。`[KNOWN，INF 文件]`
 
 替换 VID/PID 后，至少还要：
 
@@ -552,6 +558,12 @@ make -C firmware
       `pnputil /delete-driver <oemNN.inf> /uninstall` 删除旧驱动包，再装
       本 INF；否则驱动库里旧的整机型号行可能继续把 `usbser` 绑到复合
       父设备，两个 COM 口都不会出现；
+- [ ] **测试机上装过 ST Virtual COM Port 驱动时**：ST 的 VCP INF 按
+      整机硬件 ID（含 compat 的 `USB\VID_0483&PID_5740`）匹配，优先级
+      高于 `usbccgp` 的 `USB\COMPOSITE` 兼容 ID，会把复合父设备直接
+      绑成单个 COM 口，第二个接口不可见。用
+      `pnputil /delete-driver <oemNN.inf> /uninstall` 删除该包，或改用
+      product 身份；compat 身份只用于回归/兼容测试，不随产品发布；
 - [ ] 把 `MFGNAME` 改成法律实体/正式厂商名；
 - [ ] 把 `DEVNAME` 改成正式产品名，删除 `development`/`placeholder`；
 - [ ] 确认 `CatalogFile` 名称与签名产物一致；
@@ -600,17 +612,29 @@ make -C firmware
 
 ### 6.4 Linux udev 规则
 
-CDC-ACM 通常由 `cdc_acm` 自动绑定；udev 规则用于权限和稳定命名。`[COMMON]`
+CDC-ACM 通常由 `cdc_acm` 自动绑定；udev 规则用于权限和稳定命名。
+`[COMMON]`
+
+复合设备的两个 tty 共享 VID/PID/序列号，**必须按接口号区分**：
+SLCAN 的 tty 属于通信接口 0，UART 的 tty 属于接口 2（`ID_USB_INTERFACE_NUM`
+分别为 `00`/`02`）。只按 VID/PID 建链接可能指向 UART 口。`[KNOWN]`
 
 ```udev
 # /etc/udev/rules.d/99-juxi-usb2canfd.rules
-# 把 1234/2000 替换成实际 VID/PID（小写十六进制）
-SUBSYSTEM=="tty", ATTRS{idVendor}=="1234", ATTRS{idProduct}=="2000", TAG+="uaccess"
-
-# 可选：稳定符号链接 /dev/juxi-usb2canfd
-SUBSYSTEM=="tty", ATTRS{idVendor}=="1234", ATTRS{idProduct}=="2000", SYMLINK+="juxi-usb2canfd"
+# 把 1234/2000 替换成实际 VID/PID（小写十六进制）。
+# SLCAN 口（CDC 通信接口 0）：
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1234", ATTRS{idProduct}=="2000", ATTRS{bInterfaceNumber}=="00", SYMLINK+="juxi-usb2canfd", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+# 可选：UART 透传口（通信接口 2）：
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1234", ATTRS{idProduct}=="2000", ATTRS{bInterfaceNumber}=="02", SYMLINK+="juxi-usb2canfd-uart", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
 ```
 
+- `ATTRS{bInterfaceNumber}=="00"` 保证 `juxi-usb2canfd` 指向 SLCAN 口；
+  不写这一条时，两个 tty 会同时命中规则，链接最后指向哪个口取决于
+  事件顺序。`[KNOWN]`
+- `ENV{ID_MM_DEVICE_IGNORE}="1"` 阻止 ModemManager 把新 tty 当成
+  调制解调器探测（MM 可能向 UART/SLCAN 口发送 AT 命令，污染字节流）。
+  没有安装 ModemManager 的环境无副作用；很老的 MM 版本可再加
+  `ENV{ID_MM_CANDIDATE}="0"`。`[COMMON]`
 - `TAG+="uaccess"` 通过 systemd-logind 给当前登录用户 ACL，适合桌面；
 - 无 systemd/logind 的环境用 `GROUP="dialout", MODE="0660"`，并把用户加入
   `dialout` 组；
@@ -627,10 +651,11 @@ sudo udevadm trigger --subsystem-match=tty
 
 ```sh
 udevadm info -q property -n /dev/ttyACM0 | \
-  grep -E 'ID_VENDOR_ID|ID_MODEL_ID|ID_SERIAL|ID_USB_DRIVER'
+  grep -E 'ID_VENDOR_ID|ID_MODEL_ID|ID_USB_INTERFACE_NUM|ID_USB_DRIVER|ID_MM'
 ```
 
-`[COMMON]`
+`ID_USB_INTERFACE_NUM=00` 是 SLCAN，`02` 是 UART；符号链接应指向
+`00` 对应的 tty。`[COMMON]`
 
 ### 6.5 macOS
 

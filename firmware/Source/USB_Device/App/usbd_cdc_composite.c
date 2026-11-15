@@ -68,6 +68,17 @@ static volatile uint8_t cdc2_out_parked;
  */
 static uint8_t cdc0_discard_buf[CDC_DATA_FS_MAX_PACKET_SIZE];
 
+/*
+ * [Phase 30 复核] Exposed so CDC_Receive_FS() can recognize a packet that
+ * landed in the discard buffer and drop it instead of queueing a buffer
+ * that does not belong to the RX message pool (and may be reused by a
+ * second CLEAR_FEATURE before the consumer runs).
+ */
+uint8_t *usbd_cdc_discard_buffer(void)
+{
+    return cdc0_discard_buf;
+}
+
 /* [Phase 30] The bridge task overrides this hook to wake on IN completion. */
 __attribute__((weak)) void uart_bridge_tx_idle_isr(void)
 {
@@ -319,7 +330,8 @@ static uint8_t cdc2_data_out(USBD_HandleTypeDef *pdev, uint8_t epnum)
      * At arm time the ring had at least one packet of space and nothing
      * else writes to it, so the packet below always fits.
      */
-    if (uart_tx_free() >= CDC2_DATA_PACKET_SIZE)
+    if ((uart_tx_free() >= CDC2_DATA_PACKET_SIZE) &&
+        (USBD_LL_IsStallEP(pdev, CDC2_OUT_EP) == 0U))
     {
         cdc2_out_parked = 0U;
         (void)USBD_LL_PrepareReceive(pdev, CDC2_OUT_EP, cdc2.out_buf,
@@ -327,6 +339,9 @@ static uint8_t cdc2_data_out(USBD_HandleTypeDef *pdev, uint8_t epnum)
     }
     else
     {
+        /* A host SET_FEATURE(ENDPOINT_HALT) may have arrived with this
+         * packet; re-arming would program RX VALID and silently cancel the
+         * stall while the HAL still reports is_stall = 1. */
         cdc2_out_parked = 1U;
     }
 
@@ -339,6 +354,8 @@ void usbd_cdc2_out_poll(void)
 
     __disable_irq();
     if ((cdc2_configured != 0U) && (cdc2_out_parked != 0U) &&
+        (hUsbDeviceFS.dev_state == USBD_STATE_CONFIGURED) &&
+        (USBD_LL_IsStallEP(&hUsbDeviceFS, CDC2_OUT_EP) == 0U) &&
         (uart_tx_free() >= CDC2_DATA_PACKET_SIZE))
     {
         /*
@@ -373,7 +390,16 @@ static uint8_t cdc2_data_in(USBD_HandleTypeDef *pdev, uint8_t epnum)
 
 uint8_t usbd_cdc2_ready(void)
 {
-    return ((cdc2_configured != 0U) && (cdc2.TxState == 0U)) ? 1U : 0U;
+    /*
+     * [Phase 30 复核] Do not hand the bridge data while the bus is suspended
+     * (dev_state != CONFIGURED) or the host has halted the IN endpoint: a
+     * transmit now would either be delivered stale after resume or program
+     * TX VALID and silently cancel the halt.
+     */
+    return ((cdc2_configured != 0U) &&
+            (hUsbDeviceFS.dev_state == USBD_STATE_CONFIGURED) &&
+            (cdc2.TxState == 0U) &&
+            (USBD_LL_IsStallEP(&hUsbDeviceFS, CDC2_IN_EP) == 0U)) ? 1U : 0U;
 }
 
 uint16_t usbd_cdc2_write(const uint8_t *data, uint16_t len)
@@ -383,12 +409,21 @@ uint16_t usbd_cdc2_write(const uint8_t *data, uint16_t len)
 
     if ((data == NULL) || (len == 0U))
         return 0U;
-    if (len > CDC2_DATA_PACKET_SIZE)
-        len = CDC2_DATA_PACKET_SIZE;
+    /*
+     * [Phase 30 复核] Cap at 63 B: a transfer that is an exact multiple of
+     * the 64 B bulk max-packet does not terminate the host's IN URB (it
+     * waits for a short packet or ZLP). The bridge already reads 63 B, but
+     * the API must not depend on its caller for this.
+     */
+    if (len >= CDC2_DATA_PACKET_SIZE)
+        len = CDC2_DATA_PACKET_SIZE - 1U;
 
     primask = __get_PRIMASK();
     __disable_irq();
-    if ((cdc2_configured == 0U) || (cdc2.TxState != 0U))
+    if ((cdc2_configured == 0U) ||
+        (hUsbDeviceFS.dev_state != USBD_STATE_CONFIGURED) ||
+        (cdc2.TxState != 0U) ||
+        (USBD_LL_IsStallEP(&hUsbDeviceFS, CDC2_IN_EP) != 0U))
     {
         if (primask == 0U)
             __enable_irq();
@@ -408,6 +443,21 @@ uint16_t usbd_cdc2_write(const uint8_t *data, uint16_t len)
 
 /* ---- composite class: route to the two CDC functions ---- */
 
+/*
+ * [Phase 30 复核] HAL_PCD_EP_Open() does not reset IN_ep/OUT_ep[].is_stall
+ * and neither does a USB bus reset. USB 2.0 clears endpoint halt state on
+ * reset, so start every configuration un-halted; otherwise a HALT left over
+ * from the previous session would make the USBD_LL_IsStallEP guards in the
+ * transfer paths drop everything until the host issues CLEAR_FEATURE.
+ */
+static void composite_clear_stalls(USBD_HandleTypeDef *pdev)
+{
+    (void)USBD_LL_ClearStallEP(pdev, CDC_IN_EP);
+    (void)USBD_LL_ClearStallEP(pdev, CDC_OUT_EP);
+    (void)USBD_LL_ClearStallEP(pdev, CDC2_IN_EP);
+    (void)USBD_LL_ClearStallEP(pdev, CDC2_OUT_EP);
+}
+
 static uint8_t composite_init(USBD_HandleTypeDef *pdev, uint8_t cfgidx)
 {
     cdc0_handle = NULL;
@@ -424,7 +474,11 @@ static uint8_t composite_init(USBD_HandleTypeDef *pdev, uint8_t cfgidx)
     if (cdc0_handle == NULL)
         return (uint8_t)USBD_FAIL;
 
-    return cdc2_init(pdev, cfgidx);
+    if (cdc2_init(pdev, cfgidx) != (uint8_t)USBD_OK)
+        return (uint8_t)USBD_FAIL;
+
+    composite_clear_stalls(pdev);
+    return (uint8_t)USBD_OK;
 }
 
 static uint8_t composite_deinit(USBD_HandleTypeDef *pdev, uint8_t cfgidx)
@@ -534,14 +588,19 @@ static uint8_t composite_setup(USBD_HandleTypeDef *pdev,
             if ((usbd_epr(pdev, ep) & USB_EP_CTR_RX) != 0U)
                 return (uint8_t)USBD_OK;
 
-            if (uart_tx_free() >= CDC2_DATA_PACKET_SIZE)
-            {
-                cdc2_out_parked = 0U;
-                (void)USBD_LL_PrepareReceive(pdev, CDC2_OUT_EP,
-                                             cdc2.out_buf,
-                                             CDC2_DATA_PACKET_SIZE);
-            }
-            else
+            /*
+             * [Phase 30 复核] USB_EPClearStall() left RX VALID without
+             * resetting the HAL's accumulated xfer_count or the transfer
+             * pointers. If the endpoint was parked (ring full) and a packet
+             * slips in before the NAK below, its DataOut would report the
+             * previous packet's count plus this one and replay stale tail
+             * bytes to the UART. Re-arm first to reset that state, then
+             * park again if there is still no room.
+             */
+            cdc2_out_parked = 0U;
+            (void)USBD_LL_PrepareReceive(pdev, CDC2_OUT_EP, cdc2.out_buf,
+                                         CDC2_DATA_PACKET_SIZE);
+            if (uart_tx_free() < CDC2_DATA_PACKET_SIZE)
             {
                 cdc2_out_parked = 1U;
                 usbd_out_set_nak(pdev, CDC2_OUT_EP);

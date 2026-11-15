@@ -40,6 +40,7 @@ int uart_div_from_baud(uint32_t pclk, uint32_t baud,
 
 /* 便捷包装：返回选中的 BRR；不可表示时返回 0。 */
 uint32_t uart_brr_from_baud(uint32_t pclk, uint32_t baud);
-uint32_t uart_baud_from_brr(uint32_t pclk, uint32_t brr);
+/* uart_div_from_baud() 的逆运算：presc 必须是 0..11，否则返回 0。 */
+uint32_t uart_baud_from_brr(uint32_t pclk, uint8_t presc, uint32_t brr);
 
 #endif

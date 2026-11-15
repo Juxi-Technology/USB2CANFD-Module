@@ -153,10 +153,17 @@ uint32_t uart_brr_from_baud(uint32_t pclk, uint32_t baud)
     return brr;
 }
 
-uint32_t uart_baud_from_brr(uint32_t pclk, uint32_t brr)
+uint32_t uart_baud_from_brr(uint32_t pclk, uint8_t presc, uint32_t brr)
 {
-    if ((pclk == 0U) || (brr == 0U))
+    uint64_t div;
+
+    if ((pclk == 0U) || (brr == 0U) ||
+        (presc >= (uint8_t)(sizeof(uart_presc_div) /
+                            sizeof(uart_presc_div[0]))))
         return 0U;
 
-    return (uint32_t)(((uint64_t)pclk + (uint64_t)brr / 2U) / (uint64_t)brr);
+    /* Inverse of uart_div_from_baud(): the PRESC code scales the USART
+     * clock, so ignoring it reports a 2x..256x too-high baud for codes 1..11. */
+    div = (uint64_t)uart_presc_div[presc] * (uint64_t)brr;
+    return (uint32_t)(((uint64_t)pclk + div / 2U) / div);
 }

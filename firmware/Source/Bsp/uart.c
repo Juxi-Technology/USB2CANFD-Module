@@ -97,13 +97,17 @@ int uart_set_baud(uint32_t baud)
         return -1;
 
     primask = uart_enter_critical();
-    /* PRESC/BRR 在 UE=1 时不可靠；短暂关闭 USART 再恢复。行编码变更只
-     * 发生在主机打开透传串口时，允许一次极短的收发中断。 */
-    USART1->CR1 &= ~USART_CR1_UE;
-    USART1->PRESC = presc;
-    USART1->BRR = brr;
-    USART1->CR1 |= USART_CR1_UE;
-    uart_baud = baud;
+    /* 主机在打开串口时可能重复下发同一行编码；波特率未变时不做
+     * UE=0/1 切换，避免每次 SET_LINE_CODING 都打断收发。PRESC/BRR 在
+     * UE=1 时不可靠，变更时才短暂关闭 USART。 */
+    if (baud != uart_baud)
+    {
+        USART1->CR1 &= ~USART_CR1_UE;
+        USART1->PRESC = presc;
+        USART1->BRR = brr;
+        USART1->CR1 |= USART_CR1_UE;
+        uart_baud = baud;
+    }
     uart_exit_critical(primask);
 
     return 0;

@@ -29,6 +29,7 @@
 #include "error.h"
 #include "slcan.h"
 #include "system.h"
+#include "uart.h"
 #include "uart_bridge.h"
 #include "usb_device.h"
 #include "usbd_cdc_if.h"
@@ -181,7 +182,8 @@ int main(void)
 
   /* [Phase 23] GPIO/LED 初始化提前到 SystemClock_Config() 之前：诊断停车
    * 需要 LEDRDY 在时钟配置持续失败（第 4 次）时仍能慢闪。GPIO 只依赖
-   * AHB 复位时钟，不依赖 PLL；CAN 收发器使能保持低（关闭）。 */
+   * AHB 复位时钟，不依赖 PLL；CAN_RXD_EN(PB7) 驱动 1G125 的 /OE，
+   * 低电平使能收发器 RXD 到 PB8 的缓冲通路（CAN 接收必需）。 */
   MX_GPIO_Init();
   board_led_init();
   board_can_rx_en_init();
@@ -190,6 +192,13 @@ int main(void)
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
+  /* [Phase 30 复核] 提前初始化 USART1：默认任务启动后还有约 1 s 的 LED
+   * 自检才调用 uart_bridge_init()，若此时才把 PA9/PA10 切到 AF，外部
+   * 串口设备会在上电后看到浮空的 OUT_TXD，可能误判起始位。这里只建立
+   * GPIO/USART/环形缓冲；桥接任务尚未创建，USART1 中断里的唤醒钩子会
+   * 检查任务句柄为空，不会调用 RTOS API。失败不阻塞启动：
+   * uart_bridge_init() 会重试并走原有的降级路径。 */
+  (void)uart_init();
   /* [Phase 28] HSI48 已由 SystemClock_Config() 打开；启用 CRS 用 USB SOF
    * 自动微调，保证 USB FS 时钟精度。必须在 USB 初始化之前。 */
   system_crs_init();

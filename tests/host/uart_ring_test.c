@@ -114,14 +114,21 @@ static void test_brr(void)
     CHECK(uart_brr_from_baud(0U, 115200U) == 0U);
     CHECK(uart_brr_from_baud(120000000U, 0U) == 0U);
 
-    CHECK(uart_baud_from_brr(120000000U, 0U) == 0U);
-    CHECK(uart_baud_from_brr(120000000U, 120U) == 1000000U);
+    CHECK(uart_baud_from_brr(120000000U, 0U, 0U) == 0U);
+    CHECK(uart_baud_from_brr(120000000U, 0U, 120U) == 1000000U);
+    CHECK(uart_baud_from_brr(120000000U, 12U, 120U) == 0U);
+    /* PRESC 1..11 divide the USART clock by 2..256; the inverse must apply
+     * the same divisor or low-baud readback is 2x..256x too high. */
+    CHECK(uart_baud_from_brr(120000000U, 1U, 50000U) == 1200U);
+    CHECK(uart_baud_from_brr(120000000U, 4U, 50000U) == 300U);
+    CHECK(uart_baud_from_brr(120000000U, 8U, 34091U) == 110U);
+    CHECK(uart_baud_from_brr(120000000U, 9U, 37500U) == 50U);
     /*
      * 120 MHz / 1042 = 115163.1; the exact divider is 1041.67, so the
      * programmed BRR differs from the requested 115200 by < 0.2%.
      */
     {
-        uint32_t actual = uart_baud_from_brr(120000000U, 1042U);
+        uint32_t actual = uart_baud_from_brr(120000000U, 0U, 1042U);
         uint32_t diff = (actual > 115200U) ? (actual - 115200U)
                                            : (115200U - actual);
         CHECK((diff * 1000U) / 115200U < 2U);
@@ -217,14 +224,29 @@ static void test_div(void)
     CHECK(uart_div_from_baud(120000000U, 7500000U, &presc, &brr) == 0);
     CHECK(presc == 0U && brr == 16U);
     CHECK(uart_div_from_baud(120000000U, 8000000U, &presc, &brr) == -1);
+    /* One vector per PRESC entry, chosen so no smaller divisor fits. */
     CHECK(uart_div_from_baud(120000000U, 1200U, &presc, &brr) == 0);
     CHECK(presc == 1U && brr == 50000U);
+    CHECK(uart_div_from_baud(120000000U, 800U, &presc, &brr) == 0);
+    CHECK(presc == 2U && brr == 37500U);
+    CHECK(uart_div_from_baud(120000000U, 400U, &presc, &brr) == 0);
+    CHECK(presc == 3U && brr == 50000U);
     CHECK(uart_div_from_baud(120000000U, 300U, &presc, &brr) == 0);
     CHECK(presc == 4U && brr == 50000U);
+    CHECK(uart_div_from_baud(120000000U, 200U, &presc, &brr) == 0);
+    CHECK(presc == 5U && brr == 60000U);
+    CHECK(uart_div_from_baud(120000000U, 160U, &presc, &brr) == 0);
+    CHECK(presc == 6U && brr == 62500U);
+    CHECK(uart_div_from_baud(120000000U, 130U, &presc, &brr) == 0);
+    CHECK(presc == 7U && brr == 57692U);
     CHECK(uart_div_from_baud(120000000U, 110U, &presc, &brr) == 0);
     CHECK(presc == 8U && brr == 34091U);
     CHECK(uart_div_from_baud(120000000U, 50U, &presc, &brr) == 0);
     CHECK(presc == 9U && brr == 37500U);
+    CHECK(uart_div_from_baud(120000000U, 20U, &presc, &brr) == 0);
+    CHECK(presc == 10U && brr == 46875U);
+    CHECK(uart_div_from_baud(120000000U, 10U, &presc, &brr) == 0);
+    CHECK(presc == 11U && brr == 46875U);
     CHECK(uart_div_from_baud(0U, 115200U, &presc, &brr) == -1);
     CHECK(uart_div_from_baud(120000000U, 0U, &presc, &brr) == -1);
     CHECK(uart_div_from_baud(120000000U, 115200U, NULL, &brr) == -1);
