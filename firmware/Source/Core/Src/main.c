@@ -29,6 +29,7 @@
 #include "error.h"
 #include "slcan.h"
 #include "system.h"
+#include "uart_bridge.h"
 #include "usb_device.h"
 #include "usbd_cdc_if.h"
 #include "watchdog.h"
@@ -500,6 +501,20 @@ void StartDefaultTask(void *argument)
 	BOARD_LEDTX_OFF();
 	watchdog_note(WD_TASK_DEFAULT);
 
+	/* [Phase 30] USB-UART 透传：先初始化 USART1 并创建桥接任务，再启动
+	 * USB。失败只降级：第二个 CDC 仍会枚举，但没有字节搬运；错误通过
+	 * ERR_PERIPHINIT 与 SYSTEM_DEGRADED_UART 可诊断。 */
+	if (uart_bridge_init() == 0)
+	{
+		watchdog_require(WD_TASK_UART);
+	}
+	else
+	{
+		error_assert(ERR_PERIPHINIT);
+		system_mark_degraded(SYSTEM_DEGRADED_UART);
+		watchdog_release(WD_TASK_UART);
+	}
+
 	// [Phase 7] cdc_task_init() 失败时不能继续 MX_USB_Device_Init()：
 	// CDC_Receive_FS() 会向 NULL 队列/池写入。
 	// [Phase 21] 失败不再导致 5 s 复位循环：释放 USB 两路心跳、标记降级，
@@ -552,13 +567,15 @@ void StartDefaultTask(void *argument)
 	{
 		/* [Phase 21] 安全模式只监督默认任务（喂狗者）本身：
 		 * - CAN 已初始化但 can_enable() 恒拒绝，不会发送；
-		 * - CAN/USB 任务继续运行，若健康则 USB 诊断仍可读；
+		 * - CAN/USB/UART 任务继续运行，若健康则 USB 诊断仍可读；
 		 * - 它们不再参与心跳监督，任一任务卡死都不会让机器人反复复位。
-		 * 代价：若卡死的是 USB 任务，USB 可能无响应，需要断电重启。 */
+		 * 代价：若卡死的是 USB/UART 任务，对应功能可能无响应，需要
+		 * 断电重启。 */
 		watchdog_release(WD_TASK_CANRX);
 		watchdog_release(WD_TASK_CANTX);
 		watchdog_release(WD_TASK_USBTX);
 		watchdog_release(WD_TASK_USBRX);
+		watchdog_release(WD_TASK_UART);
 		if (ledrdyTaskHandle != NULL)
 			osThreadFlagsSet(ledrdyTaskHandle, LED_STATE_BLINK_50MS);
 	}

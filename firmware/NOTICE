@@ -14,8 +14,8 @@
 仓库根 LICENSE 为 GPL-3.0 全文副本。
 
 本文件是修改声明（GPL-3.0 §5(a)）。Phase 0–19 的修改日期为 2026-11-06；
-Phase 20–22 为 2026-11-07；Phase 23–29 为 2026-11-08。
-代码注释使用 [FIX-*]（Phase 0 修复）与 [Phase N]（Phase 1–29 功能/审计）标注。
+Phase 20–22 为 2026-11-07；Phase 23–30 为 2026-11-08 至 2026-11-15。
+代码注释使用 [FIX-*]（Phase 0 修复）与 [Phase N]（Phase 1–30 功能/审计）标注。
 
 修改列表（按阶段）
 --------------------------------
@@ -535,6 +535,44 @@ Phase 29（全盘复核修复，2026-11-08）
 29.7. docs/08/12、tests/README、README、firmware README 同步；product
       目标构建 60732/528/27944（RAM 28472、Flash 61300），compat
       60768/532/27948，IWDG=0 60476/528/27928。
+
+Phase 30（USB-UART 透传 / 复合双 CDC，2026-11-15）
+30.1. 新增 Source/Bsp/uart.c/.h：USART1 PA9(TX)/PA10(RX) AF7，8N1，
+      16 倍过采样；RX/TX 各 256 B 环形缓冲，RXNE/TXE 中断；第二个 CDC
+      的 SET_LINE_CODING 把 dwDTERate 应用到 USART1（仅 8N1）；错误/
+      溢出计数。
+30.2. 新增 Source/Bsp/uart_ring.c/.h：SPSC 环形缓冲与 USART BRR 计算，
+      纯逻辑；tests/host/uart_ring_test.c 覆盖 FIFO/回绕/丢弃/BRR 与
+      100000 次随机操作。
+30.3. 新增 Source/Bsp/uart_bridge.c/.h：uartBridgeTask（静态栈 512 B、
+      AboveNormal1）把 UART RX 搬到 CDC2 IN；USB OUT 在 CDC ISR 中
+      直接写 UART TX 环，TX 环不足一个 64 B 包时暂停武装 OUT 端点
+      （USB NAK 反压，不丢主机字节），排空后由 USART ISR 直接恢复
+      OUT 端点（不依赖桥接任务）；看门狗新增 WD_TASK_UART。
+30.4. 新增 Source/USB_Device/App/usbd_cdc_composite.c/.h 与 desc：复合
+      类包住现有 USBD_CDC（SLCAN）+ 第二个 CDC ACM（UART）；设备描述符
+      bDeviceClass=0xEF/0x02/0x01，配置描述符 141 B（2 IAD、4 接口、
+      6 端点）；CDC2 端点 0x84/0x02/0x83，PMA 0x160/0x1A0/0x150；
+      EP0 OUT/IN 缓冲由 0x18/0x58 移至 0x40/0x80——BTABLE 每端点 8 B，
+      端点 0..4 占 0x00..0x27，旧布局会与新增端点的 BTABLE 项重叠；
+      USBD_MAX_NUM_INTERFACES=4；描述符数组改为 const 放 Flash。复合类
+      Setup 识别端点接收者并恢复 CLEAR_FEATURE(ENDPOINT_HALT) 丢弃的
+      传输状态（CDC2 IN 清 TxState/唤醒桥接任务，SLCAN IN 释放发送锁，
+      CDC2 OUT 重新武装或恢复 NAK 反压，SLCAN OUT 在 RX 池耗尽时临时
+      武装 64 B 丢弃缓冲避免 NULL 收包）；SET_LINE_CODING 控制缓冲按
+      64 B EP0 包分配；低波特率经 USART1 PRESC 预分频支持；安全模式
+      释放 WD_TASK_UART；核心仅在描述符类型不符时才改写类型字节
+      （避免写 Flash）。
+30.5. usb_device.c 注册复合类；StartDefaultTask 先初始化 UART/桥接任务
+      再启动 USB，失败只降级（ERR_PERIPHINIT/SYSTEM_DEGRADED_UART）。
+30.6. tests/host/usbd_cdc_composite_desc_test.c 校验描述符长度链/接口/
+      IAD/端点/qualifier；CI 增加两个 host 测试。
+30.7. docs/08/10/11/12、tests/README、README、firmware README 同步；
+      product 目标构建 65476/372/29404（RAM 29776、Flash 65888），
+      compat 65512/376/29400，IWDG=0 65236/372/29388。Windows INF 已按
+      复合 CDC 改为两个子功能（&MI_00/&MI_02，去掉整机硬件 ID）；
+      Linux/macOS 自动出现两个 ttyACM。硬件需装 R11/R12、拆 R9/R10，
+      OUT 排针才接到 USART1。
 
 第三方组件
 ----------

@@ -1,6 +1,6 @@
 # USB2CANFD-Module
 
-USB 转 CAN FD 模块（自研）—— 当前处于**固件 Phase 29（全盘复核修复：构建变体、tick 回绕、USB 描述符/控制请求）完成、host 测试与 product/compat/IWDG=0 三种 ARM 构建通过**阶段；产品规格与硬件设计仍需拍板，**尚未在实物上验证**。Phase 14 评估中的 P0/P1 栈问题已在 Phase 15 修复；Phase 23–27 修的是 TX 完成/取消记账（per-slot 台账）、启动复位环、解析器超时、H1 帧尾重同步、CDC wLength 与 USB 端点地址越界/别名；Phase 28 增加 CPU 异常/configASSERT 现场记录与诊断停车、CRS（HSI48 由 USB SOF 微调）、ASCII 超时丢弃到 CR、H1 短帧前置校验、C→O 会话代际与 500 mA bMaxPower；Phase 29 修复 Makefile 变体切换不重编、CAN 时间戳/LED 的 tick 回绕、CDC bInterval 与非法 feature selector 的控制传输；仍需按 `docs/10 §6` 上板终判，不能据此判定可出货。
+USB 转 CAN FD 模块（自研）—— 当前处于**固件 Phase 30（USB-UART 透传/复合双 CDC、全盘复核修复收尾）完成、host 测试与 product/compat/IWDG=0 三种 ARM 构建通过**阶段；产品规格与硬件设计仍需拍板，**尚未在实物上验证**。Phase 14 评估中的 P0/P1 栈问题已在 Phase 15 修复；Phase 23–27 修的是 TX 完成/取消记账（per-slot 台账）、启动复位环、解析器超时、H1 帧尾重同步、CDC wLength 与 USB 端点地址越界/别名；Phase 28 增加 CPU 异常/configASSERT 现场记录与诊断停车、CRS（HSI48 由 USB SOF 微调）、ASCII 超时丢弃到 CR、H1 短帧前置校验、C→O 会话代际与 500 mA bMaxPower；Phase 29 修复 Makefile 变体切换不重编、CAN 时间戳/LED 的 tick 回绕、CDC bInterval 与非法 feature selector 的控制传输；Phase 30 增加第二个 CDC ACM（USART1 PA9/PA10 USB↔UART 原始透传、复合 IAD 描述符），仍需按 `docs/10 §6` 上板终判，不能据此判定可出货。
 
 ## 一句话定位
 
@@ -89,5 +89,5 @@ USB2CANFD-Module/
 1. 阅读 `docs/03-待确认问题.md`，逐项拍板（P0 问题优先）。
 2. 冻结 `docs/02-产品定位与需求草案.md` 中的候选规格。
 3. 启动原理图设计与关键器件询价（CA-IS2062A、STM32G431CBT6 供货）。
-4. **上板验收 Phase 23–29 的修复**：TX per-slot 台账/TXBCR abort、诊断停车的 IWDG 喂狗、解析器 1 s 行超时、H1 帧尾重同步/1 s 超时、CDC 类 OUT wLength、USB 端点地址保留位/越界、Phase 28 的异常/断言现场（`g_fault_record`）与 CRS、bMaxPower、C→O 会话代际、Phase 29 的变体重编、tick 回绕、bInterval 与非法 feature selector；`0x8A` 的 `heap_free/heap_min`（预期约 1552 B）必须按 `docs/10 §6` 与 `tests/README §10` 实测；host 测试与目标构建通过不等于固件集成正确。Phase 14 评估中的栈 P0/P1 已在 Phase 15 修复（ledrdyTask 512 B、usbrxTask 1024 B、栈溢出检测）。需要 cangaroo 兼容时显式 `make -C firmware compat` 产出 `firmware/build-compat/firmware-compat.elf/.hex/.map`。
+4. **上板验收 Phase 23–30 的修复**：TX per-slot 台账/TXBCR abort、诊断停车的 IWDG 喂狗、解析器 1 s 行超时、H1 帧尾重同步/1 s 超时、CDC 类 OUT wLength、USB 端点地址保留位/越界、Phase 28 的异常/断言现场（`g_fault_record`）与 CRS、bMaxPower、C→O 会话代际、Phase 29 的变体重编、tick 回绕、bInterval 与非法 feature selector、Phase 30 的复合 USB 两个 COM 口与 USB↔UART 透传（R11/R12 改装、波特率跟随）；`0x8A` 的 `heap_free/heap_min`（预期约 1552 B）必须按 `docs/10 §6` 与 `tests/README §10` 实测；host 测试与目标构建通过不等于固件集成正确。Phase 14 评估中的栈 P0/P1 已在 Phase 15 修复（ledrdyTask 512 B、usbrxTask 1024 B、栈溢出检测）。需要 cangaroo 兼容时显式 `make -C firmware compat` 产出 `firmware/build-compat/firmware-compat.elf/.hex/.map`。
 5. 同时建立 `docs/05` 的源码/发布合规流程；product 身份量产前按 `docs/11-VID-PID申请与产品化操作手册.md` 申请自有 VID/PID、用 `tools/usb_identity.py` 替换并校验、更新并签名 Windows INF、完成 GPL 源码交付与法务/商标/CE/FCC 检查，并按 `docs/10 §4.7` 完成发布前检查；取得 ST USB 库 SLA0044 与 GPL-3.0 兼容性的法务结论。

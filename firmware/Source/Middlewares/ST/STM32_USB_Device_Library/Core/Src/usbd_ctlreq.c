@@ -444,12 +444,16 @@ static void USBD_GetDescriptor(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef *r
       if (pdev->dev_speed == USBD_SPEED_HIGH)
       {
         pbuf = pdev->pClass->GetHSConfigDescriptor(&len);
-        pbuf[1] = USB_DESC_TYPE_CONFIGURATION;
+        /* [Phase 30] Descriptor tables may be const (flash); only rewrite
+         * the type byte when it differs to avoid a store into .rodata. */
+        if (pbuf[1] != USB_DESC_TYPE_CONFIGURATION)
+          pbuf[1] = USB_DESC_TYPE_CONFIGURATION;
       }
       else
       {
         pbuf = pdev->pClass->GetFSConfigDescriptor(&len);
-        pbuf[1] = USB_DESC_TYPE_CONFIGURATION;
+        if (pbuf[1] != USB_DESC_TYPE_CONFIGURATION)
+          pbuf[1] = USB_DESC_TYPE_CONFIGURATION;
       }
       break;
 
@@ -577,7 +581,8 @@ static void USBD_GetDescriptor(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef *r
       if (pdev->dev_speed == USBD_SPEED_HIGH)
       {
         pbuf = pdev->pClass->GetOtherSpeedConfigDescriptor(&len);
-        pbuf[1] = USB_DESC_TYPE_OTHER_SPEED_CONFIGURATION;
+        if (pbuf[1] != USB_DESC_TYPE_OTHER_SPEED_CONFIGURATION)
+          pbuf[1] = USB_DESC_TYPE_OTHER_SPEED_CONFIGURATION;
       }
       else
       {

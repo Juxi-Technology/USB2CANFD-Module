@@ -158,8 +158,9 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 | 24–27 | `Source/Bsp/can.c/.h`、`can_tx_account.c/.h`、`Source/USB_Device/App/usbd_cdc_if.c`、ST CDC/core/HAL、`usbd_conf.c`、`tests/host/`、`.github/workflows/ci.yml`、docs | TX 记账改为 per-slot pending 台账 + TXBCR 会话取消 + 50 ms TXBCF 轮询；H1 半帧超时丢弃帧尾并按已知帧头/合法长度重同步（1 s 空闲超时）；修复 CDC 类 OUT wLength 越界、端点地址保留位/越界索引与未实现端点协议；新增 host 回归接入 CI；同步 docs/06/07/08/10/12 |
 | 28 | 新增 `Source/Bsp/fault.c/.h`、`system.c/.h`、`stm32g4xx_it.c`、`FreeRTOSConfig.h`、`main.c`、`can.c`、`slcan.c`、`usbd_cdc_if.c`、`usbd_conf.h`、`tests/host/`、docs | NMI/HardFault/MemManage/BusFault/UsageFault 现场记录到 `.noinit`（`g_fault_record`）并按复位环策略复位/停车；`configASSERT` 改为 `vAssertCalled`；启用 CRS（USB SOF 微调 HSI48）；ASCII 行超时后丢弃到 CR（已知 H1 帧头可重同步）；H1 短帧在读取 union 前拒绝；C→O 用出队前 32 位会话代际快照丢弃旧帧；`USBD_MAX_POWER=0xFA`；同步 tests/README、docs/06/08/10/12 与 HIL 11–16 |
 | 29 | `Makefile`、`.gitignore`、`can.c`、`main.c`、`usbd_conf.h`、ST `usbd_ctlreq.c`、`tests/host/usbd_epreq_test.c`、CI、docs | 构建变体配置戳记（IWDG/身份切换强制重编）；CAN 时间戳 TSCV/TSW 双读重试；LED tick 回绕安全比较；CDC bInterval=0x10；非法 feature selector 的 SET/CLEAR_FEATURE 回 Request Error；CI 增加 usb_identity self-test 与变体重编检查；同步 NOTICE/docs/README |
+| 30 | 新增 `Bsp/uart.c/.h`、`uart_ring.c/.h`、`uart_bridge.c/.h`、`USB_Device/App/usbd_cdc_composite.c/.h`、`usbd_cdc_composite_desc.c/.h`、`usbd_conf.c/h`、`usbd_desc.c`、`usb_device.c`、`watchdog.h`、`system.h`、`main.c`、`tests/host/`、CI、docs | USB↔UART 原始透传：USART1 PA9/PA10 驱动与环，第二个 CDC ACM（复合 IAD，设备类 0xEF/0x02/0x01，141 B 配置描述符，CDC2 端点 0x84/0x02/0x83/PMA），桥接任务与 WD_TASK_UART，行编码→USART1 波特率，host 测试与文档 |
 
-代码注释使用 `[FIX-*]`（Phase 0）与 `[Phase N]`（Phase 1–29）标注。
+代码注释使用 `[FIX-*]`（Phase 0）与 `[Phase N]`（Phase 1–30）标注。
 
 ## GPL-3.0 发布义务（摘要）
 

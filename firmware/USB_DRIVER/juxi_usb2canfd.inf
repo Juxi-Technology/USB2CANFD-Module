@@ -8,6 +8,13 @@
 ;   vendor; pid.codes PIDs are not a substitute for USB-IF/vendor allocation.
 ; * This INF matches the default product build (Makefile: make), which
 ;   enumerates as 1209:0001 (-DUSB_IDENTITY_PRODUCT=1).
+; * The device is an IAD composite with two CDC-ACM functions: interface 0/1
+;   is the SLCAN port, interface 2/3 is the USB-UART passthrough. Windows
+;   loads usbccgp for the composite parent and creates one child device per
+;   function, so this INF matches only the child hardware IDs (MI_00 and
+;   MI_02). Do not add a whole-device model line (VID/PID without the &MI_xx
+;   suffix): it would outrank usbccgp's USB\COMPOSITE compatible-ID match
+;   and try to bind usbser to the parent instead of the two functions.
 ; * For an explicit compat build (-DUSB_IDENTITY_PRODUCT=0, Makefile:
 ;   make compat, 0483:5740), Windows 10/11's in-box usbser.sys usually
 ;   binds without this INF.
@@ -22,6 +29,14 @@
 ;     - a test machine with TESTSIGNING enabled and your own test cert.
 ;   Do not distribute an unsigned INF as a production driver.
 ;
+; Upgrading from the pre-Phase-30 single-CDC INF:
+;   That package matched the whole device (VID/PID without &MI_xx). Once it
+;   was installed, Windows keeps that model line in its driver store and can
+;   bind usbser to the composite parent instead of the two functions. Remove
+;   the old device/package (pnputil /delete-driver) or uninstall it in Device
+;   Manager before installing this one. DriverVer below must be newer than
+;   the previously installed package for an in-place update to win.
+;
 ; To stamp a catalog, run the WDK inf2cat + signtool steps described in
 ; docs/10-构建与量产配置.md. Replace the placeholders below and delete the
 ; "CatalogFile" line if you are only installing a test-signed package.
@@ -33,18 +48,18 @@ Class=Ports
 ClassGuid={4D36E978-E325-11CE-BFC1-08002BE10318}
 Provider=%MFGNAME%
 CatalogFile=JuxiUsb2CanFd.cat
-DriverVer=11/06/2026,1.0.0.0
+DriverVer=11/15/2026,1.1.0.0
 
 [Manufacturer]
 %MFGNAME%=Juxi,NTamd64,NTarm64
 
 [Juxi.NTamd64]
 %DEVNAME%=Juxi_Install, USB\VID_1209&PID_0001&MI_00
-%DEVNAME%=Juxi_Install, USB\VID_1209&PID_0001
+%DEVNAME%=Juxi_Install, USB\VID_1209&PID_0001&MI_02
 
 [Juxi.NTarm64]
 %DEVNAME%=Juxi_Install, USB\VID_1209&PID_0001&MI_00
-%DEVNAME%=Juxi_Install, USB\VID_1209&PID_0001
+%DEVNAME%=Juxi_Install, USB\VID_1209&PID_0001&MI_02
 
 [Juxi_Install.NTamd64]
 Include=usbser.inf

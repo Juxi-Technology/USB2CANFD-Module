@@ -1,0 +1,11 @@
+#ifndef JUXI_UART_BRIDGE_H
+#define JUXI_UART_BRIDGE_H
+
+/*
+ * [Phase 30] USB CDC #2 <-> USART1 透传桥接任务。
+ * USB OUT 方向的字节在 USB ISR 中直接 uart_write()；UART RX 方向的字节
+ * 由本任务从 UART 环形缓冲搬到第二个 CDC 的 IN 端点。
+ */
+int uart_bridge_init(void);
+
+#endif

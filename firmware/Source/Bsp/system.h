@@ -17,6 +17,8 @@ void system_hex32(char *out, uint32_t val);
 #define SYSTEM_DEGRADED_USB (1UL << 0)
 #define SYSTEM_DEGRADED_CAN (1UL << 1)
 #define SYSTEM_DEGRADED_SAFE_MODE (1UL << 2)
+/* [Phase 30] USART1 / USB-UART bridge failed to start. */
+#define SYSTEM_DEGRADED_UART (1UL << 3)
 
 /* 记录一项降级原因（可多次调用，按位或）。任务上下文调用。 */
 void system_mark_degraded(uint32_t reason);

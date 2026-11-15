@@ -198,10 +198,10 @@ compat（显式）为 `firmware/build-compat/firmware-compat.elf/.hex/.map`。
 `USB_IDENTITY=compat` 环境变量选择 compat）。CI 见
 `.github/workflows/ci.yml`，会跑本文件的 1–5 节（含
 `tools/usb_identity.py --self-test`）、第 7 节（两身份）、第 9 节
-（Phase 23 TX 记账）、第 11 节（Phase 25/27/29 USB 回归）、默认
-product 与显式 compat 两个 ARM 变体、IWDG=0→默认的变体重编检查、对应
-`size` 和 `strings` 品牌隔离检查，并上传两组 `elf/hex/map`。第 8 节的
-微基准不进 CI（数字依赖宿主
+（Phase 23 TX 记账）、第 11 节（Phase 25/27/29 USB 回归）、第 12 节
+（Phase 30 UART 环/复合描述符）、默认 product 与显式 compat 两个 ARM
+变体、IWDG=0→默认的变体重编检查、对应 `size` 和 `strings` 品牌隔离
+检查，并上传两组 `elf/hex/map`。第 8 节的微基准不进 CI（数字依赖宿主
 CPU）。
 
 2026-11-06 Phase 12 实测（Docker Ubuntu 22.04 + arm-none-eabi-gcc 10.3，
@@ -374,6 +374,23 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
     H1 模式下再验证复核修正：超时后发送扩展 8 字节帧（长度字节 0x0D）
     应正常解析，不被丢弃态当作行尾（host 用例
     `test_discard_h1_resync`）。
+17. **USB-UART 透传（Phase 30）**：硬件先确认 OUT 排针改装——装
+    R11/R12、拆 R9/R10，外部设备 TX→OUT_RXD、RX→OUT_TXD、共地。
+    Linux 插上后应出现两个 ttyACM；macOS 应出现两个
+    `/dev/cu.usbmodem*`（及对应 `tty.usbmodem*`）；Windows 10/11 通常
+    自动出现两个 COM 口（显式命名用 `&MI_00`/`&MI_02` 复合 INF）。打开
+    第二个口（115200 8N1）与外部串口设备双向互通，同时第一个口 `V\r` /
+    `O` / `C` 正常。串口助手改用 1 Mbps（以及 1200/300 等低波特率）后
+    外部设备同步应跟随（`SET_LINE_CODING` + PRESC/BRR）；热插拔/重枚举
+    后两个口恢复。主机持续写第二个口时应被 NAK 反压、`write()` 阻塞而
+    `uart_tx_drop_count` 不增长；主机暂停读取时只允许 UART→USB 方向丢
+    字节（`uart_rx_drop_count` 增长），设备不重启；用示波器核对实际
+    波特率误差。另需对两个批量端点做一次 SET_FEATURE/CLEAR_FEATURE
+    (ENDPOINT_HALT)（Linux 打开接口时可能自动 clear_halt）：SLCAN 与
+    UART 两个方向都应恢复，不能永久停发。compat 构建还需用原版
+    cangaroo 连接，确认它选中的是 SLCAN 口（接口 0，`&MI_00`），而不是
+    透传口；两个口共享 VID/PID/序列号，扫描型工具可能选错。复合枚举/
+    两个 COM 口/INF 不在 host 覆盖内。
 
 ## 11. USB class/core host 回归（Phase 25/27/29）
 
@@ -410,3 +427,32 @@ ENDPOINT_HALT` 的 SET/CLEAR_FEATURE 用例：两者都必须 STALL 且不发
 状态阶段（旧 CLEAR_FEATURE 会挂起主机控制传输，SET_FEATURE 会静默
 ACK）。HAL PCD 寄存器路径不在 host 覆盖内，见 §10 第 9 项。两个测试
 都在 CI 中运行。
+
+## 12. UART 环/复合描述符 host 回归（Phase 30）
+
+UART 环形缓冲与 USART BRR 计算（纯逻辑，含 100000 次随机操作）：
+
+```sh
+clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+  -I firmware/Source/Bsp \
+  -o /tmp/uart_ring_test tests/host/uart_ring_test.c \
+  firmware/Source/Bsp/uart_ring.c
+/tmp/uart_ring_test
+```
+
+双 CDC 复合配置描述符（141 B，2 个 IAD、4 个接口、6 个端点）：
+
+```sh
+clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+  -I firmware/Source/USB_Device/App \
+  -o /tmp/usbd_cdc_composite_desc_test \
+  tests/host/usbd_cdc_composite_desc_test.c \
+  firmware/Source/USB_Device/App/usbd_cdc_composite_desc.c
+/tmp/usbd_cdc_composite_desc_test
+```
+
+覆盖：FIFO/满环/回绕/非法参数/丢弃计数、120 MHz 下常见波特率的 BRR
+与误差、PRESC 预分频选择（1200/300/110/50 baud，8 Mbps 拒绝）、描述符
+逐字节长度链、IAD/接口/端点地址唯一性、other-speed 描述符与 device
+qualifier。复合 USB 的枚举、两个 COM 口、端点 CLEAR_FEATURE 状态恢复、
+UART 吞吐与流控不在 host 覆盖内，见 §10 第 17 项。

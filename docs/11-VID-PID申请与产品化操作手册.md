@@ -369,7 +369,7 @@ python3 -I tools/usb_identity.py --check --strict
 | 文件 | 改什么 | 不要改什么 |
 |---|---|---|
 | `firmware/Source/App/juxi_brand.h` | product 分支 `JUXI_USB_VID`、`JUXI_USB_PID`（当前 `0x1209U`/`0x0001U`） | compat 分支的 `0x0483U`/`0x5740U`、`WeAct Studio`、`B2` 前缀 |
-| `firmware/USB_DRIVER/juxi_usb2canfd.inf` | 所有 `USB\VID_1209&PID_0001` 与 `...&MI_00`（NTamd64/NTarm64 共 4 处）；`MFGNAME`、`DEVNAME`、`CatalogFile`、`DriverVer` | `Class=Ports`、`ClassGuid`、`Include=usbser.inf`、`Needs=USBSER.NT` |
+| `firmware/USB_DRIVER/juxi_usb2canfd.inf` | 所有 `USB\VID_1209&PID_0001&MI_00` 与 `...&MI_02`（NTamd64/NTarm64 共 4 处）；`MFGNAME`、`DEVNAME`、`CatalogFile`、`DriverVer` | `Class=Ports`、`ClassGuid`、`Include=usbser.inf`、`Needs=USBSER.NT`；不要添加整机 `USB\VID_...&PID_...` 匹配（复合设备由 `usbccgp` 管理） |
 
 > pid.codes 路线只改 `JUXI_USB_PID`，`JUXI_USB_VID` 保持 `0x1209U`；
 > USB-IF/自有 VID 路线才同时改 VID 和 PID。`[官网/KNOWN]`
@@ -449,7 +449,7 @@ docs/10 §1.4]`
 | 源码头文件/INF 一致 | `python3 -I tools/usb_identity.py --check --strict` | 退出 0；无 `[WARN]`/`[ERROR]` |
 | 默认构建是 product | `make -C firmware`；检查 `firmware/build/` | 产物为 product；不是 `build-compat/` |
 | 无 WeAct 运行时字符串 | `strings firmware/build/firmware.elf \| grep WeAct` | 无输出 |
-| Windows 枚举 | 设备管理器 → 端口 → 属性 → 详细信息 → 硬件 ID | `USB\VID_<new>&PID_<new>` 与 `...&MI_00` |
+| Windows 枚举 | 设备管理器 → 端口 → 属性 → 详细信息 → 硬件 ID | 两个子设备 `USB\VID_<new>&PID_<new>&MI_00` 与 `...&MI_02`；父设备是 `USB\VID_<new>&PID_<new>&REV_xxxx`，其兼容 ID 才是 `USB\COMPOSITE`（由 usbccgp 绑定） |
 | Windows 驱动 | 设备管理器 → 驱动程序 | Provider/版本与签名 INF 一致；无黄色感叹号 |
 | Windows 串口 | 打开 COM 口，发送 `V\r`（仅 CR） | 逐字节 `Juxi USB2CANFD V<version>\r` |
 | Linux 枚举 | `lsusb -d <vid>:<pid> -v` | `idVendor`/`idProduct`/`iManufacturer`/`iProduct`/`iSerial` 正确 |
@@ -460,7 +460,7 @@ docs/10 §1.4]`
 | macOS 串口 | `ls /dev/cu.*`；`screen /dev/cu.usbmodem... 115200` | 能打开；`V\r` 响应正确 |
 | 序列号稳定性 | 反复插拔，比较 `iSerial` | 同一 MCU 稳定不变；不同设备不同 |
 | cangaroo | 原版 cangaroo 连接 | product 预期**不**被识别；见 4.6 |
-| 回归 | `tests/README.md` 第 1–7 节 | 现有 host 测试与两个 self-test 通过 |
+| 回归 | `tests/README.md` 第 1–7、9、11、12 节 | host 测试、USB 回归与 self-test 全部通过 |
 
 `[KNOWN/COMMON]`
 
@@ -536,22 +536,28 @@ make -C firmware
 
 `firmware/USB_DRIVER/juxi_usb2canfd.inf` 是 **模板**，不是已签名驱动包：
 
-- 当前匹配 `USB\VID_1209&PID_0001` 与 `...&MI_00`；
+- 当前匹配复合设备两个子功能 `...&MI_00` 与 `...&MI_02`，不匹配整机
+  硬件 ID（父设备由 in-box `usbccgp.sys` 管理）；
 - 复用系统 `usbser.inf`（`Include=usbser.inf`、`Needs=USBSER.NT`）；
 - `Provider=%MFGNAME%`、`CatalogFile=JuxiUsb2CanFd.cat`、
-  `DriverVer=11/06/2026,1.0.0.0` 都是占位/待替换值；
+  `DriverVer=11/15/2026,1.1.0.0` 都是占位/待替换值（Phase 30 复合 CDC
+  的模板版本；正式发布时改为更新的版本号）；
 - `MFGNAME="Juxi (development placeholder)"`、
   `DEVNAME="Juxi USB2CANFD (CDC, development)"` 带开发字样，发布前必须
   改成正式名称。`[KNOWN，INF 文件]`
 
 替换 VID/PID 后，至少还要：
 
+- [ ] **从旧单 CDC INF 升级时**：先在设备管理器卸载旧设备，或用
+      `pnputil /delete-driver <oemNN.inf> /uninstall` 删除旧驱动包，再装
+      本 INF；否则驱动库里旧的整机型号行可能继续把 `usbser` 绑到复合
+      父设备，两个 COM 口都不会出现；
 - [ ] 把 `MFGNAME` 改成法律实体/正式厂商名；
 - [ ] 把 `DEVNAME` 改成正式产品名，删除 `development`/`placeholder`；
 - [ ] 确认 `CatalogFile` 名称与签名产物一致；
 - [ ] 更新 `DriverVer` 的日期与版本；
-- [ ] 在 NTamd64/NTarm64 两个节中都保留 `...&MI_00` 与不带 `MI_00`
-      两条硬件 ID（共 4 处）；
+- [ ] 在 NTamd64/NTarm64 两个节中都保留 `...&MI_00` 与 `...&MI_02`
+      两条子功能硬件 ID（共 4 处），不要添加整机硬件 ID；
 - [ ] 用最终 INF 重新生成 catalog 并签名。`[KNOWN]`
 
 ### 6.2 Windows 签名（attestation/WHQL）

@@ -62,6 +62,8 @@ typedef enum
   WD_TASK_USBTX,
   WD_TASK_USBRX,
   WD_TASK_CANTX,
+  /* [Phase 30] USB CDC #2 <-> USART1 bridge task. */
+  WD_TASK_UART,
   WD_TASK_COUNT
 } watchdog_task_t;
 

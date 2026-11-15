@@ -46,6 +46,19 @@ jobs:
           /tmp/can_tx_account_test
 
           clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+            -I firmware/Source/Bsp \
+            -o /tmp/uart_ring_test \
+            tests/host/uart_ring_test.c firmware/Source/Bsp/uart_ring.c
+          /tmp/uart_ring_test
+
+          clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
+            -I firmware/Source/USB_Device/App \
+            -o /tmp/usbd_cdc_composite_desc_test \
+            tests/host/usbd_cdc_composite_desc_test.c \
+            firmware/Source/USB_Device/App/usbd_cdc_composite_desc.c
+          /tmp/usbd_cdc_composite_desc_test
+
+          clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
             -I tests/host/stubs \
             -I firmware/Source/Middlewares/ST/STM32_USB_Device_Library/Class/CDC/Inc \
             -I firmware/Source/Middlewares/ST/STM32_USB_Device_Library/Core/Inc \
