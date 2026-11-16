@@ -385,21 +385,27 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
     `C` 正常。串口助手改用 1 Mbps（以及 1200/300 等低波特率）后外部
     设备同步应跟随（`SET_LINE_CODING` + PRESC/BRR）；热插拔/重枚举后
     两个口恢复。主机持续写第二个口时应被 NAK 反压、`write()` 阻塞而
-    `uart_tx_drop_count` 不增长；主机暂停读取时只允许 UART→USB 方向丢
-    字节（`uart_rx_drop_count` 增长），设备不重启；用示波器核对实际
-    波特率误差。对两个批量端点做 SET_FEATURE/CLEAR_FEATURE
-    (ENDPOINT_HALT)（Linux 打开接口时可能自动 clear_halt）：SET 之后
-    GET_STATUS 应报告 halted，固件不得在后台发送/收包时把 STALL 静默
-    改回 VALID；CLEAR 之后 SLCAN 与 UART 两个方向都应恢复，不能永久
-    停发。总线挂起/恢复（主机睡眠或 `usb_suspend`）期间桥接任务不得
-    向挂起的端点提交，恢复后不应突然涌出大量旧 UART 字节。compat 构建
+    `uart_tx_drop_count_mon` 不增长；主机暂停读取时只允许 UART→USB 方向
+    丢字节（`uart_rx_drop_count_mon` 增长），`uart_error_count_mon` 记录
+    ORE/FE/NE/PE，设备不重启；用示波器核对实际波特率误差。对两个批量
+    端点做 SET_FEATURE/CLEAR_FEATURE(ENDPOINT_HALT)（Linux 打开接口时
+    可能自动 clear_halt）：SET 之后 GET_STATUS 应报告 halted，固件不得
+    在后台发送/收包时把 STALL 静默改回 VALID（重点：SLCAN IN 恰好有
+    一个 64 字节整数倍传输、需要 ZLP 的路径）；CLEAR 之后 SLCAN 与
+    UART 两个方向都应恢复，不能永久停发。若 HALT/suspend 恰好落在
+    `ready()` 与写之间，`uart_bridge_defer_count` 增加、字节保留并在
+    恢复后发出；`uart_bridge_drop_count` 只在 CDC2 重新配置时增加。
+    总线挂起/恢复（主机睡眠或 `usb_suspend`）期间桥接任务不得向挂起的
+    端点提交；恢复后允许先送出挂起期间已排队的 ≤256 B（UART 侧继续
+    接收），超出部分按 `uart_rx_drop_count_mon` 丢字节。compat 构建
     还需用原版 cangaroo 连接，确认它选中的是 SLCAN 口（接口 0，
     `&MI_00`），而不是透传口；两个口共享 VID/PID/序列号，扫描型工具
     可能选错。复合枚举/两个 COM 口/INF 不在 host 覆盖内。
 
-## 11. USB class/core host 回归（Phase 25/27/29）
+## 11. USB class/core host 回归（Phase 25/27/29/30）
 
-Phase 25 的 CDC 类 OUT wLength 修复：
+Phase 25 的 CDC 类 OUT wLength 修复、Phase 30 的 DataIn ZLP/HALT 策略
+（同一个测试文件）：
 
 ```sh
 clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
@@ -412,7 +418,11 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 ```
 
 覆盖：`wLength` 8/64/0xFFFF 在 arm EP0 前被 STALL、7 字节边界、
-零长度/IN/标准请求不变、NULL 句柄；修复前对旧 `usbd_cdc.c` 15 项失败。
+零长度/IN/标准请求不变、NULL 句柄；Phase 30 增加 DataIn 用例——
+非整倍数传输正常完成（TxState 清 0）；整倍数且未 HALT 时发 ZLP；
+整倍数且 HALT 时不发 ZLP、`total_length` 清零、TxState 保持到
+CLEAR_FEATURE 恢复。修复前 halted 用例失败（ZLP 会把 TX 重新置
+VALID）。这些是类层策略；HAL PCD 寄存器时序仍需上板，见 §10 第 9 项。
 
 Phase 27 的端点地址修复：
 

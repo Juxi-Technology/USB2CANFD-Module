@@ -602,6 +602,7 @@ void StartDefaultTask(void *argument)
     // device_info_boot_guard_tick() 在正常运行 60 s 后清零连续 IWDG
     // 复位计数；安全模式下不清零。
     watchdog_note(WD_TASK_DEFAULT);
+    uart_monitor();
     device_info_boot_guard_tick();
     watchdog_service();
     osDelay(100);

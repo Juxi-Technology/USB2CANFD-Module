@@ -39,4 +39,13 @@ uint32_t uart_rx_drop_count(void);
 uint32_t uart_tx_drop_count(void);
 uint32_t uart_error_count(void);
 
+/*
+ * [Phase 30 复核] 调试器/HIL 可读的计数快照。只被文档引用的访问函数会被
+ * --gc-sections 删除；这里由默认任务周期调用，保证符号和快照都在 ELF 中。
+ */
+extern volatile uint32_t uart_rx_drop_count_mon;
+extern volatile uint32_t uart_tx_drop_count_mon;
+extern volatile uint32_t uart_error_count_mon;
+void uart_monitor(void);
+
 #endif

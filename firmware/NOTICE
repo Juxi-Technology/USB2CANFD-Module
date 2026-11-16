@@ -589,6 +589,21 @@ Phase 30（USB-UART 透传 / 复合双 CDC，2026-11-15）
       R8/SW1/R2；R14/R17 属 CAN_TXD）、CN1 无 3V3、Windows 通用设备名、
       macOS usbmodem、udev 接口号/ModemManager、ST VCP 驱动冲突与
       .ioc 漂移警告。
+30.9. 第三轮边界修复（2026-11-17）：USBD_CDC_DataIn 的 ZLP 分支先查
+      USBD_LL_IsStallEP，主机 HALT 时不再用 ZLP 把 IN 端点重新置 VALID；
+      CDC2 OUT 的所有停放路径先 PrepareReceive 复位 HAL 的 xfer_count/
+      指针（HALT 分支随后重新 StallEP），CLEAR_FEATURE 的 pending-CTR
+      早退不再回放上一包尾部；桥接任务增加 63 B 重试块与会话计数，
+      ready→write 之间的 HALT/suspend 不再静默丢字节，只有重新配置才
+      丢弃并计入 uart_bridge_drop_count；uart_monitor() 由默认任务每
+      100 ms 刷新 uart_rx/tx_drop_count_mon 与 uart_error_count_mon，
+      HIL 可读取；自定义 Y 时序 div*seg1 > 127 时返回错误，避免
+      TDCR.TDCO 越界。新增 usbd_cdc_wlength_test 的 ZLP/HALT 用例。
+      尺寸：product 65940/372/29420（RAM 29792、Flash 66352），compat
+      65976/376/29424（Flash 66392），IWDG=0 65700/372/29404（RAM
+      29776、Flash 66112）。残留：HALT 取消在途 ≤63 B IN 传输（USB
+      语义）、bulk 退出在途完成记一条 ASCII CR、SUSPENDED 态
+      SET_CONFIGURATION（仅不合规主机）。
 
 第三方组件
 ----------

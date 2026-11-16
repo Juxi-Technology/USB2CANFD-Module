@@ -1542,6 +1542,17 @@ int32_t can_set_data_bitrate3(uint8_t div, uint8_t seg1, uint8_t seg2)
         return -1;
     }
 
+    /*
+     * [Phase 30 复核] can_enable() passes prescaler * time_seg1 to
+     * HAL_FDCAN_ConfigTxDelayCompensation(); TDCR.TDCO is only 7 bits and
+     * USE_FULL_ASSERT is off, so an out-of-range product would silently
+     * write a truncated offset. Reject the timing instead.
+     */
+    if (((uint32_t)div * (uint32_t)seg1) > 0x7FU)
+    {
+        return -1;
+    }
+
     bitrate_data.prescaler = div;
     bitrate_data.sjw = seg2 > 1 ? seg2 - 1 : 1;
     bitrate_data.time_seg1 = seg1;

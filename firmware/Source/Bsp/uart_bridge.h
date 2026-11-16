@@ -8,4 +8,8 @@
  */
 int uart_bridge_init(void);
 
+/* UART->USB 方向调试计数（见 uart_bridge.c 的说明；HIL/调试器可读）。 */
+extern volatile uint32_t uart_bridge_defer_count;
+extern volatile uint32_t uart_bridge_drop_count;
+
 #endif

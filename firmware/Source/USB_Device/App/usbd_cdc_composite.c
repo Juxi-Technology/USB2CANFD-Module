@@ -59,6 +59,9 @@ static usbd_cdc2_ctx_t cdc2;
 static USBD_CDC_HandleTypeDef *cdc0_handle;
 static volatile uint8_t cdc2_configured;
 static volatile uint8_t cdc2_ep0_target; /* 0 = SLCAN, 1 = UART */
+/* [Phase 30 复核] Incremented on every CDC2 configuration; the bridge task
+ * uses it to discard a held chunk from a previous USB session. */
+static volatile uint8_t cdc2_session;
 /* OUT endpoint deliberately left unarmed until the UART TX ring has space. */
 static volatile uint8_t cdc2_out_parked;
 /*
@@ -77,6 +80,11 @@ static uint8_t cdc0_discard_buf[CDC_DATA_FS_MAX_PACKET_SIZE];
 uint8_t *usbd_cdc_discard_buffer(void)
 {
     return cdc0_discard_buf;
+}
+
+uint8_t usbd_cdc2_session(void)
+{
+    return cdc2_session;
 }
 
 /* [Phase 30] The bridge task overrides this hook to wake on IN completion. */
@@ -153,6 +161,7 @@ static uint8_t cdc2_init(USBD_HandleTypeDef *pdev, uint8_t cfgidx)
     uart_flush();
     (void)uart_set_baud(115200U);
     cdc2_out_parked = 0U;
+    cdc2_session++;
     cdc2_configured = 1U;
     return (uint8_t)USBD_OK;
 }
@@ -330,8 +339,21 @@ static uint8_t cdc2_data_out(USBD_HandleTypeDef *pdev, uint8_t epnum)
      * At arm time the ring had at least one packet of space and nothing
      * else writes to it, so the packet below always fits.
      */
-    if ((uart_tx_free() >= CDC2_DATA_PACKET_SIZE) &&
-        (USBD_LL_IsStallEP(pdev, CDC2_OUT_EP) == 0U))
+    if (USBD_LL_IsStallEP(pdev, CDC2_OUT_EP) != 0U)
+    {
+        /*
+         * The host halted the endpoint while this packet was in flight.
+         * Reset the HAL accumulation state (a later CLEAR_FEATURE sets RX
+         * VALID and a packet admitted then would otherwise report the
+         * previous packet's count plus its own), but re-assert the STALL:
+         * PrepareReceive alone would cancel the host's halt.
+         */
+        (void)USBD_LL_PrepareReceive(pdev, CDC2_OUT_EP, cdc2.out_buf,
+                                     CDC2_DATA_PACKET_SIZE);
+        (void)USBD_LL_StallEP(pdev, CDC2_OUT_EP);
+        cdc2_out_parked = 1U;
+    }
+    else if (uart_tx_free() >= CDC2_DATA_PACKET_SIZE)
     {
         cdc2_out_parked = 0U;
         (void)USBD_LL_PrepareReceive(pdev, CDC2_OUT_EP, cdc2.out_buf,
@@ -339,10 +361,17 @@ static uint8_t cdc2_data_out(USBD_HandleTypeDef *pdev, uint8_t epnum)
     }
     else
     {
-        /* A host SET_FEATURE(ENDPOINT_HALT) may have arrived with this
-         * packet; re-arming would program RX VALID and silently cancel the
-         * stall while the HAL still reports is_stall = 1. */
+        /*
+         * Reset xfer_count before parking. CLEAR_FEATURE sets RX VALID
+         * without resetting it, so a packet admitted before the class
+         * recovery runs would report previous+new bytes and replay the
+         * stale tail to the UART. PrepareReceive resets the state; the
+         * following NAK leaves the endpoint unarmed.
+         */
+        (void)USBD_LL_PrepareReceive(pdev, CDC2_OUT_EP, cdc2.out_buf,
+                                     CDC2_DATA_PACKET_SIZE);
         cdc2_out_parked = 1U;
+        usbd_out_set_nak(pdev, CDC2_OUT_EP);
     }
 
     return (uint8_t)USBD_OK;
@@ -584,7 +613,11 @@ static uint8_t composite_setup(USBD_HandleTypeDef *pdev,
         }
         else if (epnum == (CDC2_OUT_EP & 0x0FU))
         {
-            /* A pending packet is processed by cdc2_data_out. */
+            /*
+             * A pending packet is processed by cdc2_data_out. Every path
+             * that parks this endpoint now resets the HAL xfer_count first,
+             * so the pending DataOut reports only this packet's length.
+             */
             if ((usbd_epr(pdev, ep) & USB_EP_CTR_RX) != 0U)
                 return (uint8_t)USBD_OK;
 

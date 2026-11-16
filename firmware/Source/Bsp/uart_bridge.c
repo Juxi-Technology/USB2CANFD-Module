@@ -4,6 +4,8 @@
 
 #include "main.h"
 
+#include <string.h>
+
 #include "FreeRTOS.h"
 #include "task.h"
 #include "cmsis_os.h"
@@ -59,9 +61,22 @@ void uart_bridge_tx_space_isr(void)
     usbd_cdc2_out_poll();
 }
 
+/*
+ * [Phase 30 复核] UART->USB diagnostics, written only by the bridge task.
+ *   defer: a chunk was read from the RX ring but the IN endpoint refused it
+ *          (bus suspend or a concurrent SET_FEATURE(HALT)); it is retried.
+ *   drop:  a deferred chunk was discarded because the USB session ended.
+ * Kept live by the stores, so a debugger/HIL can read them by name.
+ */
+volatile uint32_t uart_bridge_defer_count;
+volatile uint32_t uart_bridge_drop_count;
+
 static void uart_bridge_task(void *argument)
 {
     uint8_t buf[64];
+    uint8_t pending[63];
+    uint16_t pending_len = 0U;
+    uint8_t session = usbd_cdc2_session();
 
     (void)argument;
 
@@ -70,6 +85,30 @@ static void uart_bridge_task(void *argument)
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
         watchdog_note(WD_TASK_UART);
         usbd_cdc2_out_poll();
+
+        /*
+         * A new CDC2 configuration means the previous USB session is gone;
+         * bytes held for retry belong to it and must not appear on the new
+         * one. Suspend/HALT do not change the session, so held bytes are
+         * retried after the endpoint recovers.
+         */
+        {
+            uint8_t current = usbd_cdc2_session();
+
+            if (current != session)
+            {
+                session = current;
+                uart_bridge_drop_count += pending_len;
+                pending_len = 0U;
+            }
+        }
+
+        if (pending_len != 0U)
+        {
+            if (usbd_cdc2_write(pending, pending_len) == 0U)
+                continue;   /* endpoint still busy/suspended; retry next wake */
+            pending_len = 0U;
+        }
 
         while (usbd_cdc2_ready() != 0U)
         {
@@ -86,11 +125,17 @@ static void uart_bridge_task(void *argument)
 
             /*
              * ready() was true, so the IN endpoint was idle; only this task
-             * sets it busy, hence the write must accept the bytes. If the
-             * host de-configures USB in between, the chunk is lost along
-             * with the rest of the session.
+             * sets it busy. The host can still suspend the bus or halt the
+             * endpoint between ready() and write(); keep the bytes in
+             * pending instead of dropping them and retry after recovery.
              */
-            (void)usbd_cdc2_write(buf, n);
+            if (usbd_cdc2_write(buf, n) == 0U)
+            {
+                memcpy(pending, buf, n);
+                pending_len = n;
+                uart_bridge_defer_count++;
+                break;
+            }
         }
     }
 }

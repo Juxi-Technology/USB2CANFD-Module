@@ -718,8 +718,15 @@ static uint8_t USBD_CDC_DataIn(USBD_HandleTypeDef *pdev, uint8_t epnum)
     /* Update the packet total length */
     pdev->ep_in[epnum].total_length = 0U;
 
-    /* Send ZLP */
-    (void)USBD_LL_Transmit(pdev, epnum, NULL, 0U);
+    /* [Phase 30 复核] Do not re-validate a halted endpoint with the ZLP:
+     * HAL_PCD_EP_Transmit() programs TX VALID and would silently clear the
+     * host's SET_FEATURE(ENDPOINT_HALT) while is_stall stays 1. TxState is
+     * intentionally left set; the class CLEAR_FEATURE recovery releases it. */
+    if (USBD_LL_IsStallEP(pdev, (uint8_t)(epnum | 0x80U)) == 0U)
+    {
+      /* Send ZLP */
+      (void)USBD_LL_Transmit(pdev, epnum, NULL, 0U);
+    }
   }
   else
   {

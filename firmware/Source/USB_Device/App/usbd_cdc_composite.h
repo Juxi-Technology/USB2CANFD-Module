@@ -15,6 +15,10 @@ extern USBD_ClassTypeDef USBD_CDC_Composite;
 uint16_t usbd_cdc2_write(const uint8_t *data, uint16_t len);
 uint8_t usbd_cdc2_ready(void);
 
+/* 当前 CDC2 配置会话计数（每次 SET_CONFIGURATION 递增）。桥接任务用它
+ * 判断持有的重试块是否属于已经结束的 USB 会话。 */
+uint8_t usbd_cdc2_session(void);
+
 /* 任务或 USART1 ISR 上下文：UART TX 环重新有空间时恢复被 NAK 反压
  * 暂停的 OUT 端点。函数内部用 PRIMASK 保护，可在 ISR 中调用。 */
 void usbd_cdc2_out_poll(void);

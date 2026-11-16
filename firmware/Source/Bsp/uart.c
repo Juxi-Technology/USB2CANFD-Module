@@ -203,6 +203,17 @@ uint32_t uart_error_count(void)
     return uart_errors;
 }
 
+volatile uint32_t uart_rx_drop_count_mon;
+volatile uint32_t uart_tx_drop_count_mon;
+volatile uint32_t uart_error_count_mon;
+
+void uart_monitor(void)
+{
+    uart_rx_drop_count_mon = uart_rx_drop_count();
+    uart_tx_drop_count_mon = uart_tx_drop_count();
+    uart_error_count_mon = uart_error_count();
+}
+
 void USART1_IRQHandler(void)
 {
     uint32_t isr = USART1->ISR;
