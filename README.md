@@ -1,6 +1,6 @@
 # USB2CANFD-Module
 
-USB 转 CAN FD 模块（自研）—— 当前处于**固件 Phase 30（USB-UART 透传/复合双 CDC、全盘复核修复收尾）完成、host 测试与 product/compat/IWDG=0 三种 ARM 构建通过**阶段；产品规格与硬件设计仍需拍板，**尚未在实物上验证**。Phase 14 评估中的 P0/P1 栈问题已在 Phase 15 修复；Phase 23–27 修的是 TX 完成/取消记账（per-slot 台账）、启动复位环、解析器超时、H1 帧尾重同步、CDC wLength 与 USB 端点地址越界/别名；Phase 28 增加 CPU 异常/configASSERT 现场记录与诊断停车、CRS（HSI48 由 USB SOF 微调）、ASCII 超时丢弃到 CR、H1 短帧前置校验、C→O 会话代际与 500 mA bMaxPower；Phase 29 修复 Makefile 变体切换不重编、CAN 时间戳/LED 的 tick 回绕、CDC bInterval 与非法 feature selector 的控制传输；Phase 30 增加第二个 CDC ACM（USART1 PA9/PA10 USB↔UART 原始透传、复合 IAD 描述符），仍需按 `docs/10 §6` 上板终判，不能据此判定可出货。
+USB 转 CAN FD 模块（自研）—— 当前处于**固件 Phase 30（USB-UART 透传/复合双 CDC、全盘复核修复收尾）完成、host 测试与 product/compat/IWDG=0 三种 ARM 构建通过**阶段；产品规格仍需拍板，硬件原理图已完成但设计文件尚未入库，**尚未在实物上验证**。Phase 14 评估中的 P0/P1 栈问题已在 Phase 15 修复；Phase 23–27 修的是 TX 完成/取消记账（per-slot 台账）、启动复位环、解析器超时、H1 帧尾重同步、CDC wLength 与 USB 端点地址越界/别名；Phase 28 增加 CPU 异常/configASSERT 现场记录与诊断停车、CRS（HSI48 由 USB SOF 微调）、ASCII 超时丢弃到 CR、H1 短帧前置校验、C→O 会话代际与 500 mA bMaxPower；Phase 29 修复 Makefile 变体切换不重编、CAN 时间戳/LED 的 tick 回绕、CDC bInterval 与非法 feature selector 的控制传输；Phase 30 增加第二个 CDC ACM（USART1 PA9/PA10 USB↔UART 原始透传、复合 IAD 描述符），仍需按 `docs/10 §6` 上板终判，不能据此判定可出货。
 
 ## 一句话定位
 
@@ -13,8 +13,8 @@ USB 转 CAN FD 模块（自研）—— 当前处于**固件 Phase 30（USB-UART
 | 项目立项 | ✅ 完成 | 目录、参考仓库、分析文档已建立 |
 | 参考实现分析 | ✅ 完成 | 见 `docs/01-参考项目分析.md` |
 | 产品规格冻结 | ⏳ 等待决策 | 需回答 `docs/03-待确认问题.md` |
-| 硬件设计 | ⬜ 未开始 | `hardware/` 为空 |
-| 固件开发 | ✅ Phase 0–27 完成（host 验证 + ARM 三变体构建）；⚠️ 未上板 | 基线修复、二进制批量模式、时间戳、CRC16 v2、自动波特率、过滤器、错误事件/总线统计、时间同步、触发录制、cangaroo 协议复核、回放/实时/JSON 工具；Phase 6 全盘复核；Phase 7 目标构建/IWDG/复位原因/设备信息/双身份；Phase 9–11 品牌、默认 Juxi、VID/PID 工具与合规清单；Phase 12–13 静态 RAM 与 newlib reent 优化；Phase 14–19 TX ACK 计数化、栈/内存加固、USB 会话边界、RX rearm token、S/Y/E/0x82/RX FIFO 收尾；Phase 20–21 丢弃计数、按需心跳与复位循环保护；Phase 22 经典 DLC/H1 校验/解析超时/USB 降级/软复位 streak；Phase 23 重做 TX 完成/取消记账、静态化 HAL 互斥、启动复位环诊断停车、解析器行超时；**Phase 24–27 将 TX 记账改为 per-slot pending 台账 + TXBCR 会话取消 + 50 ms TXBCF 轮询，修复 H1 半帧超时帧尾重同步、CDC 类 OUT wLength 越界、USB 端点地址保留位/越界索引与未实现端点协议，新增 host 回归接入 CI**。串口协议见 `docs/08`、构建与量产见 `docs/10`、内存审计见 `docs/12`、Phase 14 评估见 `docs/13`（其 P0/P1 已在 Phase 15 修复） |
+| 硬件设计 | ✅ 原理图完成（文件未入库） | `FMF_USB2CANFDV2.SchDoc`（2026-11-13）；`hardware/` 仍为占位，PCB/生产文件状态未在仓库中体现 |
+| 固件开发 | ✅ Phase 0–30 完成（host 验证 + ARM 三变体构建）；⚠️ 未上板 | 基线修复、二进制批量模式、时间戳、CRC16 v2、自动波特率、过滤器、错误事件/总线统计、时间同步、触发录制、cangaroo 协议复核、回放/实时/JSON 工具；Phase 6 全盘复核；Phase 7 目标构建/IWDG/复位原因/设备信息/双身份；Phase 9–11 品牌、默认 Juxi、VID/PID 工具与合规清单；Phase 12–13 静态 RAM 与 newlib reent 优化；Phase 14–19 TX ACK 计数化、栈/内存加固、USB 会话边界、RX rearm token、S/Y/E/0x82/RX FIFO 收尾；Phase 20–21 丢弃计数、按需心跳与复位循环保护；Phase 22 经典 DLC/H1 校验/解析超时/USB 降级/软复位 streak；Phase 23 重做 TX 完成/取消记账、静态化 HAL 互斥、启动复位环诊断停车、解析器行超时；Phase 24–27 将 TX 记账改为 per-slot pending 台账 + TXBCR 会话取消 + 50 ms TXBCF 轮询，修复 H1 半帧超时帧尾重同步、CDC 类 OUT wLength 越界、USB 端点地址保留位/越界索引与未实现端点协议，新增 host 回归接入 CI；Phase 28 异常/断言现场、诊断停车、CRS；Phase 29 变体重编、tick 回绕、bInterval 与非法 feature selector；Phase 30 复合双 CDC + USB-UART 透传，以及 HALT/ZLP、OUT 停放计数、UART 计数与重试块加固。串口协议见 `docs/08`、构建与量产见 `docs/10`、内存审计见 `docs/12`、Phase 14 评估见 `docs/13`（其 P0/P1 已在 Phase 15 修复） |
 | 样机与验证 | ⬜ 未开始 | `out/` 用于构建产物与测试记录；尚无实物测试 |
 | 许可证路线 | ✅ 已确认 | GPL-3.0：可基于参考固件修改，衍生固件 GPL-3.0（2026-11-06，见 `docs/05`） |
 
