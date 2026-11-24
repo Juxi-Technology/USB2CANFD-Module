@@ -1,0 +1,141 @@
+# USB2CANFD-Module
+
+**隔离式 USB 转 CAN FD 分析仪** · STM32G431 + CA-IS2062A · SLCAN + USB-UART 双串口 · GPL-3.0
+
+**简体中文** | [English](README.md)
+
+> **开发中**：固件已完成到 Phase 30，host 测试与 product/compat/IWDG=0 三种 ARM 构建通过；
+> **尚未在实物上验证，不可用于量产或发货**。硬件原理图已完成，设计文件暂未入库。
+
+USB2CANFD-Module（产品名 **Juxi USB2CANFD**）是一个自研的 USB 转 CAN FD 模块，面向嵌入式开发、汽车电子台架与工业现场调试。它通过一个 USB 全速接口同时提供两个 CDC-ACM 串口：
+
+- **SLCAN 口**：兼容 Lawicel SLCAN ASCII 命令与 cangaroo 的经典/FD 用法，并提供带 CRC、时间戳、错误事件、总线统计与时间同步的二进制批量协议；
+- **USB-UART 口**：把 USART1（PA9/PA10，3.3 V TTL）的原始字节流透传到主机，不经过 CAN 控制器，适合给外部 MCU、传感器或调试串口使用。
+
+CAN 侧使用 CA-IS2062A 隔离式 CAN FD 收发器（内置隔离 DC-DC，2.5 kVRMS），USB 侧总线供电（声明 500 mA）。Windows、Linux、macOS 都使用系统自带 CDC 驱动，不需要安装内核扩展。
+
+## 主要特性
+
+- **CAN FD**：经典 CAN 与 CAN FD，标称段最高 1 Mbps、数据段最高 5 Mbps；3 个硬件 TX 缓冲、3 个 RX FIFO0 元素，中断收发。
+- **SLCAN 兼容**：ASCII 命令（`V/O/C/S/Y/M/H/t/T/r/R/d/D/b/B` 等）与 `0x80 + cmd` 增强帧；原版 cangaroo 通过显式 compat 构建识别。
+- **二进制批量协议**：v1/v2 线格式，CRC-16/CCITT-FALSE；支持批量 TX、RX 上报、TX done、错误事件、总线统计、时间同步、自动波特率与标准/扩展过滤器。
+- **双 CDC 同时工作**：SLCAN 与 USB-UART 互不影响；第二个口的 `SET_LINE_CODING` 会真实改变 USART1 波特率（PRESC+BRR，低至约 50 baud，仅 8N1）。
+- **可靠性设计**：IWDG、复位原因捕获、CPU 异常/assert 现场记录、连续复位保护与诊断停车、USB 会话代际、RX/TX 背压、UART 丢字节计数。
+- **主机工具**：`tools/juxi_canfd.py` 支持批量收发、autobaud、过滤器、触发录制、回放、实时/JSON 输出；另有两个仅依赖标准库的 Python 例程和可移植 C99 ASCII 解析器。
+
+## 硬件概览
+
+| 项目 | 规格 |
+|---|---|
+| MCU | STM32G431CBT6（LQFP48，128 KB Flash / 32 KB RAM，Cortex-M4F） |
+| 时钟 | HSE 16 MHz → SYSCLK 120 MHz；FDCAN 60 MHz；USB 48 MHz（HSI48 + CRS） |
+| CAN 收发器 | CA-IS2062A 隔离式 CAN FD（2.5 kVRMS，内置隔离 DC-DC） |
+| USB | USB 2.0 全速（12 Mbps），总线供电，`bMaxPower = 500 mA` |
+| CAN | FDCAN1，PB8/PB9；经典 CAN / CAN FD |
+| UART 透传 | USART1 PA9(TX)/PA10(RX)，3.3 V TTL，OUT 排针 |
+| 调试/升级 | SWD（PA13/PA14）；BOOT0 按键 + ST 系统 Bootloader |
+| 指示 | LEDRDY / LEDRX / LEDTX |
+
+> **OUT 排针（CN1）**：1=`OUT_TXD`、2=`OUT_RXD`、3/4/5=`GND`，**没有 3.3 V 输出**，外部串口设备必须单独供电。使用 USB-UART 透传时硬件需装 R11/R12、拆 R9/R10；默认的 R9/R10 配置把 OUT 排针接到 CAN 收发器数字侧。详见 [`docs/08 §1.1`](docs/08-串口协议解析与例程.md)。
+
+## 快速开始
+
+### 构建固件
+
+需要 `arm-none-eabi-gcc`（Makefile），或 Docker（`scripts/build_arm.sh` 会自动回退）：
+
+```bash
+make -C firmware                  # product 身份（Juxi），产物 firmware/build/firmware.elf/.hex
+make -C firmware compat           # WeAct/cangaroo 兼容身份，产物 firmware/build-compat/
+make -C firmware IWDG=0           # 关闭 IWDG（调试用）
+firmware/scripts/build_arm.sh     # 无本机工具链时用 Docker 构建
+```
+
+Windows INF 模板在 [`firmware/USB_DRIVER/`](firmware/USB_DRIVER)，默认未签名；安装、签名与旧驱动升级注意事项见 [`docs/11 §6`](docs/11-VID-PID申请与产品化操作手册.md)。
+
+### 烧录
+
+固件没有应用内 DFU（`X` 命令恒回 BEL）。用 SWD 烧录 `firmware/build/firmware.hex`，或按住 BOOT0 进入 ST 系统 Bootloader（USB DFU）。烧录前确认 R11/R12 与 R9/R10 的装配符合你的使用方式。
+
+### 连接主机
+
+| 系统 | 端口 |
+|---|---|
+| Linux | `/dev/ttyACM0`、`/dev/ttyACM1`（按 `ID_USB_INTERFACE_NUM=00/02` 区分，编号不保证固定） |
+| macOS | `/dev/cu.usbmodem*`（两个，没有 `ttyACM*`） |
+| Windows | 两个 COM 口；未装 INF 时都显示 “USB Serial Device (COMx)”，按 `&MI_00`/`&MI_02` 区分 |
+
+SLCAN 口是接口 0（`&MI_00`），UART 透传口是接口 2（`&MI_02`）。用 cangaroo、`juxi_canfd.py` 或任意串口终端打开 SLCAN 口：
+
+```bash
+python3 -I tools/juxi_canfd.py --port /dev/ttyACM0 --device-info
+python3 examples/python/slcan_ascii_min.py --port /dev/ttyACM0 --open --bitrate 6 --listen 1 --hex
+```
+
+UART 透传口按普通串口使用（默认 115200 8N1；改波特率即改 USART1）。逐字段协议、典型时序与更多例程见 [`docs/08`](docs/08-串口协议解析与例程.md)。
+
+## 协议与工具
+
+- **ASCII SLCAN + H1 增强帧**：[`docs/08`](docs/08-串口协议解析与例程.md)
+- **二进制批量协议 v1/v2**：[`docs/06`](docs/06-二进制批量模式与时间戳.md)
+- **cangaroo 兼容性核查**：[`docs/07`](docs/07-cangaroo兼容性与错误帧上报.md)
+- **主机工具**：[`tools/juxi_canfd.py`](tools/juxi_canfd.py)、[`examples/python/`](examples/python)、[`examples/c/`](examples/c)
+- **Windows 驱动与 VID/PID**：[`docs/10 §4.5`](docs/10-构建与量产配置.md)、[`docs/11`](docs/11-VID-PID申请与产品化操作手册.md)
+
+## 仓库结构
+
+```
+firmware/       STM32G431 固件（App / Bsp / Core / Drivers / Middlewares / USB_Device）、Makefile、Docker、INF
+docs/           协议、构建、量产、VID/PID、内存与复核文档（01–13）
+tools/          二进制协议主机工具与 USB 身份检查工具
+examples/       Python / C 例程
+tests/host/     host ASan/UBSan 纯逻辑测试
+hardware/       原理图/PCB/BOM 占位（设计文件暂未入库）
+```
+
+## 开发状态与限制
+
+| 项目 | 状态 |
+|---|---|
+| 固件 | Phase 30；host 测试、Python/C 自测、三种 ARM 构建通过；**未上板** |
+| 硬件 | 原理图完成（2026-11-13）；设计文件未入库 |
+| 主机工具 | 可用（Python 标准库 / C99） |
+| 量产 | 未就绪：占位 VID/PID、未签名 INF、SLA0044 待法务确认 |
+
+- **没有实机验证**：两个 COM 口的枚举、HALT/suspend、低波特率误差、CAN Bus-Off 恢复、72 h 长稳都还没有实测数据；不能据此判定可量产。
+- **吞吐上限**：USB FS + ASCII SLCAN 的可持续吞吐约 7,000 帧/s（64 B 帧，估算上限）；需要更高吞吐用二进制批量模式，>10k 帧/s 需要 USB HS。
+- **UART 无流控**：主机暂停读取时 256 B RX 环满后会丢字节（有内部计数，未通过主机协议暴露）；高波特率下 USB 中断可能造成 ORE。
+- **身份仍是占位**：product 使用 pid.codes `0x1209:0x0001`（保留段，不可量产）；compat 使用 ST 的 `0x0483:0x5740`，仅用于兼容测试。
+
+## 路线图
+
+1. 上板 bring-up 与 72 h 长稳，按 [`docs/10 §6`](docs/10-构建与量产配置.md) 与 [`tests/README §10`](tests/README.md) 执行。
+2. 整理并发布硬件设计文件/BOM（或明确标注不公开）。
+3. 申请自有 VID/PID，更新并签名 Windows INF，完成 SLA0044/GPL-3.0 法务确认。
+4. 高吞吐测试；评估 USB HS 方案是否必要。
+
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [`docs/01`](docs/01-参考项目分析.md) | 参考项目分析 |
+| [`docs/02`](docs/02-产品定位与需求草案.md) / [`docs/03`](docs/03-待确认问题.md) | 产品定位、候选规格、待确认问题 |
+| [`docs/04`](docs/04-固件优化分析.md) | 固件优化与缺陷分析 |
+| [`docs/05`](docs/05-许可与合规决策.md) | GPL-3.0 许可与合规决策 |
+| [`docs/06`](docs/06-二进制批量模式与时间戳.md) | 二进制批量模式与时间戳 |
+| [`docs/07`](docs/07-cangaroo兼容性与错误帧上报.md) | cangaroo 兼容性 |
+| [`docs/08`](docs/08-串口协议解析与例程.md) | 串口协议逐字段解析与例程 |
+| [`docs/09`](docs/09-全盘复核报告.md) | 全盘复核报告 |
+| [`docs/10`](docs/10-构建与量产配置.md) | 构建、IWDG、设备信息、USB 身份/INF/合规 |
+| [`docs/11`](docs/11-VID-PID申请与产品化操作手册.md) | VID/PID 申请与产品化手册 |
+| [`docs/12`](docs/12-内存占用优化.md) | 内存/栈审计 |
+| [`docs/13`](docs/13-全盘评估-Phase14.md) | Phase 14 全盘评估 |
+| [`tests/README.md`](tests/README.md) | host 测试与 HIL 清单 |
+
+## 许可证
+
+本项目基于 WeAct Studio 的 `WeActStudio.USB2CANFDV2.SLCAN_Firmware`（GPL-3.0）修改，整体按 **GPL-3.0** 发布；随二进制提供完整对应源码。第三方组件（STM32G4 HAL、CMSIS、FreeRTOS、ST USB Device Library）的声明见 [`firmware/NOTICE`](firmware/NOTICE)。ST USB Device Library 使用 SLA0044，发布前需确认其与 GPL-3.0 的兼容性（见 [`docs/10 §4.7`](docs/10-构建与量产配置.md)）。
+
+---
+
+**不是量产产品**：当前仓库是开发中的固件与硬件设计资料，未上板验证；请勿直接用于安全关键或量产场景。
