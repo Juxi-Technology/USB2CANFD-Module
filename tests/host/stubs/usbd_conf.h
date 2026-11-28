@@ -38,7 +38,13 @@ typedef struct
 typedef struct
 {
   PCD_EPTypeDef_Host IN_ep[16];
+  void *Instance; /* host tests do not model the USB register block */
 } PCD_HandleTypeDef;
+
+/* Host tests do not model the endpoint register. The production class uses
+ * this to drop a pending OUT completion before releasing the RxBuffer. */
+#define PCD_CLEAR_RX_EP_CTR(USBx, bEpNum) \
+  do { (void)(USBx); (void)(bEpNum); } while (0)
 
 /* USB device library configuration, mirroring Target/usbd_conf.h. */
 #define USBD_MAX_NUM_INTERFACES 1U

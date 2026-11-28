@@ -198,7 +198,7 @@ compat（显式）为 `firmware/build-compat/firmware-compat.elf/.hex/.map`。
 `USB_IDENTITY=compat` 环境变量选择 compat）。CI 见
 `.github/workflows/ci.yml`，会跑本文件的 1–5 节（含
 `tools/usb_identity.py --self-test`）、第 7 节（两身份）、第 9 节
-（Phase 23 TX 记账）、第 11 节（Phase 25/27/29 USB 回归）、第 12 节
+（Phase 24 TX 记账）、第 11 节（Phase 25/27/29/30 USB 回归）、第 12 节
 （Phase 30 UART 环/复合描述符）、默认 product 与显式 compat 两个 ARM
 变体、IWDG=0→默认的变体重编检查、对应 `size` 和 `strings` 品牌隔离
 检查，并上传两组 `elf/hex/map`。第 8 节的微基准不进 CI（数字依赖宿主
@@ -365,8 +365,10 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
     100 mA 限流，带载（CAN 收发器 105–150 mA）枚举后不复位/不断链。
 15. **H1 短帧（Phase 28）**：发标准帧头 + `length=2`、扩展帧头 +
     `length=4` 的 H1 帧（低于 ID+DLC 最小长度）→ 设备静默丢弃、不
-    HardFault、后续合法 H1 帧和 ASCII 命令正常；host 镜像
-    `test_h1_short_frame` 覆盖同一向量。
+    HardFault、后续合法 H1 帧和 ASCII 命令正常；host 用例
+    `test_h1_short_frame`（`slcan_ascii_test.c`，链接真实 `slcan.c`）
+    覆盖同一向量。`slcan_overflow_test.c` 的手写镜像只覆盖
+    0xFE/0xFF 非法长度。
 16. **ASCII 行超时判据（Phase 28）**：发半行（如 `"t123"`）后停 >1 s，
     再发 `"C\r"` → 无 ACK/BEL；随后再发 `"C\r"` → 正常 `\r`。
     与 host 的 `test_partial_line_idle_timeout`/`test_discard_idle_timeout`

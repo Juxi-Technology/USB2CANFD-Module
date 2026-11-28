@@ -21,7 +21,7 @@ The CAN side uses a CA-IS2062A isolated CAN FD transceiver (integrated isolated 
 - **CAN FD**: classic CAN and CAN FD, up to 1 Mbps nominal and 5 Mbps data phase; 3 hardware TX buffers and 3 RX FIFO0 elements, interrupt-driven.
 - **SLCAN compatible**: ASCII commands (`V/O/C/S/Y/M/H/t/T/r/R/d/D/b/B`, etc.) and `0x80 + cmd` enhanced frames; the stock cangaroo recognizes the explicit compat build.
 - **Binary bulk protocol**: v1/v2 wire format with CRC-16/CCITT-FALSE; bulk TX, RX reports, TX-done, error events, bus statistics, time sync, automatic bitrate detection, and standard/extended filters.
-- **Two CDC ports at once**: SLCAN and USB-UART are independent. `SET_LINE_CODING` on the second port actually changes USART1's baud rate (PRESC+BRR, down to about 50 baud, 8N1 only).
+- **Two CDC ports at once**: SLCAN and USB-UART are independent. `SET_LINE_CODING` on the second port actually changes USART1's baud rate (PRESC+BRR, the divider reaches about 10 baud; accuracy below about 50 baud is not hardware-validated yet, 8N1 only).
 - **Reliability**: IWDG, reset-cause capture, CPU fault/assert records, reset-loop protection and diagnostic parking, USB session generation, RX/TX backpressure, and UART drop counters.
 - **Host tools**: `tools/juxi_canfd.py` supports bulk transfers, autobaud, filters, trigger recording, replay, and live/JSON output; two standard-library-only Python examples and a portable C99 ASCII parser.
 
@@ -44,7 +44,7 @@ The CAN side uses a CA-IS2062A isolated CAN FD transceiver (integrated isolated 
 
 ### Build the firmware
 
-Requires `arm-none-eabi-gcc` (Makefile) or Docker (`scripts/build_arm.sh` falls back automatically):
+Requires `arm-none-eabi-gcc` (Makefile) or Docker (`firmware/scripts/build_arm.sh` falls back automatically):
 
 ```bash
 make -C firmware                  # product identity (Juxi); artifacts in firmware/build/firmware.elf/.hex
@@ -73,6 +73,8 @@ The SLCAN port is interface 0 (`&MI_00`); the UART passthrough port is interface
 python3 -I tools/juxi_canfd.py --port /dev/ttyACM0 --device-info
 python3 examples/python/slcan_ascii_min.py --port /dev/ttyACM0 --open --bitrate 6 --listen 1 --hex
 ```
+
+The `--port` examples require `pyserial`; install it in a virtualenv or the system Python. The `--self-test` modes use only the standard library. `python3 -I` ignores user-site packages, so `pip install --user` alone will not be visible.
 
 Use the UART passthrough port as an ordinary serial port (115200 8N1 by default; changing the baud rate changes USART1). Field-by-field protocol details, timing, and more examples are in [`docs/08`](docs/08-串口协议解析与例程.md) (Chinese).
 
@@ -138,7 +140,7 @@ Most design documents are currently written in Chinese.
 
 ## License
 
-This project is based on WeAct Studio's `WeActStudio.USB2CANFDV2.SLCAN_Firmware` (GPL-3.0) and is released under **GPL-3.0**; complete corresponding source is provided with any binary. Third-party notices (STM32G4 HAL, CMSIS, FreeRTOS, ST USB Device Library) are in [`firmware/NOTICE`](firmware/NOTICE). The ST USB Device Library is under SLA0044; its GPL-3.0 compatibility must be confirmed before release (see [`docs/10 §4.7`](docs/10-构建与量产配置.md), Chinese).
+This project is based on WeAct Studio's `WeActStudio.USB2CANFDV2.SLCAN_Firmware` (GPL-3.0) and is released under **GPL-3.0**; complete corresponding source is provided with any binary. Third-party notices (STM32G4 HAL, CMSIS, FreeRTOS, ST USB Device Library) are in [`firmware/NOTICE`](firmware/NOTICE). The ST USB Device Library is under SLA0044; its GPL-3.0 compatibility must be confirmed before release (see [`docs/10 §4.7`](docs/10-构建与量产配置.md), Chinese). The tracked file `firmware/Source/Debug/WeAct-USB2CANFDV2.hex` is an upstream reference binary, not built from this repository's source and not a release artifact.
 
 ---
 

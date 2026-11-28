@@ -604,6 +604,17 @@ Phase 30（USB-UART 透传 / 复合双 CDC，2026-11-15）
       29776、Flash 66112）。残留：HALT 取消在途 ≤63 B IN 传输（USB
       语义）、bulk 退出在途完成记一条 ASCII CR、SUSPENDED 态
       SET_CONFIGURATION（仅不合规主机）。
+30.10. 第四轮代码审查修复（2026-11-28）：USBD_CDC_DeInit 在 fops DeInit
+       释放 RxBuffer 前清除 CDC OUT 的 pending CTR_RX，阻断 CloseEP 后
+       同一 PCD ISR 循环把包写入已释放池块、覆盖 free-list 的
+       pre-existing 竞态；cdc2_deinit 同样清除 CDC2 OUT 的 pending CTR。
+       CDC2 OUT 停放改用只复位 HAL xfer 状态的 helper，武装阈值提高到
+       128 B（一个包作 CLEAR_FEATURE VALID 窗口头寸）；usbd_cdc2_write
+       增加预期会话参数并在 PRIMASK 内复查；host stub 补
+       PCD_CLEAR_RX_EP_CTR/Instance 占位。host 全套与三变体构建通过。
+       尺寸：product 66028/372/29420（RAM 29792、Flash 66440），compat
+       66048/376/29424（Flash 66464），IWDG=0 65772/372/29404（RAM
+       29776、Flash 66184）。
 
 第三方组件
 ----------

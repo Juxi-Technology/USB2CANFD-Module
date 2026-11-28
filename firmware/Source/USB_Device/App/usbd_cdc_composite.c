@@ -31,7 +31,20 @@
 #define CDC2_OUT_EP 0x02U
 #define CDC2_CMD_PACKET_SIZE 8U
 #define CDC2_DATA_PACKET_SIZE 64U
+/*
+ * [Phase 30 复核] Arm the OUT endpoint only when the TX ring can take two
+ * packets: one for the transfer being armed and one as headroom for a
+ * packet the core's CLEAR_FEATURE VALID window may admit before the class
+ * can program NAK. Without the headroom, that packet is truncated by
+ * uart_ring_write when the ring is nearly full.
+ */
+#define CDC2_OUT_ARM_FREE (2U * CDC2_DATA_PACKET_SIZE)
 #define CDC2_LINE_CODING_SIZE 7U
+
+/* The UART TX flow latch and the CDC2 arm threshold must stay equal, or the
+ * USART ISR can wake the bridge while the poll still refuses to arm. */
+_Static_assert(UART_TX_FLOW_THRESHOLD == CDC2_OUT_ARM_FREE,
+               "CDC2 OUT arm threshold must match the UART TX flow threshold");
 
 typedef struct
 {
@@ -126,6 +139,24 @@ static void usbd_out_clear_ctr_rx(USBD_HandleTypeDef *pdev, uint8_t ep_addr)
     PCD_CLEAR_RX_EP_CTR(hpcd->Instance, (uint32_t)(ep_addr & 0x7FU));
 }
 
+/*
+ * [Phase 30 复核] Reset the HAL's OUT bookkeeping without programming RX
+ * VALID. PrepareReceive() would briefly validate the endpoint, and a packet
+ * admitted in that window can exceed the ring space just checked. The SIE
+ * writes to the endpoint's fixed PMA address, so resetting xfer_buff and the
+ * counts is enough for a later CLEAR_FEATURE admitted packet to be copied
+ * into out_buf with its own length.
+ */
+static void usbd_out_reset_rx_state(USBD_HandleTypeDef *pdev,
+                                    uint8_t ep_addr, uint8_t *buf)
+{
+    PCD_HandleTypeDef *hpcd = (PCD_HandleTypeDef *)pdev->pData;
+
+    hpcd->OUT_ep[ep_addr & 0x0FU].xfer_buff = buf;
+    hpcd->OUT_ep[ep_addr & 0x0FU].xfer_len = 0U;
+    hpcd->OUT_ep[ep_addr & 0x0FU].xfer_count = 0U;
+}
+
 static uint8_t cdc2_init(USBD_HandleTypeDef *pdev, uint8_t cfgidx)
 {
     (void)cfgidx;
@@ -174,6 +205,14 @@ static uint8_t cdc2_deinit(USBD_HandleTypeDef *pdev, uint8_t cfgidx)
     cdc2.TxState = 0U;
     cdc2_out_parked = 0U;
     uart_flush();
+
+    /* Drop a pending OUT completion so it cannot deliver an old-session
+     * packet to the UART after this configuration is gone. */
+    {
+        PCD_HandleTypeDef *hpcd = (PCD_HandleTypeDef *)pdev->pData;
+        if (hpcd != NULL)
+            PCD_CLEAR_RX_EP_CTR(hpcd->Instance, CDC2_OUT_EP);
+    }
 
     (void)USBD_LL_CloseEP(pdev, CDC2_IN_EP);
     pdev->ep_in[CDC2_IN_EP & 0x0FU].is_used = 0U;
@@ -332,28 +371,24 @@ static uint8_t cdc2_data_out(USBD_HandleTypeDef *pdev, uint8_t epnum)
 
     /*
      * [Phase 30] NAK backpressure instead of dropping host bytes: only
-     * re-arm the OUT endpoint when the UART TX ring can take one full
-     * packet. While parked, the host's bulk-OUT transfer is NAKed and its
+     * re-arm the OUT endpoint when the UART TX ring can take two full
+     * packets. While parked, the host's bulk-OUT transfer is NAKed and its
      * write() blocks; the USART ISR wakes the bridge task once the ring has
      * drained enough (uart_bridge_tx_space_isr -> usbd_cdc2_out_poll).
-     * At arm time the ring had at least one packet of space and nothing
-     * else writes to it, so the packet below always fits.
+     * The second packet is headroom for a packet admitted by the core's
+     * CLEAR_FEATURE VALID window before the class can program NAK.
      */
     if (USBD_LL_IsStallEP(pdev, CDC2_OUT_EP) != 0U)
     {
         /*
          * The host halted the endpoint while this packet was in flight.
-         * Reset the HAL accumulation state (a later CLEAR_FEATURE sets RX
-         * VALID and a packet admitted then would otherwise report the
-         * previous packet's count plus its own), but re-assert the STALL:
-         * PrepareReceive alone would cancel the host's halt.
+         * Keep the STALL and reset only the HAL bookkeeping, so a packet
+         * admitted by a later CLEAR_FEATURE reports its own length.
          */
-        (void)USBD_LL_PrepareReceive(pdev, CDC2_OUT_EP, cdc2.out_buf,
-                                     CDC2_DATA_PACKET_SIZE);
-        (void)USBD_LL_StallEP(pdev, CDC2_OUT_EP);
+        usbd_out_reset_rx_state(pdev, CDC2_OUT_EP, cdc2.out_buf);
         cdc2_out_parked = 1U;
     }
-    else if (uart_tx_free() >= CDC2_DATA_PACKET_SIZE)
+    else if (uart_tx_free() >= CDC2_OUT_ARM_FREE)
     {
         cdc2_out_parked = 0U;
         (void)USBD_LL_PrepareReceive(pdev, CDC2_OUT_EP, cdc2.out_buf,
@@ -365,11 +400,10 @@ static uint8_t cdc2_data_out(USBD_HandleTypeDef *pdev, uint8_t epnum)
          * Reset xfer_count before parking. CLEAR_FEATURE sets RX VALID
          * without resetting it, so a packet admitted before the class
          * recovery runs would report previous+new bytes and replay the
-         * stale tail to the UART. PrepareReceive resets the state; the
-         * following NAK leaves the endpoint unarmed.
+         * stale tail. Do not call PrepareReceive here: it would add another
+         * VALID window before the NAK.
          */
-        (void)USBD_LL_PrepareReceive(pdev, CDC2_OUT_EP, cdc2.out_buf,
-                                     CDC2_DATA_PACKET_SIZE);
+        usbd_out_reset_rx_state(pdev, CDC2_OUT_EP, cdc2.out_buf);
         cdc2_out_parked = 1U;
         usbd_out_set_nak(pdev, CDC2_OUT_EP);
     }
@@ -385,7 +419,7 @@ void usbd_cdc2_out_poll(void)
     if ((cdc2_configured != 0U) && (cdc2_out_parked != 0U) &&
         (hUsbDeviceFS.dev_state == USBD_STATE_CONFIGURED) &&
         (USBD_LL_IsStallEP(&hUsbDeviceFS, CDC2_OUT_EP) == 0U) &&
-        (uart_tx_free() >= CDC2_DATA_PACKET_SIZE))
+        (uart_tx_free() >= CDC2_OUT_ARM_FREE))
     {
         /*
          * A pending CTR_RX means a packet already arrived (e.g. around a
@@ -431,7 +465,7 @@ uint8_t usbd_cdc2_ready(void)
             (USBD_LL_IsStallEP(&hUsbDeviceFS, CDC2_IN_EP) == 0U)) ? 1U : 0U;
 }
 
-uint16_t usbd_cdc2_write(const uint8_t *data, uint16_t len)
+uint16_t usbd_cdc2_write(const uint8_t *data, uint16_t len, uint8_t session)
 {
     uint32_t primask;
     uint16_t n;
@@ -450,6 +484,7 @@ uint16_t usbd_cdc2_write(const uint8_t *data, uint16_t len)
     primask = __get_PRIMASK();
     __disable_irq();
     if ((cdc2_configured == 0U) ||
+        (cdc2_session != session) ||
         (hUsbDeviceFS.dev_state != USBD_STATE_CONFIGURED) ||
         (cdc2.TxState != 0U) ||
         (USBD_LL_IsStallEP(&hUsbDeviceFS, CDC2_IN_EP) != 0U))
@@ -622,19 +657,23 @@ static uint8_t composite_setup(USBD_HandleTypeDef *pdev,
                 return (uint8_t)USBD_OK;
 
             /*
-             * [Phase 30 复核] USB_EPClearStall() left RX VALID without
-             * resetting the HAL's accumulated xfer_count or the transfer
-             * pointers. If the endpoint was parked (ring full) and a packet
-             * slips in before the NAK below, its DataOut would report the
-             * previous packet's count plus this one and replay stale tail
-             * bytes to the UART. Re-arm first to reset that state, then
-             * park again if there is still no room.
+             * [Phase 30 复核] USB_EPClearStall() already left RX VALID
+             * without resetting the HAL xfer_count. Arm only when there is
+             * room for two packets; otherwise reset the bookkeeping and
+             * NAK. Do not call PrepareReceive in the NAK path: it would
+             * add a second VALID window with less than one packet of
+             * headroom.
              */
-            cdc2_out_parked = 0U;
-            (void)USBD_LL_PrepareReceive(pdev, CDC2_OUT_EP, cdc2.out_buf,
-                                         CDC2_DATA_PACKET_SIZE);
-            if (uart_tx_free() < CDC2_DATA_PACKET_SIZE)
+            if (uart_tx_free() >= CDC2_OUT_ARM_FREE)
             {
+                cdc2_out_parked = 0U;
+                (void)USBD_LL_PrepareReceive(pdev, CDC2_OUT_EP,
+                                             cdc2.out_buf,
+                                             CDC2_DATA_PACKET_SIZE);
+            }
+            else
+            {
+                usbd_out_reset_rx_state(pdev, CDC2_OUT_EP, cdc2.out_buf);
                 cdc2_out_parked = 1U;
                 usbd_out_set_nak(pdev, CDC2_OUT_EP);
             }

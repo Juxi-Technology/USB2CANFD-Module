@@ -24,13 +24,15 @@
    `docs/11` 的结论与 pid.codes 规则一致：该号**明确不可用**。`[官网]`
 2. **当前 compat 身份也不能发布。** `0x0483:0x5740` 是 ST 的 VID/PID，
    `WeAct Studio` 是第三方商标；compat 只用于本地 cangaroo 兼容与回归。`[KNOWN]`
-3. **本仓库目前没有配置 git remote，不能视为“已公开源码仓库”。**
-   这是 pid.codes 的前置条件之一；先决定发布方式，再申请。`[INFERRED，本机
-   `git remote -v` 无输出，2026-11-06]`
-4. **硬件设计文件尚未产生。** `hardware/` 目前只有 `.gitkeep`；pid.codes
-   要求可修改的 PCB 设计文件和/或带 USB 接口设备的源码，并在软硬件都存在
-   时分别使用 OSS/OSHW 许可证。硬件侧是当前缺口。`[KNOWN，仓库现状；
-   `[官网]`]`
+3. **本仓库已推送到 GitHub 私有仓库，但尚未公开，不能视为“已公开源码
+   仓库”。** 当前 remote 是 `Juxi-Technology/USB2CANFD-Module`（private）；
+   公开仓库是 pid.codes 的前置条件之一。先决定发布方式，再申请。
+   `[COMPUTED，2026-11-28]`
+4. **硬件原理图已完成，但设计文件未入库。** `hardware/` 目前只有
+   `.gitkeep`；原理图 `FMF_USB2CANFDV2.SchDoc`（2026-11-13）已完成。
+   pid.codes 要求可修改的 PCB 设计文件和/或带 USB 接口设备的源码，并在
+   软硬件都存在时分别使用 OSS/OSHW 许可证。硬件源文件与 OSHW 许可证
+   仍是缺口。`[KNOWN，仓库现状；`[官网]`]`
 5. **发布前的硬门槛**是：VID/PID 已获批（pid.codes 或 USB-IF）→
    头文件/INF 同步 → product 重建 → Windows/Linux/macOS 枚举与协议验证 →
    INF 正式签名 → GPL 源码交付 → SLA0044/商标/CE/FCC 法务闭环。任何一项
@@ -117,20 +119,20 @@ pid.codes 的前置条件（`[官网]`）：
 
 | 要求 | 当前状态 | 证据/缺口 | 结论 |
 |---|---|---|---|
-| 公开源码仓库 | **未公开** | 本机 `git remote -v` 无输出；没有公开 URL | `[TODO]` 先决定发布方式 |
+| 公开源码仓库 | **未公开** | 已推送到私有 GitHub 仓库 `Juxi-Technology/USB2CANFD-Module`；没有公开 URL | `[TODO]` 先决定发布方式 |
 | 仓库含 `LICENSE` | 已满足 | 根 `LICENSE` 为 GPL-3.0；`firmware/LICENSE` 也是 GPL-3.0 | `[KNOWN]` |
 | 固件源码 | 已满足 | `firmware/` 完整源码、构建脚本、链接脚本 | `[KNOWN]` |
-| 可修改的 PCB 设计文件 | **缺口** | `hardware/` 只有 `.gitkeep`；原理图/PCB/BOM 尚未产生 | `[TODO]` 硬件设计 + OSHW 许可证 |
-| 软硬件许可证 | 固件侧已满足；硬件侧未满足 | 固件 GPL-3.0；硬件文件未产生，尚无 OSHW 许可证 | `[TODO]` |
-| `source` URL | 未定 | 需要公开、可访问、最好 pin 到 tag/commit | `[TODO]` |
+| 可修改的 PCB 设计文件 | **缺口** | `hardware/` 只有 `.gitkeep`；原理图 2026-11-13 已完成，源文件未入库 | `[TODO]` 发布设计文件 + OSHW 许可证 |
+| 软硬件许可证 | 固件侧已满足；硬件侧未满足 | 固件 GPL-3.0；硬件源文件未入库，尚无 OSHW 许可证 | `[TODO]` |
+| `source` URL | 私有 URL 已有；公开 URL 未定 | 私有为 `https://github.com/Juxi-Technology/USB2CANFD-Module`；公开后最好 pin 到 tag/commit | `[TODO]` |
 | `site` URL | 未定 | 产品页/项目页；不能是私有地址 | `[TODO]` |
 | 组织页信息 | 未定 | 组织名、slug、title、site、描述 | `[TODO]` |
 
-`[INFERRED/KNOWN，仓库现状，2026-11-06]`
+`[INFERRED/KNOWN，仓库现状，2026-11-28]`
 
 ### 2.2 仓库公开方式（必须先拍板）
 
-当前仓库是本地工作副本，**没有 remote**。在申请 pid.codes 前，先选择：
+当前仓库已推送到私有 GitHub 仓库，**尚未公开**。在申请 pid.codes 前，先选择：
 
 1. **公开 GitHub/Gitee 仓库**（推荐给 pid.codes 路线）：
    - 建立公开 remote，推送到公开仓库；
@@ -855,7 +857,7 @@ attribution and modification statement.
 
 | 里程碑 | 工作项 | 负责人 | 依赖 | 验收证据 | 当前状态 |
 |---|---|---|---|---|---|
-| M0 | 决定发布方式（公开仓库 vs USB-IF） | 项目负责人 | — | 书面决策；公开路线需有 public remote、LICENSE、README | 未开始（当前无 remote） |
+| M0 | 决定发布方式（公开仓库 vs USB-IF） | 项目负责人 | — | 书面决策；公开路线需有 public remote、LICENSE、README | 部分完成（已有私有 remote；public 未决） |
 | M1 | 硬件设计文件 + OSHW 许可证（pid.codes 路线） | 硬件 | M0 | 原理图/PCB 源文件 + 完整 OSHW 许可证；`hardware/` 不再是空目录 | 未开始（仅 `.gitkeep`） |
 | M2 | 组织页 + PID 条目 PR | 固件/文档 | M0、M1 | PR 合并；pid.codes 上 `1209/<PID>/` 条目可访问；分配记录入档 | 未开始 |
 | M3 | 替换 product VID/PID | 固件 | M2 | `python3 -I tools/usb_identity.py --set <VID> <PID>`；`--check --strict` 退出 0 | 未开始 |

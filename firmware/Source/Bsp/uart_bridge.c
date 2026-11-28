@@ -105,7 +105,7 @@ static void uart_bridge_task(void *argument)
 
         if (pending_len != 0U)
         {
-            if (usbd_cdc2_write(pending, pending_len) == 0U)
+            if (usbd_cdc2_write(pending, pending_len, session) == 0U)
                 continue;   /* endpoint still busy/suspended; retry next wake */
             pending_len = 0U;
         }
@@ -129,7 +129,7 @@ static void uart_bridge_task(void *argument)
              * endpoint between ready() and write(); keep the bytes in
              * pending instead of dropping them and retry after recovery.
              */
-            if (usbd_cdc2_write(buf, n) == 0U)
+            if (usbd_cdc2_write(buf, n, session) == 0U)
             {
                 memcpy(pending, buf, n);
                 pending_len = n;

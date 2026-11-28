@@ -379,6 +379,9 @@ tx_errors/...`），不查询设备。`[KNOWN，HIGH]`
 
 1. 用显式 compat 构建（`make -C firmware compat`）时，cangaroo 能枚举并
    显示 “WeAct Studio USB2CANFD V2”，打开串口不报错。
+   Phase 30 起 compat 也是双 CDC 复合设备，两个串口共享 VID/PID/序列号；
+   必须实测确认 cangaroo 选中的是 SLCAN 口（接口 0/`&MI_00`）。若它选到
+   UART 透传口，会表现为能打开但无响应。`[待实机]`
 2. `V\r` 的 `readLine()` 在 50 ms 内返回版本字符串（无 `\n`）；版本框
    显示非空。
 3. 默认 500k/2M、875 采样点下能正常收发经典帧与 FD+BRS 64 B 帧。

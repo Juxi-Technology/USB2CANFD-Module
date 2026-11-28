@@ -10,9 +10,11 @@
 extern USBD_ClassTypeDef USBD_CDC_Composite;
 
 /* 第二个 CDC 的发送接口，由 UART 桥接任务调用（任务上下文）。
- * 返回实际接受的字节数（0 表示未配置/挂起/端点被主机 HALT 或 IN 端点忙）；
+ * session 必须是读取字节时 usbd_cdc2_session() 的返回值；会话已变化时
+ * 拒绝写入，避免旧会话的 UART 字节进入新会话。返回实际接受的字节数
+ * （0 表示未配置/挂起/会话变化/端点被主机 HALT 或 IN 端点忙）；
  * 最多 63 B：64 B 整包不会终止主机的 IN URB，必须保持短包。 */
-uint16_t usbd_cdc2_write(const uint8_t *data, uint16_t len);
+uint16_t usbd_cdc2_write(const uint8_t *data, uint16_t len, uint8_t session);
 uint8_t usbd_cdc2_ready(void);
 
 /* 当前 CDC2 配置会话计数（每次 SET_CONFIGURATION 递增）。桥接任务用它

@@ -17,14 +17,17 @@
  * 默认 UART_DEFAULT_BAUD。只支持 8N1；其它行编码会被忽略。
  *
  * USB OUT → UART TX 方向用 NAK 反压而不是丢字节：TX 环剩余空间低于
- * UART_TX_FLOW_THRESHOLD 时，复合类不再重新武装 OUT 端点；USART 排空到
- * 该阈值后经 uart_bridge_tx_space_isr() 唤醒桥接任务再武装。
+ * UART_TX_FLOW_THRESHOLD（两个 64 B 包）时，复合类不再重新武装 OUT
+ * 端点；USART 排空到该阈值后经 uart_bridge_tx_space_isr() 唤醒桥接任务
+ * 再武装。第二个包是核心 CLEAR_FEATURE 的 VALID 窗口头寸。
  */
 #define UART_DEFAULT_BAUD 115200U
 #define UART_RX_RING_SIZE 256U
 #define UART_TX_RING_SIZE 256U
-/* 至少容纳一个 CDC2 全尺寸 bulk 包（64 B）。 */
-#define UART_TX_FLOW_THRESHOLD 64U
+/* Two CDC2 bulk packets: one for the transfer being armed, one as headroom
+ * for a packet the core's CLEAR_FEATURE VALID window may admit before the
+ * class can program NAK. */
+#define UART_TX_FLOW_THRESHOLD 128U
 
 int uart_init(void);
 int uart_set_baud(uint32_t baud);

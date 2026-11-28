@@ -19,7 +19,7 @@ CAN 侧使用 CA-IS2062A 隔离式 CAN FD 收发器（内置隔离 DC-DC，2.5 k
 - **CAN FD**：经典 CAN 与 CAN FD，标称段最高 1 Mbps、数据段最高 5 Mbps；3 个硬件 TX 缓冲、3 个 RX FIFO0 元素，中断收发。
 - **SLCAN 兼容**：ASCII 命令（`V/O/C/S/Y/M/H/t/T/r/R/d/D/b/B` 等）与 `0x80 + cmd` 增强帧；原版 cangaroo 通过显式 compat 构建识别。
 - **二进制批量协议**：v1/v2 线格式，CRC-16/CCITT-FALSE；支持批量 TX、RX 上报、TX done、错误事件、总线统计、时间同步、自动波特率与标准/扩展过滤器。
-- **双 CDC 同时工作**：SLCAN 与 USB-UART 互不影响；第二个口的 `SET_LINE_CODING` 会真实改变 USART1 波特率（PRESC+BRR，低至约 50 baud，仅 8N1）。
+- **双 CDC 同时工作**：SLCAN 与 USB-UART 互不影响；第二个口的 `SET_LINE_CODING` 会真实改变 USART1 波特率（PRESC+BRR，分频可到约 10 baud，低于约 50 baud 的实际精度未上板验证，仅 8N1）。
 - **可靠性设计**：IWDG、复位原因捕获、CPU 异常/assert 现场记录、连续复位保护与诊断停车、USB 会话代际、RX/TX 背压、UART 丢字节计数。
 - **主机工具**：`tools/juxi_canfd.py` 支持批量收发、autobaud、过滤器、触发录制、回放、实时/JSON 输出；另有两个仅依赖标准库的 Python 例程和可移植 C99 ASCII 解析器。
 
@@ -42,7 +42,7 @@ CAN 侧使用 CA-IS2062A 隔离式 CAN FD 收发器（内置隔离 DC-DC，2.5 k
 
 ### 构建固件
 
-需要 `arm-none-eabi-gcc`（Makefile），或 Docker（`scripts/build_arm.sh` 会自动回退）：
+需要 `arm-none-eabi-gcc`（Makefile），或 Docker（`firmware/scripts/build_arm.sh` 会自动回退）：
 
 ```bash
 make -C firmware                  # product 身份（Juxi），产物 firmware/build/firmware.elf/.hex
@@ -71,6 +71,8 @@ SLCAN 口是接口 0（`&MI_00`），UART 透传口是接口 2（`&MI_02`）。�
 python3 -I tools/juxi_canfd.py --port /dev/ttyACM0 --device-info
 python3 examples/python/slcan_ascii_min.py --port /dev/ttyACM0 --open --bitrate 6 --listen 1 --hex
 ```
+
+`--port` 示例需要 `pyserial`，请装进 venv 或系统 Python；`--self-test` 只用标准库。`python3 -I` 会忽略 user-site，单靠 `pip install --user` 可能看不到。
 
 UART 透传口按普通串口使用（默认 115200 8N1；改波特率即改 USART1）。逐字段协议、典型时序与更多例程见 [`docs/08`](docs/08-串口协议解析与例程.md)。
 
@@ -134,7 +136,7 @@ hardware/       原理图/PCB/BOM 占位（设计文件暂未入库）
 
 ## 许可证
 
-本项目基于 WeAct Studio 的 `WeActStudio.USB2CANFDV2.SLCAN_Firmware`（GPL-3.0）修改，整体按 **GPL-3.0** 发布；随二进制提供完整对应源码。第三方组件（STM32G4 HAL、CMSIS、FreeRTOS、ST USB Device Library）的声明见 [`firmware/NOTICE`](firmware/NOTICE)。ST USB Device Library 使用 SLA0044，发布前需确认其与 GPL-3.0 的兼容性（见 [`docs/10 §4.7`](docs/10-构建与量产配置.md)）。
+本项目基于 WeAct Studio 的 `WeActStudio.USB2CANFDV2.SLCAN_Firmware`（GPL-3.0）修改，整体按 **GPL-3.0** 发布；随二进制提供完整对应源码。第三方组件（STM32G4 HAL、CMSIS、FreeRTOS、ST USB Device Library）的声明见 [`firmware/NOTICE`](firmware/NOTICE)。ST USB Device Library 使用 SLA0044，发布前需确认其与 GPL-3.0 的兼容性（见 [`docs/10 §4.7`](docs/10-构建与量产配置.md)）。仓库中跟踪的 `firmware/Source/Debug/WeAct-USB2CANFDV2.hex` 是上游参考二进制，不是本仓库源码的产物，也不是发布件。
 
 ---
 

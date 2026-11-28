@@ -267,7 +267,8 @@ void USART1_IRQHandler(void)
         else
             USART1->CR1 &= ~USART_CR1_TXEIE;
 
-        /* Resume the parked USB OUT endpoint once space reaches one packet. */
+        /* Resume the parked USB OUT endpoint once space reaches two packets
+         * (UART_TX_FLOW_THRESHOLD, 128 B). */
         if ((uart_tx_low != 0U) &&
             (uart_ring_free(&uart_tx_ring) >= UART_TX_FLOW_THRESHOLD))
         {

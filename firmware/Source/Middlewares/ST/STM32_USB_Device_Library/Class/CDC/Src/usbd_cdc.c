@@ -565,6 +565,21 @@ static uint8_t USBD_CDC_DeInit(USBD_HandleTypeDef *pdev, uint8_t cfgidx)
   pdev->ep_in[CDC_CMD_EP & 0xFU].is_used = 0U;
   pdev->ep_in[CDC_CMD_EP & 0xFU].bInterval = 0U;
 
+  /*
+   * [Phase 30 复核] CloseEP() leaves a pending OUT completion set in the
+   * endpoint register. The PCD ISR loop can still process that completion
+   * after this SETUP and copy the packet into the class RxBuffer, which the
+   * fops DeInit below returns to the pool. Drop the stale completion before
+   * releasing the buffer, or the copy overwrites the pool free-list link.
+   */
+  {
+    PCD_HandleTypeDef *hpcd = (PCD_HandleTypeDef *)pdev->pData;
+    if (hpcd != NULL)
+    {
+      PCD_CLEAR_RX_EP_CTR(hpcd->Instance, CDC_OUT_EP);
+    }
+  }
+
   /* DeInit  physical Interface components */
   if (pdev->pClassData != NULL)
   {
