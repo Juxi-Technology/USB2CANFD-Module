@@ -294,7 +294,7 @@ static void test_null_class_data(void)
 {
     uint8_t ret;
 
-    printf("case: NULL class data fails without arming anything\n");
+    printf("case: NULL class data returns a Request Error\n");
     reset_recorders();
     test_pdev.pClassData = NULL;
     memset(&test_req, 0, sizeof(test_req));
@@ -304,7 +304,7 @@ static void test_null_class_data(void)
     ret = USBD_CDC_Setup(&test_pdev, &test_req);
 
     CHECK(ret == (uint8_t)USBD_FAIL);
-    CHECK(error_calls == 0U);
+    CHECK(error_calls == 1U);
     CHECK(prepare_calls == 0U);
     CHECK(send_calls == 0U);
     CHECK(control_calls == 0U);

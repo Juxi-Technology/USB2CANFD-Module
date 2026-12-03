@@ -615,6 +615,15 @@ Phase 30（USB-UART 透传 / 复合双 CDC，2026-11-15）
        尺寸：product 66028/372/29420（RAM 29792、Flash 66440），compat
        66048/376/29424（Flash 66464），IWDG=0 65772/372/29404（RAM
        29776、Flash 66184）。
+30.11. 第五轮审查修复（2026-12-03）：PCD EP ISR 在多包 IN 续包前检查
+       is_stall，主机 SET_FEATURE(ENDPOINT_HALT) 不再被
+       USB_EPStartXfer() 的 TX VALID 静默解除；设备接收者的
+       SET/CLEAR_FEATURE 对非法 wValue 或非零 wLength 回 Request
+       Error；未配置时的 CDC 类请求同样回 Request Error。host
+       usbd_epreq_test 增加设备 feature 用例，usbd_cdc_wlength_test
+       更新配置前类请求预期。尺寸：product 66060/372/29420（RAM
+       29792、Flash 66472），compat 66096/376/29424（Flash 66512），
+       IWDG=0 65820/372/29404（RAM 29776、Flash 66232）。
 
 第三方组件
 ----------

@@ -19,8 +19,10 @@
 
 ## 0. 结论先行
 
-- cangaroo 的 SLCAN 驱动对 WeAct USB2CANFD V1/V2 有专门识别分支，本固件的
-  USB VID/PID 与序列号前缀**已经匹配**，不需要改固件。`[KNOWN，HIGH]`
+- cangaroo 的 SLCAN 驱动对 WeAct USB2CANFD V1/V2 有专门识别分支，compat
+  构建的 USB VID/PID 与序列号前缀**已经匹配**，协议层不需要改固件。
+  `[KNOWN，HIGH]` Phase 30 起 compat 也是双 CDC 复合设备，两个串口共享
+  VID/PID/序列号；cangaroo 能否选到 SLCAN 口必须实机确认，见 §7.1。
 - **设备→主机**：`t/T/r/R/d/D/b/B` 帧头、3/8 位十六进制 ID、1 位十六进制
   DLC、经典帧 0..8 字节、FD 帧 DLC 9..15 → 12/16/20/24/32/48/64 字节、
   BRS/RTR 语义与 `\r` 行尾，与本固件 `slcan_parse_frame()` 逐项一致。

@@ -1,5 +1,6 @@
 /*
- * [Phase 27] Host regression for endpoint-recipient USB requests.
+ * [Phase 27] Host regression for endpoint- and device-recipient USB
+ * requests.
  *
  * Two host-triggerable defects in the ST USB stack:
  *   1. USBD_StdEPReq() validates wIndex&0x0F against ep_in[].is_used but then
@@ -204,6 +205,25 @@ static void run(uint8_t bmRequest, uint8_t bRequest, uint16_t wValue,
     (void)USBD_StdEPReq(&pdev, &req);
 }
 
+static void run_dev(uint8_t bmRequest, uint8_t bRequest, uint16_t wValue,
+                    uint16_t wIndex, uint16_t wLength, uint8_t dev_state,
+                    uint8_t remote_wakeup)
+{
+    reset_recorders();
+    memset(&pdev, 0, sizeof(pdev));
+    pdev.dev_state = dev_state;
+    pdev.dev_remote_wakeup = remote_wakeup;
+
+    memset(&req, 0, sizeof(req));
+    req.bmRequest = bmRequest;
+    req.bRequest = bRequest;
+    req.wValue = wValue;
+    req.wIndex = wIndex;
+    req.wLength = wLength;
+
+    (void)USBD_StdDevReq(&pdev, &req);
+}
+
 /* [Phase 27] Reserved endpoint-address bits must be rejected before the
  * ep_in[]/ep_out[] lookup; the old &0x7F index aliases pClassData. */
 static void test_get_status_reserved_bits_rejected(void)
@@ -367,6 +387,72 @@ static void test_clear_feature_configured_invalid_value(void)
     CHECK(class_setup_calls == 0U);
 }
 
+static void test_dev_set_feature_invalid_value(void)
+{
+    printf("case: device SET_FEATURE with an invalid wValue\n");
+    run_dev(0x00U, USB_REQ_SET_FEATURE, 0x0002U, 0U, 0U,
+            USBD_STATE_CONFIGURED, 0U);
+
+    CHECK(error_stalls());
+    CHECK(status_calls == 0U);
+    CHECK(pdev.dev_remote_wakeup == 0U);
+}
+
+static void test_dev_set_feature_invalid_length(void)
+{
+    printf("case: device SET_FEATURE with a non-zero wLength\n");
+    run_dev(0x00U, USB_REQ_SET_FEATURE, USB_FEATURE_REMOTE_WAKEUP, 0U, 1U,
+            USBD_STATE_CONFIGURED, 0U);
+
+    CHECK(error_stalls());
+    CHECK(status_calls == 0U);
+    CHECK(pdev.dev_remote_wakeup == 0U);
+}
+
+static void test_dev_set_feature_remote_wakeup(void)
+{
+    printf("case: device SET_FEATURE(REMOTE_WAKEUP) still succeeds\n");
+    run_dev(0x00U, USB_REQ_SET_FEATURE, USB_FEATURE_REMOTE_WAKEUP, 0U, 0U,
+            USBD_STATE_CONFIGURED, 0U);
+
+    CHECK(error_stalls() == 0);
+    CHECK(status_calls == 1U);
+    CHECK(pdev.dev_remote_wakeup == 1U);
+}
+
+static void test_dev_clear_feature_invalid_value(void)
+{
+    printf("case: device CLEAR_FEATURE with an invalid wValue\n");
+    run_dev(0x00U, USB_REQ_CLEAR_FEATURE, 0x0002U, 0U, 0U,
+            USBD_STATE_CONFIGURED, 1U);
+
+    CHECK(error_stalls());
+    CHECK(status_calls == 0U);
+    CHECK(pdev.dev_remote_wakeup == 1U);
+}
+
+static void test_dev_clear_feature_invalid_length(void)
+{
+    printf("case: device CLEAR_FEATURE with a non-zero wLength\n");
+    run_dev(0x00U, USB_REQ_CLEAR_FEATURE, USB_FEATURE_REMOTE_WAKEUP, 0U, 1U,
+            USBD_STATE_CONFIGURED, 1U);
+
+    CHECK(error_stalls());
+    CHECK(status_calls == 0U);
+    CHECK(pdev.dev_remote_wakeup == 1U);
+}
+
+static void test_dev_clear_feature_remote_wakeup(void)
+{
+    printf("case: device CLEAR_FEATURE(REMOTE_WAKEUP) still succeeds\n");
+    run_dev(0x00U, USB_REQ_CLEAR_FEATURE, USB_FEATURE_REMOTE_WAKEUP, 0U, 0U,
+            USBD_STATE_CONFIGURED, 1U);
+
+    CHECK(error_stalls() == 0);
+    CHECK(status_calls == 1U);
+    CHECK(pdev.dev_remote_wakeup == 0U);
+}
+
 int main(void)
 {
     failures = 0;
@@ -385,6 +471,12 @@ int main(void)
     test_clear_feature_configured_used();
     test_set_feature_configured_invalid_value();
     test_clear_feature_configured_invalid_value();
+    test_dev_set_feature_invalid_value();
+    test_dev_set_feature_invalid_length();
+    test_dev_set_feature_remote_wakeup();
+    test_dev_clear_feature_invalid_value();
+    test_dev_clear_feature_invalid_length();
+    test_dev_clear_feature_remote_wakeup();
 
     if (failures != 0)
     {

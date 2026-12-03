@@ -1901,7 +1901,18 @@ static HAL_StatusTypeDef PCD_EP_ISR_Handler(PCD_HandleTypeDef *hpcd)
               /* Transfer is not yet Done */
               ep->xfer_buff += TxPctSize;
               ep->xfer_count += TxPctSize;
-              (void)USB_EPStartXfer(hpcd->Instance, ep);
+
+              /* [Phase 30 复核] EP0 SETUP is serviced before this endpoint
+                 in the same ISR pass. Do not re-arm a halted endpoint:
+                 USB_EPStartXfer() ends with PCD_SET_EP_TX_STATUS(VALID),
+                 which clears the hardware STALL while is_stall stays 1. The
+                 class CLEAR_FEATURE recovery releases the transfer state.
+                 The OUT continuation stays unguarded: every OUT transfer is
+                 armed with one 64-byte FS packet, so it is unreachable. */
+              if (ep->is_stall == 0U)
+              {
+                (void)USB_EPStartXfer(hpcd->Instance, ep);
+              }
             }
           }
 #if (USE_USB_DOUBLE_BUFFER == 1U)
