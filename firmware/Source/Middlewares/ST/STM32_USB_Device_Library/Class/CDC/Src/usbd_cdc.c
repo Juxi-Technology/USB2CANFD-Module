@@ -609,6 +609,10 @@ static uint8_t USBD_CDC_Setup(USBD_HandleTypeDef *pdev,
 
   if (hcdc == NULL)
   {
+    /* [Phase 30 复核] A class request before SET_CONFIGURATION has no
+       pClassData. Return a Request Error so EP0 is stalled instead of
+       leaving the host control transfer without a status stage. */
+    USBD_CtlError(pdev, req);
     return (uint8_t)USBD_FAIL;
   }
 

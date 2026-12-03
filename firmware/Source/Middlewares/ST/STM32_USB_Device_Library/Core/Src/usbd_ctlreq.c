@@ -836,10 +836,14 @@ static void USBD_GetStatus(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef *req)
   */
 static void USBD_SetFeature(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef *req)
 {
-  if (req->wValue == USB_FEATURE_REMOTE_WAKEUP)
+  if ((req->wValue == USB_FEATURE_REMOTE_WAKEUP) && (req->wLength == 0U))
   {
     pdev->dev_remote_wakeup = 1U;
     (void)USBD_CtlSendStatus(pdev);
+  }
+  else
+  {
+    USBD_CtlError(pdev, req);
   }
 }
 
@@ -858,10 +862,15 @@ static void USBD_ClrFeature(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef *req)
     case USBD_STATE_DEFAULT:
     case USBD_STATE_ADDRESSED:
     case USBD_STATE_CONFIGURED:
-      if (req->wValue == USB_FEATURE_REMOTE_WAKEUP)
+      if ((req->wValue == USB_FEATURE_REMOTE_WAKEUP) &&
+          (req->wLength == 0U))
       {
         pdev->dev_remote_wakeup = 0U;
         (void)USBD_CtlSendStatus(pdev);
+      }
+      else
+      {
+        USBD_CtlError(pdev, req);
       }
       break;
 
