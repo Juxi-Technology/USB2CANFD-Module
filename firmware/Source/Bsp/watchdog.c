@@ -72,6 +72,11 @@ void watchdog_init(void)
     DBGMCU->APB1FZR1 |= DBGMCU_APB1FZR1_DBG_IWDG_STOP;
 #endif
 
+    /* 必须先写 0xCCCC 启动 IWDG：LSI 由此时才自动打开，PR/RLR 的同步
+     * 标志 PVU/RVU 才可能清零。先配置后启动会在上电时死等 PVU（LSI 关
+     * 着），且发生在 GPIO/LED 初始化之前，表现为整板无反应。顺序与 ST
+     * HAL 的 HAL_IWDG_Init() 一致。 */
+    IWDG->KR = 0xCCCCU; /* start; LSI is enabled automatically */
     IWDG->KR = 0x5555U; /* enable PR/RLR writes */
     while ((IWDG->SR & IWDG_SR_PVU) != 0U)
     {
@@ -84,9 +89,7 @@ void watchdog_init(void)
     while ((IWDG->SR & IWDG_SR_RVU) != 0U)
     {
     }
-
-    IWDG->KR = 0xAAAAU; /* reload before starting */
-    IWDG->KR = 0xCCCCU; /* start; LSI is enabled automatically */
+    IWDG->KR = 0xAAAAU; /* reload with the new timeout */
 
     watchdog_started = 1U;
 #endif
