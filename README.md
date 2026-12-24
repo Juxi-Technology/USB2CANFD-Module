@@ -5,9 +5,12 @@
 **English** | [简体中文](README.zh-CN.md)
 
 > **In development**: the firmware is at Phase 30, and the host tests plus the
-> product/compat/IWDG=0 ARM builds pass. **It has not been validated on
-> hardware and is not ready for production or shipment.** The schematic is
-> complete, but the hardware design files are not tracked in this repository.
+> product/compat/IWDG=0 ARM builds pass. The product build has completed a
+> two-board hardware bring-up (SLCAN, binary bulk mode, throughput, USB-UART
+> passthrough, and error states have been measured). **The compat/IWDG=0
+> runtime, fault-injection HIL items, and long soaks are still open; not ready
+> for production or shipment.** The schematic is complete, but the hardware
+> design files are not tracked in this repository.
 
 USB2CANFD-Module (product name **Juxi USB2CANFD**) is a custom-designed USB-to-CAN-FD module for embedded development, automotive test benches, and industrial field debugging. A single USB Full-Speed interface exposes two CDC-ACM serial ports:
 
@@ -21,7 +24,7 @@ The CAN side uses a CA-IS2062A isolated CAN FD transceiver (integrated isolated 
 - **CAN FD**: classic CAN and CAN FD, up to 1 Mbps nominal and 5 Mbps data phase; 3 hardware TX buffers and 3 RX FIFO0 elements, interrupt-driven.
 - **SLCAN compatible**: ASCII commands (`V/O/C/S/Y/M/H/t/T/r/R/d/D/b/B`, etc.) and `0x80 + cmd` enhanced frames; the stock cangaroo recognizes the explicit compat build.
 - **Binary bulk protocol**: v1/v2 wire format with CRC-16/CCITT-FALSE; bulk TX, RX reports, TX-done, error events, bus statistics, time sync, automatic bitrate detection, and standard/extended filters.
-- **Two CDC ports at once**: SLCAN and USB-UART are independent. `SET_LINE_CODING` on the second port actually changes USART1's baud rate (PRESC+BRR, the divider reaches about 10 baud; accuracy below about 50 baud is not hardware-validated yet, 8N1 only).
+- **Two CDC ports at once**: SLCAN and USB-UART are independent. `SET_LINE_CODING` on the second port actually changes USART1's baud rate (PRESC+BRR, the divider reaches about 10 baud; 8N1 only; 115200/230400/921600 are hardware-validated, accuracy below about 50 baud is not).
 - **Reliability**: IWDG, reset-cause capture, CPU fault/assert records, reset-loop protection and diagnostic parking, USB session generation, RX/TX backpressure, and UART drop counters.
 - **Host tools**: `tools/juxi_canfd.py` supports bulk transfers, autobaud, filters, trigger recording, replay, and live/JSON output; two standard-library-only Python examples and a portable C99 ASCII parser.
 
@@ -101,19 +104,20 @@ hardware/       schematic/PCB/BOM placeholder (design files not yet tracked)
 
 | Item | Status |
 |---|---|
-| Firmware | Phase 30; host tests, Python/C self-tests, and three ARM builds pass; **not hardware-validated** |
+| Firmware | Phase 30; host tests, Python/C self-tests, and three ARM builds pass; product build brought up on two hardware boards |
 | Hardware | Schematic complete (2026-11-13); design files not tracked |
 | Host tools | Available (Python standard library / C99) |
 | Production | Not ready: placeholder VID/PID, unsigned INF, SLA0044 pending legal review |
 
-- **No hardware validation yet**: enumeration of the two COM ports, HALT/suspend, low-baud accuracy, CAN bus-off recovery, and a 72-hour soak have not been measured. Do not treat this as production-ready.
-- **Throughput ceiling**: USB FS + ASCII SLCAN sustains roughly 7,000 frames/s (64-byte frames, estimated upper bound). Use the binary bulk mode for higher throughput; more than 10k frames/s needs USB HS.
+- **Validated on hardware (product build, two boards)**: dual CDC enumeration (`1209:0001`, two COM ports); all SLCAN ASCII commands and modes (S0–S7 / Y2–Y5 / custom S and Y, 64-byte FD frames, remote frames, H1 enhanced mode, f/F filters, slow input and line timeout, C→O); all `juxi_canfd.py` binary bulk features (bulk TX/RX, autobaud, filters, trigger recording, CSV/ASC record and replay, time sync, JSON/live output, examples); throughput (1000 × 64-byte FD+BRS frames at 1 Mbps/5 Mbps, about 3,500 frames/s end-to-end, zero drops); USB-UART passthrough (byte-exact both directions, 115200/230400/921600, concurrent with SLCAN and CAN); error events and error-passive reporting; 5-minute mixed-frame soak (4204/4204).
+- **Not yet validated**: compat and IWDG=0 builds pass compilation and CI-equivalent checks (brand strings / objdump) but have not been flashed; M1 listen-only receive needs a third node; bus-off, short-circuit, and power-loss fault injection plus a 72-hour soak have not been run; low-baud accuracy and USB HALT/suspend are untested. Do not treat this as production-ready.
+- **Measured throughput**: binary bulk replay of 1000 × 64-byte FD+BRS frames (1 Mbps/5 Mbps) ran at about 3,500 frames/s end-to-end (about 225 kB/s payload) with all 1000 frames accounted on both devices and zero drops. The USB FS estimate for 64-byte frames is about 7,000 frames/s; more than 10k frames/s needs USB HS.
 - **No UART flow control**: when the host stops reading, the 256-byte RX ring overflows and bytes are dropped (counted internally, not exposed to the host protocol); at high baud rates, USB interrupt latency can cause ORE.
 - **Placeholder identity**: product uses pid.codes `0x1209:0x0001` (reserved range, not for production); compat uses ST's `0x0483:0x5740` and is for compatibility testing only.
 
 ## Roadmap
 
-1. Board bring-up and a 72-hour soak, following [`docs/10 §6`](docs/10-构建与量产配置.md) and [`tests/README §10`](tests/README.md).
+1. Finish the remaining HIL items (compat/IWDG=0 runtime, M1 receive with a third node, bus-off/power-loss fault injection) and a 72-hour soak, following [`tests/README §10`](tests/README.md).
 2. Publish the hardware design files/BOM (or explicitly document that they are not public).
 3. Obtain a real VID/PID, update and sign the Windows INF, and complete the SLA0044/GPL-3.0 legal review.
 4. High-throughput testing; evaluate whether a USB HS design is needed.
@@ -144,4 +148,4 @@ This project is based on WeAct Studio's `WeActStudio.USB2CANFDV2.SLCAN_Firmware`
 
 ---
 
-**Not a production product**: this repository contains firmware and hardware design material under development, without hardware validation. Do not use it in safety-critical or production systems.
+**Not a production product**: this repository contains firmware and hardware design material under development. The product build has passed an initial hardware bring-up, but the remaining HIL items and long soaks are not complete. Do not use it in safety-critical or production systems.

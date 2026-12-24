@@ -5,7 +5,8 @@
 **简体中文** | [English](README.md)
 
 > **开发中**：固件已完成到 Phase 30，host 测试与 product/compat/IWDG=0 三种 ARM 构建通过；
-> **尚未在实物上验证，不可用于量产或发货**。硬件原理图已完成，设计文件暂未入库。
+> product 固件已在两块实物板上完成双节点 bring-up（SLCAN、二进制批量、吞吐、UART 透传与错误状态均已实测）。
+> **compat/IWDG=0 运行态、故障注入类 HIL 与长稳测试尚未完成，不可用于量产或发货**。硬件原理图已完成，设计文件暂未入库。
 
 USB2CANFD-Module（产品名 **Juxi USB2CANFD**）是一个自研的 USB 转 CAN FD 模块，面向嵌入式开发、汽车电子台架与工业现场调试。它通过一个 USB 全速接口同时提供两个 CDC-ACM 串口：
 
@@ -19,7 +20,7 @@ CAN 侧使用 CA-IS2062A 隔离式 CAN FD 收发器（内置隔离 DC-DC，2.5 k
 - **CAN FD**：经典 CAN 与 CAN FD，标称段最高 1 Mbps、数据段最高 5 Mbps；3 个硬件 TX 缓冲、3 个 RX FIFO0 元素，中断收发。
 - **SLCAN 兼容**：ASCII 命令（`V/O/C/S/Y/M/H/t/T/r/R/d/D/b/B` 等）与 `0x80 + cmd` 增强帧；原版 cangaroo 通过显式 compat 构建识别。
 - **二进制批量协议**：v1/v2 线格式，CRC-16/CCITT-FALSE；支持批量 TX、RX 上报、TX done、错误事件、总线统计、时间同步、自动波特率与标准/扩展过滤器。
-- **双 CDC 同时工作**：SLCAN 与 USB-UART 互不影响；第二个口的 `SET_LINE_CODING` 会真实改变 USART1 波特率（PRESC+BRR，分频可到约 10 baud，低于约 50 baud 的实际精度未上板验证，仅 8N1）。
+- **双 CDC 同时工作**：SLCAN 与 USB-UART 互不影响；第二个口的 `SET_LINE_CODING` 会真实改变 USART1 波特率（PRESC+BRR，分频可到约 10 baud，仅 8N1；115200/230400/921600 已实测，低于约 50 baud 的实际精度未验证）。
 - **可靠性设计**：IWDG、复位原因捕获、CPU 异常/assert 现场记录、连续复位保护与诊断停车、USB 会话代际、RX/TX 背压、UART 丢字节计数。
 - **主机工具**：`tools/juxi_canfd.py` 支持批量收发、autobaud、过滤器、触发录制、回放、实时/JSON 输出；另有两个仅依赖标准库的 Python 例程和可移植 C99 ASCII 解析器。
 
@@ -99,19 +100,20 @@ hardware/       原理图/PCB/BOM 占位（设计文件暂未入库）
 
 | 项目 | 状态 |
 |---|---|
-| 固件 | Phase 30；host 测试、Python/C 自测、三种 ARM 构建通过；**未上板** |
+| 固件 | Phase 30；host 测试、Python/C 自测、三种 ARM 构建通过；product 已在两块实物板上完成双节点 bring-up |
 | 硬件 | 原理图完成（2026-11-13）；设计文件未入库 |
 | 主机工具 | 可用（Python 标准库 / C99） |
 | 量产 | 未就绪：占位 VID/PID、未签名 INF、SLA0044 待法务确认 |
 
-- **没有实机验证**：两个 COM 口的枚举、HALT/suspend、低波特率误差、CAN Bus-Off 恢复、72 h 长稳都还没有实测数据；不能据此判定可量产。
-- **吞吐上限**：USB FS + ASCII SLCAN 的可持续吞吐约 7,000 帧/s（64 B 帧，估算上限）；需要更高吞吐用二进制批量模式，>10k 帧/s 需要 USB HS。
+- **已上板验证（product 构建，两块实物板）**：双 CDC 枚举（`1209:0001` 两个 COM 口）；SLCAN ASCII 全部命令与模式（S0–S7 / Y2–Y5 / 自定义 S、Y，64 字节 FD 帧、远程帧、H1 增强模式、f/F 过滤、慢速输入与行超时、C→O）；`juxi_canfd.py` 二进制批量模式全部功能（批量收发、autobaud、过滤、触发录制、CSV/ASC 录制与回放、时间同步、JSON/live 输出、例程）；吞吐（1000 帧 64 字节 FD+BRS，1 Mbps/5 Mbps，端到端约 3,500 帧/s，零丢弃）；UART 透传（MI_02 双向字节一致，115200/230400/921600，与 SLCAN/CAN 并发）；错误事件与 error passive 状态上报；5 分钟混合帧 soak（4204/4204）。
+- **尚未验证 / 待测**：compat 与 IWDG=0 仅完成构建与 CI 等价检查（品牌字符串/反汇编），未烧录运行；M1 只听模式的“收帧”需第三节点；bus-off、短路、掉电等故障注入与 72 小时长稳未做；低波特率精度、USB HALT/suspend 未测。不能据此判定可量产。
+- **实测吞吐**：二进制批量模式回放 1000 帧 64 字节 FD+BRS（1 Mbps/5 Mbps），端到端约 3,500 帧/s（约 225 kB/s 净载荷），A/B 两侧设备计数均为 1000 帧且零丢弃；USB FS 的理论上限约 7,000 帧/s（64 字节帧，估算），>10k 帧/s 需要 USB HS。
 - **UART 无流控**：主机暂停读取时 256 B RX 环满后会丢字节（有内部计数，未通过主机协议暴露）；高波特率下 USB 中断可能造成 ORE。
 - **身份仍是占位**：product 使用 pid.codes `0x1209:0x0001`（保留段，不可量产）；compat 使用 ST 的 `0x0483:0x5740`，仅用于兼容测试。
 
 ## 路线图
 
-1. 上板 bring-up 与 72 h 长稳，按 [`docs/10 §6`](docs/10-构建与量产配置.md) 与 [`tests/README §10`](tests/README.md) 执行。
+1. 完成剩余 HIL 项（compat/IWDG=0 运行态、M1 第三节点收帧、bus-off/掉电等故障注入）与 72 小时长稳，按 [`tests/README §10`](tests/README.md) 执行。
 2. 整理并发布硬件设计文件/BOM（或明确标注不公开）。
 3. 申请自有 VID/PID，更新并签名 Windows INF，完成 SLA0044/GPL-3.0 法务确认。
 4. 高吞吐测试；评估 USB HS 方案是否必要。
@@ -140,4 +142,4 @@ hardware/       原理图/PCB/BOM 占位（设计文件暂未入库）
 
 ---
 
-**不是量产产品**：当前仓库是开发中的固件与硬件设计资料，未上板验证；请勿直接用于安全关键或量产场景。
+**不是量产产品**：当前仓库是开发中的固件与硬件设计资料，product 构建已完成初步上板验证但未完成全部 HIL 与长稳测试；请勿直接用于安全关键或量产场景。
