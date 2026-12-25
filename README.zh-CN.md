@@ -6,7 +6,7 @@
 
 > **开发中**：固件已完成到 Phase 30，host 测试与 product/compat/IWDG=0 三种 ARM 构建通过；
 > product 固件已在两块实物板上完成双节点 bring-up（SLCAN、二进制批量、吞吐、UART 透传与错误状态均已实测）。
-> **compat/IWDG=0 运行态、故障注入类 HIL 与长稳测试尚未完成，不可用于量产或发货**。硬件原理图已完成，设计文件暂未入库。
+> **compat/IWDG=0 运行态、故障注入类 HIL 与长稳测试尚未完成，不可用于量产或发货**。硬件原理图已完成，原理图 PDF、3D 板卡 PDF 与 Apache-2.0 许可证已入库；可编辑 EDA 源文件暂未入库。
 
 USB2CANFD-Module（产品名 **Juxi USB2CANFD**）是一个自研的 USB 转 CAN FD 模块，面向嵌入式开发、汽车电子台架与工业现场调试。它通过一个 USB 全速接口同时提供两个 CDC-ACM 串口：
 
@@ -38,6 +38,8 @@ CAN 侧使用 CA-IS2062A 隔离式 CAN FD 收发器（内置隔离 DC-DC，2.5 k
 | 指示 | LEDRDY / LEDRX / LEDTX |
 
 > **OUT 排针（CN1）**：1=`OUT_TXD`、2=`OUT_RXD`、3/4/5=`GND`，**没有 3.3 V 输出**，外部串口设备必须单独供电。使用 USB-UART 透传时硬件需装 R11/R12、拆 R9/R10；默认的 R9/R10 配置把 OUT 排针接到 CAN 收发器数字侧。详见 [`docs/08 §1.1`](docs/08-串口协议解析与例程.md)。
+
+硬件文件：[`hardware/FMF_USB2CANFDV2_2D.pdf`](hardware/FMF_USB2CANFDV2_2D.pdf)（原理图）、[`hardware/FMF_USB2CANFDV2_3D.pdf`](hardware/FMF_USB2CANFDV2_3D.pdf)（3D 板卡）、[`hardware/LICENSE`](hardware/LICENSE)（Apache-2.0）。完整参数表、接口引脚、接线方式与协议速查见 [`docs/15`](docs/15-硬件资料-参数接线与协议速查.md)。
 
 ## 快速开始
 
@@ -89,11 +91,11 @@ UART 透传口按普通串口使用（默认 115200 8N1；改波特率即改 USA
 
 ```
 firmware/       STM32G431 固件（App / Bsp / Core / Drivers / Middlewares / USB_Device）、Makefile、Docker、INF
-docs/           协议、构建、量产、VID/PID、内存与复核文档（01–13）
+docs/           协议、构建、量产、VID/PID、内存、复核与硬件资料文档（01–15）
 tools/          二进制协议主机工具与 USB 身份检查工具
 examples/       Python / C 例程
 tests/host/     host ASan/UBSan 纯逻辑测试
-hardware/       原理图/PCB/BOM 占位（设计文件暂未入库）
+hardware/       自研板原理图 PDF、3D 板卡 PDF（Apache-2.0；可编辑 EDA 源文件暂未入库）
 ```
 
 ## 开发状态与限制
@@ -101,7 +103,7 @@ hardware/       原理图/PCB/BOM 占位（设计文件暂未入库）
 | 项目 | 状态 |
 |---|---|
 | 固件 | Phase 30；host 测试、Python/C 自测、三种 ARM 构建通过；product 已在两块实物板上完成双节点 bring-up |
-| 硬件 | 原理图完成（2026-11-13）；设计文件未入库 |
+| 硬件 | 原理图完成（2026-11-13）；原理图 PDF、3D 板卡 PDF 与 Apache-2.0 许可证已入库；可编辑 EDA 源文件未入库 |
 | 主机工具 | 可用（Python 标准库 / C99） |
 | 量产 | 未就绪：占位 VID/PID、未签名 INF、SLA0044 待法务确认 |
 
@@ -114,7 +116,7 @@ hardware/       原理图/PCB/BOM 占位（设计文件暂未入库）
 ## 路线图
 
 1. 完成剩余 HIL 项（compat/IWDG=0 运行态、M1 第三节点收帧、bus-off/掉电等故障注入）与 72 小时长稳，按 [`tests/README §10`](tests/README.md) 执行。
-2. 整理并发布硬件设计文件/BOM（或明确标注不公开）。
+2. 整理并发布可编辑的硬件设计源文件/BOM（原理图 PDF 与 3D 板卡 PDF 已入库）。
 3. 申请自有 VID/PID，更新并签名 Windows INF，完成 SLA0044/GPL-3.0 法务确认。
 4. 高吞吐测试；评估 USB HS 方案是否必要。
 
@@ -134,11 +136,12 @@ hardware/       原理图/PCB/BOM 占位（设计文件暂未入库）
 | [`docs/11`](docs/11-VID-PID申请与产品化操作手册.md) | VID/PID 申请与产品化手册 |
 | [`docs/12`](docs/12-内存占用优化.md) | 内存/栈审计 |
 | [`docs/13`](docs/13-全盘评估-Phase14.md) | Phase 14 全盘评估 |
+| [`docs/15`](docs/15-硬件资料-参数接线与协议速查.md) | 硬件资料：参数、接口引脚、接线方式与协议速查 |
 | [`tests/README.md`](tests/README.md) | host 测试与 HIL 清单 |
 
 ## 许可证
 
-本项目基于 WeAct Studio 的 `WeActStudio.USB2CANFDV2.SLCAN_Firmware`（GPL-3.0）修改，整体按 **GPL-3.0** 发布；随二进制提供完整对应源码。第三方组件（STM32G4 HAL、CMSIS、FreeRTOS、ST USB Device Library）的声明见 [`firmware/NOTICE`](firmware/NOTICE)。ST USB Device Library 使用 SLA0044，发布前需确认其与 GPL-3.0 的兼容性（见 [`docs/10 §4.7`](docs/10-构建与量产配置.md)）。仓库中跟踪的 `firmware/Source/Debug/WeAct-USB2CANFDV2.hex` 是上游参考二进制，不是本仓库源码的产物，也不是发布件。
+本项目基于 WeAct Studio 的 `WeActStudio.USB2CANFDV2.SLCAN_Firmware`（GPL-3.0）修改，固件整体按 **GPL-3.0** 发布；随二进制提供完整对应源码。`hardware/` 下的原理图 PDF、3D 板卡 PDF 与硬件文档按 **Apache-2.0** 发布，许可证全文见 [`hardware/LICENSE`](hardware/LICENSE)。第三方组件（STM32G4 HAL、CMSIS、FreeRTOS、ST USB Device Library）的声明见 [`firmware/NOTICE`](firmware/NOTICE)。ST USB Device Library 使用 SLA0044，发布前需确认其与 GPL-3.0 的兼容性（见 [`docs/10 §4.7`](docs/10-构建与量产配置.md)）。仓库中跟踪的 `firmware/Source/Debug/WeAct-USB2CANFDV2.hex` 是上游参考二进制，不是本仓库源码的产物，也不是发布件。
 
 ---
 

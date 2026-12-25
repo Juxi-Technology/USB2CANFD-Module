@@ -9,8 +9,9 @@
 > two-board hardware bring-up (SLCAN, binary bulk mode, throughput, USB-UART
 > passthrough, and error states have been measured). **The compat/IWDG=0
 > runtime, fault-injection HIL items, and long soaks are still open; not ready
-> for production or shipment.** The schematic is complete, but the hardware
-> design files are not tracked in this repository.
+> for production or shipment.** The schematic is complete; the schematic PDF,
+> 3D board PDF, and Apache-2.0 hardware license are tracked in `hardware/`,
+> while editable EDA sources are not yet tracked.
 
 USB2CANFD-Module (product name **Juxi USB2CANFD**) is a custom-designed USB-to-CAN-FD module for embedded development, automotive test benches, and industrial field debugging. A single USB Full-Speed interface exposes two CDC-ACM serial ports:
 
@@ -42,6 +43,8 @@ The CAN side uses a CA-IS2062A isolated CAN FD transceiver (integrated isolated 
 | LEDs | LEDRDY / LEDRX / LEDTX |
 
 > **OUT header (CN1)**: pin 1 = `OUT_TXD`, pin 2 = `OUT_RXD`, pins 3/4/5 = `GND`. There is **no 3.3 V output**; an external serial device must be powered separately. To use the USB-UART passthrough, fit R11/R12 and remove R9/R10; the default R9/R10 configuration connects the OUT header to the CAN transceiver's digital side. See [`docs/08 §1.1`](docs/08-串口协议解析与例程.md) (Chinese).
+
+Hardware files: [`hardware/FMF_USB2CANFDV2_2D.pdf`](hardware/FMF_USB2CANFDV2_2D.pdf) (schematic), [`hardware/FMF_USB2CANFDV2_3D.pdf`](hardware/FMF_USB2CANFDV2_3D.pdf) (3D board), and [`hardware/LICENSE`](hardware/LICENSE) (Apache-2.0). For the full parameter tables, pinouts, wiring diagrams, and protocol quick reference, see [`docs/15`](docs/15-硬件资料-参数接线与协议速查.md) (Chinese).
 
 ## Quick start
 
@@ -93,11 +96,11 @@ Use the UART passthrough port as an ordinary serial port (115200 8N1 by default;
 
 ```
 firmware/       STM32G431 firmware (App / Bsp / Core / Drivers / Middlewares / USB_Device), Makefile, Docker, INF
-docs/           protocol, build, production, VID/PID, memory, and review documents (01–13, Chinese)
+docs/           protocol, build, production, VID/PID, memory, review, and hardware reference documents (01–15, Chinese)
 tools/          binary-protocol host tool and USB identity checker
 examples/       Python / C examples
 tests/host/     host ASan/UBSan logic tests
-hardware/       schematic/PCB/BOM placeholder (design files not yet tracked)
+hardware/       board schematic PDF and 3D board PDF (Apache-2.0; editable EDA sources not yet tracked)
 ```
 
 ## Status and limitations
@@ -105,7 +108,7 @@ hardware/       schematic/PCB/BOM placeholder (design files not yet tracked)
 | Item | Status |
 |---|---|
 | Firmware | Phase 30; host tests, Python/C self-tests, and three ARM builds pass; product build brought up on two hardware boards |
-| Hardware | Schematic complete (2026-11-13); design files not tracked |
+| Hardware | Schematic complete (2026-11-13); schematic PDF, 3D board PDF, and Apache-2.0 license tracked; editable EDA sources not tracked |
 | Host tools | Available (Python standard library / C99) |
 | Production | Not ready: placeholder VID/PID, unsigned INF, SLA0044 pending legal review |
 
@@ -118,7 +121,7 @@ hardware/       schematic/PCB/BOM placeholder (design files not yet tracked)
 ## Roadmap
 
 1. Finish the remaining HIL items (compat/IWDG=0 runtime, M1 receive with a third node, bus-off/power-loss fault injection) and a 72-hour soak, following [`tests/README §10`](tests/README.md).
-2. Publish the hardware design files/BOM (or explicitly document that they are not public).
+2. Publish editable hardware design sources and BOM (the schematic PDF and 3D board PDF are already tracked).
 3. Obtain a real VID/PID, update and sign the Windows INF, and complete the SLA0044/GPL-3.0 legal review.
 4. High-throughput testing; evaluate whether a USB HS design is needed.
 
@@ -140,11 +143,12 @@ Most design documents are currently written in Chinese.
 | [`docs/11`](docs/11-VID-PID申请与产品化操作手册.md) | VID/PID and productization handbook |
 | [`docs/12`](docs/12-内存占用优化.md) | Memory/stack audit |
 | [`docs/13`](docs/13-全盘评估-Phase14.md) | Phase 14 assessment |
+| [`docs/15`](docs/15-硬件资料-参数接线与协议速查.md) | Hardware reference: parameters, pinouts, wiring, and protocol quick reference |
 | [`tests/README.md`](tests/README.md) | Host tests and HIL checklist |
 
 ## License
 
-This project is based on WeAct Studio's `WeActStudio.USB2CANFDV2.SLCAN_Firmware` (GPL-3.0) and is released under **GPL-3.0**; complete corresponding source is provided with any binary. Third-party notices (STM32G4 HAL, CMSIS, FreeRTOS, ST USB Device Library) are in [`firmware/NOTICE`](firmware/NOTICE). The ST USB Device Library is under SLA0044; its GPL-3.0 compatibility must be confirmed before release (see [`docs/10 §4.7`](docs/10-构建与量产配置.md), Chinese). The tracked file `firmware/Source/Debug/WeAct-USB2CANFDV2.hex` is an upstream reference binary, not built from this repository's source and not a release artifact.
+This project is based on WeAct Studio's `WeActStudio.USB2CANFDV2.SLCAN_Firmware` (GPL-3.0); the firmware is released under **GPL-3.0**, and complete corresponding source is provided with any binary. The schematic PDF, 3D board PDF, and hardware documentation under `hardware/` are released under **Apache-2.0**; see [`hardware/LICENSE`](hardware/LICENSE). Third-party notices (STM32G4 HAL, CMSIS, FreeRTOS, ST USB Device Library) are in [`firmware/NOTICE`](firmware/NOTICE). The ST USB Device Library is under SLA0044; its GPL-3.0 compatibility must be confirmed before release (see [`docs/10 §4.7`](docs/10-构建与量产配置.md), Chinese). The tracked file `firmware/Source/Debug/WeAct-USB2CANFDV2.hex` is an upstream reference binary, not built from this repository's source and not a release artifact.
 
 ---
 
