@@ -24,6 +24,10 @@
   - 0x55 0x89 + 3*u32 [+crc]            时间同步响应
   - 0x55 0x0A [+crc]                    设备信息查询
   - 0x55 0x8A + 复位原因/IWDG/版本/堆栈 [+crc]  设备信息响应
+  - 0x55 0x0B [+crc]                    UART 透传统计查询
+  - 0x55 0x8B + UART 透传统计 [+crc]    UART 透传统计响应
+  - 0x55 0x0C + mode [+crc]             UART 流控配置（0=关，1=XON/XOFF）
+  - 0x55 0x8C + mode [+crc]             UART 流控配置响应
 
 默认协议版本是 v2；`--proto v1` 可切回旧线格式。
 
@@ -59,6 +63,9 @@ S/Y 配置要求通道处于 OFF_BUS（Phase 19 起固件对 ON_BUS 下的 S/Y �
 
   # 设备信息：复位原因、IWDG、固件版本、heap/栈余量、uptime
   python3 tools/juxi_canfd.py --port /dev/ttyACM0 --device-info
+
+  # UART 透传统计：波特率、RX/TX 丢字节、错误、环形缓冲与流控能力
+  python3 tools/juxi_canfd.py --port /dev/ttyACM0 --uart-stats
 
   # 触发录制：保留触发前 20 帧，触发后 50 帧落盘
   python3 tools/juxi_canfd.py --port /dev/ttyACM0 --bitrate 6 --open \
@@ -135,6 +142,8 @@ TYPE_ERR_EVENT = 0x07
 TYPE_BUS_STATS_QUERY = 0x08
 TYPE_TIMESYNC = 0x09
 TYPE_DEVICE_INFO = 0x0A
+TYPE_UART_STATS_QUERY = 0x0B
+TYPE_UART_FLOW = 0x0C
 TYPE_EXIT = 0x7F
 TYPE_TX_DONE = 0x82
 TYPE_STATS_RESPONSE = 0x83
@@ -145,6 +154,8 @@ TYPE_ERR_ACK = 0x87
 TYPE_BUS_STATS_RESPONSE = 0x88
 TYPE_TIMESYNC_RESPONSE = 0x89
 TYPE_DEVICE_INFO_RESPONSE = 0x8A
+TYPE_UART_STATS_RESPONSE = 0x8B
+TYPE_UART_FLOW_RESPONSE = 0x8C
 
 FLAG_EXT = 0x01
 FLAG_FD = 0x02
@@ -238,6 +249,16 @@ TIMESYNC_REQUEST_WIRE_LEN = 6
 TIMESYNC_RESPONSE_WIRE_LEN = 14
 ERR_EVENT_WIRE_LEN = 10
 DEVICE_INFO_WIRE_LEN = 32
+UART_STATS_WIRE_LEN = 38
+UART_FLOW_WIRE_LEN = 3
+UART_FLOW_MODES = {0: "none", 1: "xon_xoff"}
+
+# 与 slcan_bin.h 的 SLCAN_BIN_UART_FLOW_* 一致。
+UART_FLOW_BITS = (
+    (0x01, "rts_cts"),
+    (0x02, "xon_xoff"),
+)
+UART_FLOW_RESERVED = 0xFC
 
 # 与 slcan_bin.h 的 SLCAN_BIN_RESET_CAUSE_* 一致（RCC->CSR 位掩码）。
 RESET_CAUSE_BITS = (
@@ -258,6 +279,18 @@ def reset_cause_names(mask: int) -> List[str]:
         return ["unknown"]
     names = [name for bit, name in RESET_CAUSE_BITS if mask & bit]
     return names or ["unknown"]
+
+
+def uart_flow_mode_name(mode: int) -> str:
+    return UART_FLOW_MODES.get(mode, "unknown")
+
+
+def uart_flow_names(mask: int) -> List[str]:
+    """把 0x8B flow_control 位掩码展开为名称列表。"""
+    if mask == 0:
+        return ["none"]
+    names = [name for bit, name in UART_FLOW_BITS if mask & bit]
+    return names or ["none"]
 
 
 def reset_cause_primary(mask: int) -> str:
@@ -653,6 +686,63 @@ def encode_device_info(reset_cause: int, iwdg_enabled: bool,
     return _finish(out, proto)
 
 
+def encode_uart_stats_request(proto: int = PROTO_V2) -> bytes:
+    _check_proto(proto)
+    return _finish(bytearray((MAGIC, TYPE_UART_STATS_QUERY)), proto)
+
+
+def encode_uart_stats(
+    baud: int,
+    rx_drop: int,
+    tx_drop: int,
+    uart_errors: int,
+    bridge_defer: int,
+    bridge_drop: int,
+    rx_available: int,
+    tx_free: int,
+    rx_ring_size: int = 256,
+    tx_ring_size: int = 256,
+    flow_control: int = 0,
+    proto: int = PROTO_V2,
+) -> bytes:
+    _check_proto(proto)
+    out = bytearray((MAGIC, TYPE_UART_STATS_RESPONSE))
+    out += struct.pack(
+        "<6I4HBBBB",
+        baud & 0xFFFFFFFF,
+        rx_drop & 0xFFFFFFFF,
+        tx_drop & 0xFFFFFFFF,
+        uart_errors & 0xFFFFFFFF,
+        bridge_defer & 0xFFFFFFFF,
+        bridge_drop & 0xFFFFFFFF,
+        rx_available & 0xFFFF,
+        tx_free & 0xFFFF,
+        rx_ring_size & 0xFFFF,
+        tx_ring_size & 0xFFFF,
+        flow_control & 0xFF,
+        0,
+        0,
+        0,
+    )
+    return _finish(out, proto)
+
+
+def encode_uart_flow_request(mode: int, proto: int = PROTO_V2) -> bytes:
+    _check_proto(proto)
+    if mode not in UART_FLOW_MODES:
+        raise ValueError(f"unsupported UART flow mode: {mode}")
+    return _finish(bytearray((MAGIC, TYPE_UART_FLOW, mode)), proto)
+
+
+def encode_uart_flow_response(mode: int, proto: int = PROTO_V2) -> bytes:
+    _check_proto(proto)
+    if mode not in UART_FLOW_MODES:
+        raise ValueError(f"unsupported UART flow mode: {mode}")
+    return _finish(
+        bytearray((MAGIC, TYPE_UART_FLOW_RESPONSE, mode)), proto
+    )
+
+
 # ---------------------------------------------------------------------------
 # 流式解码（不假设一次 read 等于一条记录）
 # ---------------------------------------------------------------------------
@@ -750,6 +840,9 @@ class StreamDecoder:
 
             if type_ == TYPE_DEVICE_INFO:
                 return self._fixed("device_info_query", 2 + crc_len, {})
+
+            if type_ == TYPE_UART_STATS_QUERY:
+                return self._fixed("uart_stats_query", 2 + crc_len, {})
 
             if type_ == TYPE_TX_DONE:
                 total = 10 + crc_len
@@ -995,6 +1088,67 @@ class StreamDecoder:
                         "stack_canrx": stack_canrx,
                         "stack_usbrx": stack_usbrx,
                         "uptime_ms": uptime_ms,
+                    },
+                )
+
+            if type_ == TYPE_UART_STATS_RESPONSE:
+                total = UART_STATS_WIRE_LEN + crc_len
+                if len(buf) < total:
+                    return None
+                if not self._check_crc(total):
+                    self._resync()
+                    return False
+                values = struct.unpack_from("<6I4HBBBB", buf, 2)
+                (baud, rx_drop, tx_drop, uart_errors, bridge_defer,
+                 bridge_drop, rx_available, tx_free, rx_ring_size,
+                 tx_ring_size, flow_flags, res0, res1, res2) = values
+                if ((flow_flags & UART_FLOW_RESERVED) or res0 or res1
+                        or res2):
+                    self._resync()
+                    return False
+                flow = uart_flow_names(flow_flags)
+                return self._fixed(
+                    "uart_stats",
+                    total,
+                    {
+                        "baud": baud,
+                        "rx_drop": rx_drop,
+                        "tx_drop": tx_drop,
+                        "uart_errors": uart_errors,
+                        "bridge_defer": bridge_defer,
+                        "bridge_drop": bridge_drop,
+                        "rx_available": rx_available,
+                        "tx_free": tx_free,
+                        "rx_ring_size": rx_ring_size,
+                        "tx_ring_size": tx_ring_size,
+                        "flow_control": "+".join(flow),
+                        "flow_control_names": flow,
+                        "flow_flags": flow_flags,
+                    },
+                )
+
+            if type_ in (TYPE_UART_FLOW, TYPE_UART_FLOW_RESPONSE):
+                total = UART_FLOW_WIRE_LEN + crc_len
+                if len(buf) < total:
+                    return None
+                if not self._check_crc(total):
+                    self._resync()
+                    return False
+                mode = buf[2]
+                if mode not in UART_FLOW_MODES:
+                    self._resync()
+                    return False
+                kind = (
+                    "uart_flow_request"
+                    if type_ == TYPE_UART_FLOW
+                    else "uart_flow"
+                )
+                return self._fixed(
+                    kind,
+                    total,
+                    {
+                        "mode": mode,
+                        "mode_name": uart_flow_mode_name(mode),
                     },
                 )
 
@@ -1245,6 +1399,36 @@ class JuxiCanfd:
         if rec["type"] == "error":
             raise ProtocolError(
                 f"设备信息查询失败: {rec['name']} (code {rec['code']})"
+            )
+        return rec
+
+    def query_uart_stats(self,
+                         timeout: Optional[float] = None) -> Dict[str, Any]:
+        """0x0B / 0x8B：UART 波特率、丢字节、错误、环形缓冲、流控能力。"""
+        self.ser.write(encode_uart_stats_request(self.proto))
+        rec = self.wait_for(
+            lambda r: r["type"] in ("uart_stats", "error"), timeout
+        )
+        if rec is None:
+            raise ProtocolError("UART 统计查询超时（未收到 0x8B 响应）")
+        if rec["type"] == "error":
+            raise ProtocolError(
+                f"UART 统计查询失败: {rec['name']} (code {rec['code']})"
+            )
+        return rec
+
+    def set_uart_flow(self, mode: int,
+                      timeout: Optional[float] = None) -> Dict[str, Any]:
+        """0x0C / 0x8C：设置 UART 流控（0=关闭，1=XON/XOFF）。"""
+        self.ser.write(encode_uart_flow_request(mode, self.proto))
+        rec = self.wait_for(
+            lambda r: r["type"] in ("uart_flow", "error"), timeout
+        )
+        if rec is None:
+            raise ProtocolError("UART 流控配置超时（未收到 0x8C 响应）")
+        if rec["type"] == "error":
+            raise ProtocolError(
+                f"UART 流控配置失败: {rec['name']} (code {rec['code']})"
             )
         return rec
 
@@ -2357,6 +2541,27 @@ def format_record(record: Dict[str, Any], show_hex: bool = False,
             f"uptime_ms={record['uptime_ms']}{suffix}"
         )
 
+    if kind == "uart_stats_query":
+        return f"UART-STATS-QUERY{suffix}"
+
+    if kind == "uart_flow_request":
+        return f"UART-FLOW-REQ mode={record['mode_name']}{suffix}"
+
+    if kind == "uart_flow":
+        return f"UART-FLOW mode={record['mode_name']}{suffix}"
+
+    if kind == "uart_stats":
+        return (
+            f"UART-STATS baud={record['baud']} "
+            f"rx_drop={record['rx_drop']} tx_drop={record['tx_drop']} "
+            f"errors={record['uart_errors']} "
+            f"bridge_defer={record['bridge_defer']} "
+            f"bridge_drop={record['bridge_drop']} "
+            f"rx_avail={record['rx_available']}/{record['rx_ring_size']} "
+            f"tx_free={record['tx_free']}/{record['tx_ring_size']} "
+            f"flow={record['flow_control']}{suffix}"
+        )
+
     return f"UNKNOWN {record}{suffix}"
 
 
@@ -2519,6 +2724,46 @@ def record_to_json(record: Dict[str, Any],
 
     if kind == "device_info_query":
         return [{"type": "device_info_query"}]
+
+    if kind == "uart_stats":
+        return [
+            {
+                "type": "uart_stats",
+                "baud": record["baud"],
+                "rx_drop": record["rx_drop"],
+                "tx_drop": record["tx_drop"],
+                "uart_errors": record["uart_errors"],
+                "bridge_defer": record["bridge_defer"],
+                "bridge_drop": record["bridge_drop"],
+                "rx_available": record["rx_available"],
+                "tx_free": record["tx_free"],
+                "rx_ring_size": record["rx_ring_size"],
+                "tx_ring_size": record["tx_ring_size"],
+                "flow_control": record["flow_control"],
+                "flow_flags": record["flow_flags"],
+            }
+        ]
+
+    if kind == "uart_stats_query":
+        return [{"type": "uart_stats_query"}]
+
+    if kind == "uart_flow":
+        return [
+            {
+                "type": "uart_flow",
+                "mode": record["mode"],
+                "mode_name": record["mode_name"],
+            }
+        ]
+
+    if kind == "uart_flow_request":
+        return [
+            {
+                "type": "uart_flow_request",
+                "mode": record["mode"],
+                "mode_name": record["mode_name"],
+            }
+        ]
 
     if kind == "enter":
         return [{"type": "enter", "proto": record.get("proto", 0)}]
@@ -2745,6 +2990,19 @@ class LoopbackDevice:
             "stack_usbrx": 280,
             "uptime_ms": 1000,
         }
+        self.uart_stats = {
+            "baud": 115200,
+            "rx_drop": 0,
+            "tx_drop": 0,
+            "uart_errors": 0,
+            "bridge_defer": 0,
+            "bridge_drop": 0,
+            "rx_available": 0,
+            "tx_free": 256,
+            "rx_ring_size": 256,
+            "tx_ring_size": 256,
+            "flow_control": 0,
+        }
         self.error_acks = 0
 
     def emit_rx(self, frame: Frame) -> bytes:
@@ -2871,6 +3129,20 @@ class LoopbackDevice:
                     info["heap_min"], info["stack_canrx"],
                     info["stack_usbrx"], info["uptime_ms"], self.proto,
                 )
+            elif kind == "uart_stats_query":
+                stats = self.uart_stats
+                out += encode_uart_stats(
+                    stats["baud"], stats["rx_drop"], stats["tx_drop"],
+                    stats["uart_errors"], stats["bridge_defer"],
+                    stats["bridge_drop"], stats["rx_available"],
+                    stats["tx_free"], stats["rx_ring_size"],
+                    stats["tx_ring_size"], stats["flow_control"], self.proto,
+                )
+            elif kind == "uart_flow_request":
+                self.uart_stats["flow_control"] = (
+                    0x02 if rec["mode"] == 1 else 0
+                )
+                out += encode_uart_flow_response(rec["mode"], self.proto)
             elif kind == "error_ack":
                 self.error_acks += 1
             elif kind == "error":
@@ -3552,6 +3824,83 @@ def self_test() -> int:
           "reset cause primary priority")
     check(reset_cause_names(0) == ["unknown"], "reset cause zero mask")
 
+    # UART 透传统计 0x0B / 0x8B：查询、固定 38 字节响应、流控位与展示
+    req = encode_uart_stats_request(PROTO_V2)
+    recs = StreamDecoder(PROTO_V2).feed(req)
+    check(recs and recs[0]["type"] == "uart_stats_query",
+          "uart stats query decoded")
+    uart_rec = StreamDecoder(PROTO_V2).feed(
+        encode_uart_stats(921600, 12, 3, 1, 4, 5, 40, 128, 256, 256, 0,
+                          PROTO_V2)
+    )[0]
+    check(uart_rec["type"] == "uart_stats"
+          and uart_rec["baud"] == 921600
+          and uart_rec["rx_drop"] == 12
+          and uart_rec["bridge_defer"] == 4
+          and uart_rec["rx_available"] == 40
+          and uart_rec["flow_control"] == "none",
+          f"uart stats decoded, got {uart_rec!r}")
+    check("UART-STATS" in format_record(uart_rec)
+          and "rx_drop=12" in format_record(uart_rec)
+          and "flow=none" in format_record(uart_rec),
+          f"uart stats display, got {format_record(uart_rec)!r}")
+    uart_json = record_to_json(uart_rec)[0]
+    check(uart_json["type"] == "uart_stats"
+          and uart_json["tx_drop"] == 3
+          and uart_json["flow_control"] == "none",
+          f"uart stats json, got {uart_json!r}")
+    hw_rec = StreamDecoder(PROTO_V2).feed(
+        encode_uart_stats(115200, 0, 0, 0, 0, 0, 0, 256, flow_control=0x03,
+                          proto=PROTO_V2)
+    )[0]
+    check(hw_rec["flow_control"] == "rts_cts+xon_xoff"
+          and hw_rec["flow_flags"] == 3,
+          "uart stats flow bits")
+    check(uart_flow_names(0) == ["none"], "uart flow zero is none")
+    bad_uart = bytearray(
+        encode_uart_stats(115200, 0, 0, 0, 0, 0, 0, 256, proto=PROTO_V1)
+    )
+    bad_uart[34] = UART_FLOW_RESERVED
+    dec = StreamDecoder(PROTO_V1)
+    check(dec.feed(bytes(bad_uart)) == [],
+          "uart stats reserved flow bits rejected")
+    bad_uart = bytearray(
+        encode_uart_stats(115200, 0, 0, 0, 0, 0, 0, 256, proto=PROTO_V1)
+    )
+    bad_uart[35] = 1
+    dec = StreamDecoder(PROTO_V1)
+    check(dec.feed(bytes(bad_uart)) == [],
+          "uart stats reserved byte rejected")
+
+    # UART 流控配置 0x0C / 0x8C：编码、解码、展示与非法 mode
+    for proto in (PROTO_V1, PROTO_V2):
+        req = encode_uart_flow_request(1, proto)
+        recs = StreamDecoder(proto).feed(req)
+        check(recs and recs[0]["type"] == "uart_flow_request"
+              and recs[0]["mode"] == 1
+              and recs[0]["mode_name"] == "xon_xoff",
+              f"v{proto} uart flow request decoded")
+        resp = encode_uart_flow_response(1, proto)
+        rec = StreamDecoder(proto).feed(resp)[0]
+        check(rec["type"] == "uart_flow" and rec["mode"] == 1
+              and rec["mode_name"] == "xon_xoff",
+              f"v{proto} uart flow response decoded")
+        check("UART-FLOW mode=xon_xoff" in format_record(rec),
+              f"v{proto} uart flow display")
+        check(record_to_json(rec)[0]["mode"] == 1,
+              f"v{proto} uart flow json")
+        zero = encode_uart_flow_request(0, proto)
+        check(StreamDecoder(proto).feed(zero)[0]["mode_name"] == "none",
+              f"v{proto} uart flow none mode")
+    try:
+        encode_uart_flow_request(2, PROTO_V2)
+        check(False, "uart flow invalid mode raises")
+    except ValueError:
+        check(True, "uart flow invalid mode raises")
+    bad_flow = bytes((MAGIC, TYPE_UART_FLOW, 2))
+    check(StreamDecoder(PROTO_V1).feed(bad_flow) == [],
+          "uart flow invalid mode rejected")
+
     # 触发 ID 解析
     check(parse_trigger_spec("123") == (0x123, 0x7FF),
           "trigger spec std default mask")
@@ -3613,6 +3962,25 @@ def self_test() -> int:
               and info["reset_cause_primary"] == "iwdg"
               and info["stack_canrx"] == 300,
               f"v{proto} loopback device info")
+
+        uart_stats = link.query_uart_stats()
+        check(uart_stats["baud"] == 115200
+              and uart_stats["rx_drop"] == 0
+              and uart_stats["tx_free"] == 256
+              and uart_stats["rx_ring_size"] == 256
+              and uart_stats["flow_control"] == "none",
+              f"v{proto} loopback uart stats")
+
+        flow = link.set_uart_flow(1)
+        check(flow["type"] == "uart_flow" and flow["mode"] == 1
+              and flow["mode_name"] == "xon_xoff",
+              f"v{proto} loopback uart flow set")
+        flow_stats = link.query_uart_stats()
+        check(flow_stats["flow_control"] == "xon_xoff"
+              and flow_stats["flow_flags"] == 0x02,
+              f"v{proto} loopback uart flow reflected in stats")
+        check(link.set_uart_flow(0)["mode_name"] == "none",
+              f"v{proto} loopback uart flow cleared")
 
         link.exit()
         check(device.bulk is False, f"v{proto} loopback exited bulk")
@@ -3766,6 +4134,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="查询并打印 0x88 总线错误统计（TEC/REC/错误分类）")
     parser.add_argument("--device-info", action="store_true",
                         help="查询 0x8A 设备信息（复位原因/IWDG/版本/heap/栈/uptime）")
+    parser.add_argument("--uart-stats", action="store_true",
+                        help="查询 0x8B UART 透传统计（波特率/丢字节/错误/环形缓冲/流控）")
+    parser.add_argument("--uart-flow", choices=("none", "xonxoff"),
+                        help="设置 0x0C UART 流控：none=关闭，xonxoff=软件流控")
     parser.add_argument("--timesync", action="store_true",
                         help="运行 3 次 0x09/0x89 时间同步，打印最小 RTT 的偏移")
     parser.add_argument("--listen", type=float, default=0.0, metavar="SECONDS",
@@ -4144,6 +4516,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.device_info:
             out.emit(link.query_device_info())
+
+        if args.uart_flow is not None:
+            out.emit(link.set_uart_flow(1 if args.uart_flow == "xonxoff" else 0))
+
+        if args.uart_stats:
+            out.emit(link.query_uart_stats())
 
         if args.timesync:
             samples = []

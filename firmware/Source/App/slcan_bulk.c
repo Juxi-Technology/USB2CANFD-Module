@@ -13,7 +13,7 @@ typedef enum
     BULK_ST_WAIT_MAGIC = 0,
     BULK_ST_TYPE,
     BULK_ST_COUNT,
-    BULK_ST_FIXED,     // 0x05 / 0x06 的固定负载
+    BULK_ST_FIXED,     // 0x05 / 0x06 / 0x0C 的固定负载
     BULK_ST_ENTER_VER, // v2 进入记录：version 字节
     BULK_ST_ENTER_FLAGS,
     BULK_ST_REC_HDR,
@@ -277,6 +277,21 @@ slcan_bulk_event_t slcan_bulk_feed(uint8_t b)
             if (!bulk_append(b))
                 return bulk_fail(SLCAN_BIN_ERRC_CAPACITY, b);
             return bulk_begin_crc(SLCAN_BULK_EVT_RECORD_READY);
+        }
+        if (b == SLCAN_BIN_TYPE_UART_STATS_QUERY)
+        {
+            if (!bulk_append(b))
+                return bulk_fail(SLCAN_BIN_ERRC_CAPACITY, b);
+            return bulk_begin_crc(SLCAN_BULK_EVT_RECORD_READY);
+        }
+        if (b == SLCAN_BIN_TYPE_UART_FLOW)
+        {
+            if (!bulk_append(b))
+                return bulk_fail(SLCAN_BIN_ERRC_CAPACITY, b);
+            bulk_type = b;
+            bulk_fixed_left = 1U; // mode
+            bulk_state = BULK_ST_FIXED;
+            return SLCAN_BULK_EVT_NONE;
         }
         if (b == SLCAN_BIN_TYPE_TIMESYNC)
         {

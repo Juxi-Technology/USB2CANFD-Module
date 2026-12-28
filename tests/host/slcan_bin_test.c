@@ -1523,6 +1523,213 @@ static void test_device_info(void)
           "init failure event code is 14");
 }
 
+static void test_uart_stats(void)
+{
+    static const uint8_t protos[2] = {SLCAN_BIN_PROTO_V1, SLCAN_BIN_PROTO_V2};
+    slcan_bin_uart_stats_t stats;
+    slcan_bin_uart_stats_t out;
+    uint8_t buf[48];
+    uint8_t guard[48];
+
+    printf("case: UART stats record (0x0B / 0x8B)\n");
+
+    memset(&stats, 0, sizeof(stats));
+    stats.baud = 921600U;
+    stats.rx_drop = 123U;
+    stats.tx_drop = 4U;
+    stats.uart_errors = 2U;
+    stats.bridge_defer = 5U;
+    stats.bridge_drop = 6U;
+    stats.rx_available = 37U;
+    stats.tx_free = 128U;
+    stats.rx_ring_size = 256U;
+    stats.tx_ring_size = 256U;
+    stats.flow_control = 0U;
+
+    for (unsigned p = 0; p < 2U; p++)
+    {
+        uint8_t proto = protos[p];
+        size_t crc = (proto == SLCAN_BIN_PROTO_V2) ? SLCAN_BIN_CRC_LEN : 0U;
+        int32_t len;
+
+        len = slcan_bin_encode_uart_stats_request(buf, sizeof(buf), proto);
+        check_i32(len, (int32_t)(2U + crc), "uart stats request length");
+        check(buf[1] == SLCAN_BIN_TYPE_UART_STATS_QUERY,
+              "uart stats request type");
+        check_i32(slcan_bin_decode_uart_stats_request(buf, (size_t)len, proto),
+                  SLCAN_BIN_OK, "uart stats request decode");
+        check_i32(slcan_bin_decode_stats_request(buf, (size_t)len, proto),
+                  SLCAN_BIN_ERR_TYPE, "uart stats request is not 0x03");
+
+        len = slcan_bin_encode_uart_stats(buf, sizeof(buf), &stats, proto);
+        check_i32(len, (int32_t)(SLCAN_BIN_UART_STATS_WIRE_LEN + crc),
+                  "uart stats response length");
+        check(buf[1] == SLCAN_BIN_TYPE_UART_STATS_RESPONSE,
+              "uart stats response type");
+        check(buf[34] == 0U && buf[35] == 0U && buf[36] == 0U &&
+                  buf[37] == 0U,
+              "uart stats reserved zero");
+
+        memset(&out, 0xA5, sizeof(out));
+        check_i32(slcan_bin_decode_uart_stats(buf, (size_t)len, &out, proto),
+                  SLCAN_BIN_OK, "uart stats decode");
+        check(out.baud == stats.baud && out.rx_drop == stats.rx_drop &&
+                  out.tx_drop == stats.tx_drop &&
+                  out.uart_errors == stats.uart_errors &&
+                  out.bridge_defer == stats.bridge_defer &&
+                  out.bridge_drop == stats.bridge_drop &&
+                  out.rx_available == stats.rx_available &&
+                  out.tx_free == stats.tx_free &&
+                  out.rx_ring_size == stats.rx_ring_size &&
+                  out.tx_ring_size == stats.tx_ring_size &&
+                  out.flow_control == stats.flow_control,
+              "uart stats round-trip");
+
+        check_i32(slcan_bin_decode_uart_stats(buf, (size_t)len - 1U, &out,
+                                               proto),
+                  SLCAN_BIN_ERR_TRUNCATED, "uart stats truncated");
+        check_i32(slcan_bin_decode_uart_stats(buf, (size_t)len + 1U, &out,
+                                               proto),
+                  SLCAN_BIN_ERR_TRAILING, "uart stats trailing");
+
+        memset(guard, 0xA5, sizeof(guard));
+        check_i32(slcan_bin_encode_uart_stats(
+                      guard, SLCAN_BIN_UART_STATS_WIRE_LEN + crc - 1U, &stats,
+                      proto),
+                  SLCAN_BIN_ERR_CAPACITY, "uart stats short buffer");
+
+        /* 合法 flow 位可通过，保留位或非 0 reserved 拒绝 */
+        stats.flow_control = SLCAN_BIN_UART_FLOW_HW | SLCAN_BIN_UART_FLOW_SW;
+        len = slcan_bin_encode_uart_stats(buf, sizeof(buf), &stats, proto);
+        check_i32(slcan_bin_decode_uart_stats(buf, (size_t)len, &out, proto),
+                  SLCAN_BIN_OK, "uart stats flow bits accepted");
+        check(out.flow_control ==
+                  (SLCAN_BIN_UART_FLOW_HW | SLCAN_BIN_UART_FLOW_SW),
+              "uart stats flow bits round-trip");
+
+        stats.flow_control = SLCAN_BIN_UART_FLOW_RESERVED;
+        len = slcan_bin_encode_uart_stats(buf, sizeof(buf), &stats, proto);
+        check_i32(slcan_bin_decode_uart_stats(buf, (size_t)len, &out, proto),
+                  SLCAN_BIN_ERR_FLAGS, "uart stats rejects reserved flow bit");
+        stats.flow_control = 0U;
+
+        len = slcan_bin_encode_uart_stats(buf, sizeof(buf), &stats, proto);
+        buf[35] = 1U;
+        /* v2 修改字节会使 CRC 先失败；v1 直接命中 reserved 校验 */
+        check_i32(slcan_bin_decode_uart_stats(buf, (size_t)len, &out, proto),
+                  (proto == SLCAN_BIN_PROTO_V2) ? SLCAN_BIN_ERR_CRC
+                                                : SLCAN_BIN_ERR_FLAGS,
+                  "uart stats reserved byte rejected");
+
+        if (proto == SLCAN_BIN_PROTO_V2)
+        {
+            len = slcan_bin_encode_uart_stats(buf, sizeof(buf), &stats, proto);
+            buf[10] ^= 0x01U;
+            check_i32(slcan_bin_decode_uart_stats(buf, (size_t)len, &out,
+                                                   proto),
+                      SLCAN_BIN_ERR_CRC, "uart stats CRC corruption");
+        }
+    }
+}
+
+static void test_uart_flow(void)
+{
+    static const uint8_t protos[2] = {SLCAN_BIN_PROTO_V1, SLCAN_BIN_PROTO_V2};
+    static const uint8_t modes[2] = {
+        SLCAN_BIN_UART_FLOW_MODE_NONE,
+        SLCAN_BIN_UART_FLOW_MODE_XON_XOFF,
+    };
+    uint8_t buf[16];
+    uint8_t out_mode = 0xFFU;
+
+    printf("case: UART flow control record (0x0C / 0x8C)\n");
+
+    for (unsigned p = 0; p < 2U; p++)
+    {
+        uint8_t proto = protos[p];
+        size_t crc = (proto == SLCAN_BIN_PROTO_V2) ? SLCAN_BIN_CRC_LEN : 0U;
+        int32_t len;
+
+        for (unsigned m = 0; m < 2U; m++)
+        {
+            uint8_t mode = modes[m];
+
+            len = slcan_bin_encode_uart_flow_request(buf, sizeof(buf), mode,
+                                                     proto);
+            check_i32(len, (int32_t)(SLCAN_BIN_UART_FLOW_WIRE_LEN + crc),
+                      "uart flow request length");
+            check(buf[0] == SLCAN_BIN_MAGIC &&
+                      buf[1] == SLCAN_BIN_TYPE_UART_FLOW && buf[2] == mode,
+                  "uart flow request bytes");
+            check_i32(slcan_bin_decode_uart_flow_request(
+                          buf, (size_t)len, &out_mode, proto),
+                      SLCAN_BIN_OK, "uart flow request decode");
+            check(out_mode == mode, "uart flow request mode round-trip");
+            check_i32(slcan_bin_decode_uart_flow_response(
+                          buf, (size_t)len, &out_mode, proto),
+                      SLCAN_BIN_ERR_TYPE,
+                      "uart flow request is not response");
+
+            len = slcan_bin_encode_uart_flow_response(buf, sizeof(buf), mode,
+                                                      proto);
+            check_i32(len, (int32_t)(SLCAN_BIN_UART_FLOW_WIRE_LEN + crc),
+                      "uart flow response length");
+            check(buf[1] == SLCAN_BIN_TYPE_UART_FLOW_RESPONSE &&
+                      buf[2] == mode,
+                  "uart flow response bytes");
+            out_mode = 0xFFU;
+            check_i32(slcan_bin_decode_uart_flow_response(
+                          buf, (size_t)len, &out_mode, proto),
+                      SLCAN_BIN_OK, "uart flow response decode");
+            check(out_mode == mode, "uart flow response mode round-trip");
+            check_i32(slcan_bin_decode_uart_flow_request(
+                          buf, (size_t)len, &out_mode, proto),
+                      SLCAN_BIN_ERR_TYPE,
+                      "uart flow response is not request");
+
+            check_i32(slcan_bin_decode_uart_flow_request(
+                          buf, (size_t)len - 1U, &out_mode, proto),
+                      SLCAN_BIN_ERR_TRUNCATED, "uart flow truncated");
+            check_i32(slcan_bin_decode_uart_flow_request(
+                          buf, (size_t)len + 1U, &out_mode, proto),
+                      SLCAN_BIN_ERR_TRAILING, "uart flow trailing");
+
+            if (proto == SLCAN_BIN_PROTO_V2)
+            {
+                len = slcan_bin_encode_uart_flow_request(buf, sizeof(buf),
+                                                         mode, proto);
+                buf[2] ^= 0x01U;
+                check_i32(slcan_bin_decode_uart_flow_request(
+                              buf, (size_t)len, &out_mode, proto),
+                          SLCAN_BIN_ERR_CRC, "uart flow CRC corruption");
+            }
+        }
+
+        check_i32(slcan_bin_encode_uart_flow_request(
+                      buf, sizeof(buf), SLCAN_BIN_UART_FLOW_MODE_XON_XOFF + 1U,
+                      proto),
+                  SLCAN_BIN_ERR_FLAGS, "uart flow invalid mode encode");
+        check_i32(slcan_bin_encode_uart_flow_request(
+                      buf, SLCAN_BIN_UART_FLOW_WIRE_LEN + crc - 1U,
+                      SLCAN_BIN_UART_FLOW_MODE_NONE, proto),
+                  SLCAN_BIN_ERR_CAPACITY, "uart flow short buffer");
+        check_i32(slcan_bin_encode_uart_flow_request(
+                      NULL, sizeof(buf), SLCAN_BIN_UART_FLOW_MODE_NONE, proto),
+                  SLCAN_BIN_ERR_ARG, "uart flow NULL buffer");
+    }
+
+    /* v1 解码拒绝未知 mode（先校验类型/CRC，再校验 mode）。 */
+    buf[0] = SLCAN_BIN_MAGIC;
+    buf[1] = SLCAN_BIN_TYPE_UART_FLOW;
+    buf[2] = 2U;
+    check_i32(slcan_bin_decode_uart_flow_request(buf, 3U, &out_mode,
+                                                  SLCAN_BIN_PROTO_V1),
+              SLCAN_BIN_ERR_FLAGS, "uart flow rejects unknown mode");
+    check_i32(slcan_bin_decode_uart_flow_request(buf, 3U, NULL,
+                                                  SLCAN_BIN_PROTO_V1),
+              SLCAN_BIN_ERR_ARG, "uart flow NULL mode output");
+}
+
 static void test_error_code_mapping(void)
 {
     printf("case: negative error code -> u8 mapping\n");
@@ -1774,6 +1981,8 @@ int main(void)
     test_filter();
     test_phase4_records();
     test_device_info();
+    test_uart_stats();
+    test_uart_flow();
     test_error_code_mapping();
     test_timestamp_extend();
     test_fuzz_decode();

@@ -4,14 +4,17 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-> **In development**: the firmware is at Phase 30, and the host tests plus the
-> product/compat/IWDG=0 ARM builds pass. The product build has completed a
-> two-board hardware bring-up (SLCAN, binary bulk mode, throughput, USB-UART
-> passthrough, and error states have been measured). **The compat/IWDG=0
-> runtime, fault-injection HIL items, and long soaks are still open; not ready
-> for production or shipment.** The schematic is complete; the schematic PDF,
-> 3D board PDF, and Apache-2.0 hardware license are tracked in `hardware/`,
-> while editable EDA sources are not yet tracked.
+> **In development**: the firmware is at Phase 31, and the host tests plus the
+> product/compat/IWDG=0 ARM builds pass. Hardware HIL on two boards covers
+> SLCAN, binary bulk mode, throughput, USB-UART passthrough and optional
+> XON/XOFF flow control, UART statistics (`0x0B/0x8B`, `0x0C/0x8C`), CAN
+> fault injection, and runtime checks of the compat and IWDG=0 builds; the
+> Candlelight 2.5 image was flashed and enumerated. **USB HALT/suspend on
+> hardware, M1 listen-only receive with a third node, short-circuit/power-loss
+> fault injection, and a 72-hour soak are still open; not ready for production
+> or shipment.** The schematic is complete; the schematic PDF, 3D board PDF,
+> and Apache-2.0 hardware license are tracked in `hardware/`, while editable
+> EDA sources are not yet tracked.
 
 USB2CANFD-Module (product name **Juxi USB2CANFD**) is a custom-designed USB-to-CAN-FD module for embedded development, automotive test benches, and industrial field debugging. A single USB Full-Speed interface exposes two CDC-ACM serial ports:
 
@@ -25,8 +28,8 @@ The CAN side uses a CA-IS2062A isolated CAN FD transceiver (integrated isolated 
 - **CAN FD**: classic CAN and CAN FD, up to 1 Mbps nominal and 5 Mbps data phase; 3 hardware TX buffers and 3 RX FIFO0 elements, interrupt-driven.
 - **SLCAN compatible**: ASCII commands (`V/O/C/S/Y/M/H/t/T/r/R/d/D/b/B`, etc.) and `0x80 + cmd` enhanced frames; the stock cangaroo recognizes the explicit compat build.
 - **Binary bulk protocol**: v1/v2 wire format with CRC-16/CCITT-FALSE; bulk TX, RX reports, TX-done, error events, bus statistics, time sync, automatic bitrate detection, and standard/extended filters.
-- **Two CDC ports at once**: SLCAN and USB-UART are independent. `SET_LINE_CODING` on the second port actually changes USART1's baud rate (PRESC+BRR, the divider reaches about 10 baud; 8N1 only; 115200/230400/921600 are hardware-validated, accuracy below about 50 baud is not).
-- **Reliability**: IWDG, reset-cause capture, CPU fault/assert records, reset-loop protection and diagnostic parking, USB session generation, RX/TX backpressure, and UART drop counters.
+- **Two CDC ports at once**: SLCAN and USB-UART are independent. `SET_LINE_CODING` on the second port actually changes USART1's baud rate (PRESC+BRR, the divider reaches about 10 baud; 8N1 only; 115200/230400/921600 are hardware-validated, accuracy below about 50 baud is not). USART1 uses an 8-byte hardware RX FIFO. Optional XON/XOFF flow control (`0x0C/0x8C`, off by default; no RTS/CTS) and UART statistics (`0x0B/0x8B`) are available over the binary bulk protocol.
+- **Reliability**: IWDG, reset-cause capture, CPU fault/assert records, reset-loop protection and diagnostic parking, USB session generation, RX/TX backpressure, and UART drop/error counters exposed through `0x8B`.
 - **Host tools**: `tools/juxi_canfd.py` supports bulk transfers, autobaud, filters, trigger recording, replay, and live/JSON output; two standard-library-only Python examples and a portable C99 ASCII parser.
 
 ## Hardware
@@ -55,7 +58,7 @@ Requires `arm-none-eabi-gcc` (Makefile) or Docker (`firmware/scripts/build_arm.s
 ```bash
 make -C firmware                  # product identity (Juxi); artifacts in firmware/build/firmware.elf/.hex
 make -C firmware compat           # WeAct/cangaroo-compatible identity; artifacts in firmware/build-compat/
-make -C firmware IWDG=0           # disable the IWDG (debugging)
+make -C firmware IWDG=0           # disable the IWDG (debugging); pass BUILD_DIR=build-iwdg0 to keep build/ intact
 firmware/scripts/build_arm.sh     # Docker build when no local toolchain is installed
 ```
 
@@ -63,7 +66,7 @@ The Windows INF template is in [`firmware/USB_DRIVER/`](firmware/USB_DRIVER) and
 
 ### Flash
 
-The firmware has no in-application DFU (`X` always returns BEL). Flash `firmware/build/firmware.hex` over SWD, or hold BOOT0 to enter the ST system bootloader (USB DFU). Check the R11/R12 and R9/R10 assembly before flashing, since it determines how the OUT header is wired.
+The firmware has no in-application DFU (`X` always returns BEL). Flash `firmware/build/firmware.hex` over SWD, or hold BOOT0 to enter the ST system bootloader (USB DFU). With Windows `dfu-util 0.11`, download without `:leave` and power-cycle (unplug/replug USB) afterwards; convert the Candlelight `.hex` to a raw binary with `arm-none-eabi-objcopy -I ihex -O binary` before flashing it (details in [`docs/10 §1.4`](docs/10-构建与量产配置.md), Chinese). Check the R11/R12 and R9/R10 assembly before flashing, since it determines how the OUT header is wired.
 
 ### Connect to a host
 
@@ -100,6 +103,7 @@ docs/           protocol, build, production, VID/PID, memory, review, and hardwa
 tools/          binary-protocol host tool and USB identity checker
 examples/       Python / C examples
 tests/host/     host ASan/UBSan logic tests
+tests/hil/      two-board hardware-in-the-loop script (juxi_hil.py)
 hardware/       board schematic PDF and 3D board PDF (Apache-2.0; editable EDA sources not yet tracked)
 ```
 
@@ -107,20 +111,20 @@ hardware/       board schematic PDF and 3D board PDF (Apache-2.0; editable EDA s
 
 | Item | Status |
 |---|---|
-| Firmware | Phase 30; host tests, Python/C self-tests, and three ARM builds pass; product build brought up on two hardware boards |
+| Firmware | Phase 31; host tests, Python/C self-tests, and ARM builds pass; product, compat, and IWDG=0 variants runtime-checked on two hardware boards; HIL script in `tests/hil/` |
 | Hardware | Schematic complete (2026-11-13); schematic PDF, 3D board PDF, and Apache-2.0 license tracked; editable EDA sources not tracked |
 | Host tools | Available (Python standard library / C99) |
 | Production | Not ready: placeholder VID/PID, unsigned INF, SLA0044 pending legal review |
 
-- **Validated on hardware (product build, two boards)**: dual CDC enumeration (`1209:0001`, two COM ports); all SLCAN ASCII commands and modes (S0–S7 / Y2–Y5 / custom S and Y, 64-byte FD frames, remote frames, H1 enhanced mode, f/F filters, slow input and line timeout, C→O); all `juxi_canfd.py` binary bulk features (bulk TX/RX, autobaud, filters, trigger recording, CSV/ASC record and replay, time sync, JSON/live output, examples); throughput (1000 × 64-byte FD+BRS frames at 1 Mbps/5 Mbps, about 3,500 frames/s end-to-end, zero drops); USB-UART passthrough (byte-exact both directions, 115200/230400/921600, concurrent with SLCAN and CAN); error events and error-passive reporting; 5-minute mixed-frame soak (4204/4204).
-- **Not yet validated**: compat and IWDG=0 builds pass compilation and CI-equivalent checks (brand strings / objdump) but have not been flashed; M1 listen-only receive needs a third node; bus-off, short-circuit, and power-loss fault injection plus a 72-hour soak have not been run; low-baud accuracy and USB HALT/suspend are untested. Do not treat this as production-ready.
+- **Validated on hardware (two boards, 2026-12-28)**: dual CDC enumeration (`1209:0001`, two COM ports); all SLCAN ASCII commands and modes (S0–S7 / Y2–Y5 / custom S and Y, 64-byte FD frames, remote frames, H1 enhanced mode, f/F filters, slow input and line timeout, C→O); all `juxi_canfd.py` binary bulk features (bulk TX/RX, autobaud, filters, trigger recording, CSV/ASC record and replay, time sync, JSON/live output, examples, `0x0B/0x8B` UART stats, `0x0C/0x8C` flow config); throughput (1000 × 64-byte FD+BRS frames at 1 Mbps/5 Mbps, about 3,500 frames/s end-to-end, zero drops); USB-UART passthrough (byte-exact both directions, 115200/230400/921600, 921600 sustained 64 KiB each way with zero UART errors, full-duplex and concurrent CAN traffic); optional XON/XOFF flow control (64 KiB backpressured transfer intact, zero drops/errors, `0x11/0x13` pass as data when disabled); CAN error events, error-passive reporting, and fault injection (listen-only no-ACK → TEC 128 error-passive, 500k/250k mismatch → bus-off and auto-recovery, corrupt bulk records return `0x84` without reboot); compat (`0483:5740`, `WeAct Studio V1.0.0.0`, `B2` serial prefix) and IWDG=0 builds (`0x8A iwdg_enabled=false`) runtime-checked; Candlelight 2.5 raw binary flashed and enumerated as `1d50:606f` with CAN FD and DFU runtime interfaces; 5-minute mixed-frame soak (4204/4204).
+- **Not yet validated**: USB SET_FEATURE/CLEAR_FEATURE(ENDPOINT_HALT) and suspend/resume on real hardware (host class/core regressions pass; needs a Linux host or USB analyzer); M1 listen-only receive with a third node; short-circuit and power-loss fault injection; a 72-hour soak; low-baud accuracy; Candlelight `gs_usb` CAN data path (enumeration only on Windows, no SocketCAN). Do not treat this as production-ready.
 - **Measured throughput**: binary bulk replay of 1000 × 64-byte FD+BRS frames (1 Mbps/5 Mbps) ran at about 3,500 frames/s end-to-end (about 225 kB/s payload) with all 1000 frames accounted on both devices and zero drops. The USB FS estimate for 64-byte frames is about 7,000 frames/s; more than 10k frames/s needs USB HS.
-- **No UART flow control**: when the host stops reading, the 256-byte RX ring overflows and bytes are dropped (counted internally, not exposed to the host protocol); at high baud rates, USB interrupt latency can cause ORE.
+- **UART flow control is optional software XON/XOFF**: off by default; `0x0C/0x8C` enables XON/XOFF (`0x13` sent when the 256-byte RX ring has ≤128 bytes free, `0x11` when ≥64 bytes free; incoming `0x13` pauses TX, `0x11` resumes). No RTS/CTS. When enabled, `0x11/0x13` are consumed by flow control and are not passed as data. With flow disabled or an external device that ignores XON/XOFF, a host that stops reading still overflows the 256-byte RX ring; drops are exposed via `0x8B`.
 - **Placeholder identity**: product uses pid.codes `0x1209:0x0001` (reserved range, not for production); compat uses ST's `0x0483:0x5740` and is for compatibility testing only.
 
 ## Roadmap
 
-1. Finish the remaining HIL items (compat/IWDG=0 runtime, M1 receive with a third node, bus-off/power-loss fault injection) and a 72-hour soak, following [`tests/README §10`](tests/README.md).
+1. Finish the remaining HIL items (USB HALT/suspend on a Linux host, M1 receive with a third node, short-circuit/power-loss fault injection) and a 72-hour soak, following [`tests/README §10`](tests/README.md).
 2. Publish editable hardware design sources and BOM (the schematic PDF and 3D board PDF are already tracked).
 3. Obtain a real VID/PID, update and sign the Windows INF, and complete the SLA0044/GPL-3.0 legal review.
 4. High-throughput testing; evaluate whether a USB HS design is needed.
@@ -144,7 +148,7 @@ Most design documents are currently written in Chinese.
 | [`docs/12`](docs/12-内存占用优化.md) | Memory/stack audit |
 | [`docs/13`](docs/13-全盘评估-Phase14.md) | Phase 14 assessment |
 | [`docs/15`](docs/15-硬件资料-参数接线与协议速查.md) | Hardware reference: parameters, pinouts, wiring, and protocol quick reference |
-| [`tests/README.md`](tests/README.md) | Host tests and HIL checklist |
+| [`tests/README.md`](tests/README.md) | Host tests, HIL checklist, and `tests/hil/juxi_hil.py` usage |
 
 ## License
 
@@ -152,4 +156,4 @@ This project is based on WeAct Studio's `WeActStudio.USB2CANFDV2.SLCAN_Firmware`
 
 ---
 
-**Not a production product**: this repository contains firmware and hardware design material under development. The product build has passed an initial hardware bring-up, but the remaining HIL items and long soaks are not complete. Do not use it in safety-critical or production systems.
+**Not a production product**: this repository contains firmware and hardware design material under development. The product build has passed two-board hardware HIL including UART flow control, statistics, CAN fault injection, and compat/IWDG=0 runtime checks, but the remaining HIL items and long soaks are not complete. Do not use it in safety-critical or production systems.

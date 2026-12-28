@@ -28,6 +28,8 @@
 #include "slcan_bulk.h"
 #include "can.h"
 #include "device_info.h"
+#include "uart_bridge.h"
+#include "uart.h"
 #include "error.h"
 #include "system.h"
 #include "config.h"
@@ -180,6 +182,13 @@ static uint8_t bulk_timesync_buf[SLCAN_BIN_TIMESYNC_RESPONSE_WIRE_LEN +
 static slcan_bin_device_info_t bulk_device_info;
 static uint8_t bulk_device_info_buf[SLCAN_BIN_DEVICE_INFO_WIRE_LEN +
                                     SLCAN_BIN_CRC_LEN];
+/* 0x8B UART 透传统计：同理由 usbrxTask 独占。 */
+static slcan_bin_uart_stats_t bulk_uart_stats;
+static uint8_t bulk_uart_stats_buf[SLCAN_BIN_UART_STATS_WIRE_LEN +
+                                   SLCAN_BIN_CRC_LEN];
+/* 0x8C UART 流控配置响应：同样由 usbrxTask 独占。 */
+static uint8_t bulk_uart_flow_buf[SLCAN_BIN_UART_FLOW_WIRE_LEN +
+                                  SLCAN_BIN_CRC_LEN];
 /* 进入批量模式时补报的 0x07 event=14（INIT_FAILURE）。 */
 static uint8_t bulk_init_error_buf[SLCAN_BIN_ERR_EVENT_WIRE_LEN +
                                    SLCAN_BIN_CRC_LEN];
@@ -1352,6 +1361,62 @@ static void bulk_handle_device_info(void)
                         USB_TX_REASON_BULK_RESP);
 }
 
+static void bulk_handle_uart_stats(void)
+{
+    const uint8_t *record = slcan_bulk_record_ptr();
+    size_t record_len = slcan_bulk_record_length();
+    int32_t rc;
+    int32_t len;
+
+    rc = slcan_bin_decode_uart_stats_request(record, record_len, bulk_proto);
+    if (rc < 0)
+    {
+        bulk_send_error(slcan_bin_error_code(rc));
+        return;
+    }
+
+    uart_bridge_fill_stats(&bulk_uart_stats);
+    len = slcan_bin_encode_uart_stats(bulk_uart_stats_buf,
+                                      sizeof(bulk_uart_stats_buf),
+                                      &bulk_uart_stats, bulk_proto);
+    if (len > 0)
+        cdc_transmit_ex(bulk_uart_stats_buf, (uint16_t)len,
+                        USB_TX_REASON_STATS);
+}
+
+static void bulk_handle_uart_flow(void)
+{
+    const uint8_t *record = slcan_bulk_record_ptr();
+    size_t record_len = slcan_bulk_record_length();
+    uint8_t mode = 0U;
+    int32_t rc;
+    int32_t len;
+
+    rc = slcan_bin_decode_uart_flow_request(record, record_len, &mode,
+                                            bulk_proto);
+    if (rc < 0)
+    {
+        bulk_send_error(slcan_bin_error_code(rc));
+        return;
+    }
+
+    rc = uart_set_flow_control(
+        (mode == SLCAN_BIN_UART_FLOW_MODE_XON_XOFF) ? UART_FLOW_XON_XOFF
+                                                    : UART_FLOW_NONE);
+    if (rc != 0)
+    {
+        bulk_send_error(SLCAN_BIN_ERRC_FLAGS);
+        return;
+    }
+
+    len = slcan_bin_encode_uart_flow_response(bulk_uart_flow_buf,
+                                              sizeof(bulk_uart_flow_buf),
+                                              mode, bulk_proto);
+    if (len > 0)
+        cdc_transmit_ex(bulk_uart_flow_buf, (uint16_t)len,
+                        USB_TX_REASON_BULK_RESP);
+}
+
 /* [Phase 7] 如果启动阶段 can_init()/can_enable() 失败，进入批量模式后
  * 补发一条 0x07 event=14。错误寄存器同时可通过 ASCII 'V' 查看。 */
 static void bulk_send_init_error(void)
@@ -1455,6 +1520,12 @@ static void bulk_handle_event(slcan_bulk_event_t evt)
             break;
         case SLCAN_BIN_TYPE_DEVICE_INFO:
             bulk_handle_device_info();
+            break;
+        case SLCAN_BIN_TYPE_UART_STATS_QUERY:
+            bulk_handle_uart_stats();
+            break;
+        case SLCAN_BIN_TYPE_UART_FLOW:
+            bulk_handle_uart_flow();
             break;
         case SLCAN_BIN_TYPE_ERR_ACK:
             // [Phase 4] 主机可选确认，当前仅消费不回复。

@@ -103,6 +103,23 @@ extern "C"
  *   reset_cause 是 RCC_CSR 复位标志的位掩码（SLCAN_BIN_RESET_CAUSE_*）；
  *   stack_canrx/stack_usbrx 是 osThreadGetStackSpace() 的剩余字节数。
  *
+ * 0x0B UART 透传统计查询（主机 -> 设备）：0x55 0x0B [+crc16]，无负载。
+ * 0x8B UART 透传统计响应（设备 -> 主机）：0x55 0x8B +
+ *   baud u32 + rx_drop u32 + tx_drop u32 + uart_errors u32 +
+ *   bridge_defer u32 + bridge_drop u32 +
+ *   rx_available u16 + tx_free u16 + rx_ring_size u16 + tx_ring_size u16 +
+ *   flow_control u8 + reserved[3] [+crc16]，固定 38/40 字节，见 docs/06 §3.17。
+ *   rx_drop 是 UART->USB 方向 RX 环满时丢弃的字节数；tx_drop 是 USB->UART
+ *   方向的 TX 环丢弃；uart_errors 是 ORE/FE/NE/PE 事件计数；
+ *   bridge_defer/bridge_drop 是 CDC2 IN 忙重试与会话切换丢弃的块数；
+ *   flow_control 位0=RTS/CTS（本板硬件无此引脚，恒 0）、位1=XON/XOFF
+ *   （已通过 0x0C 开启时为 1）；reserved 必须为 0。
+ *
+ * 0x0C UART 流控配置（主机 -> 设备）：0x55 0x0C mode [+crc16]。
+ * 0x8C UART 流控配置响应（设备 -> 主机）：0x55 0x8C mode [+crc16]。
+ *   mode：0=关闭（默认，原始透传），1=XON/XOFF（消费外部 XOFF/XON，
+ *   RX 环满前自动向外部发送 XOFF/XON）；固定 3/5 字节，见 docs/06 §3.18。
+ *
  * flags 位定义：
  *   bit0 EXT   扩展 29 位 ID；0 表示标准 11 位 ID
  *   bit1 FD    CAN FD 帧
@@ -135,6 +152,8 @@ extern "C"
 #define SLCAN_BIN_TYPE_BUS_STATS_QUERY 0x08U
 #define SLCAN_BIN_TYPE_TIMESYNC 0x09U
 #define SLCAN_BIN_TYPE_DEVICE_INFO 0x0AU
+#define SLCAN_BIN_TYPE_UART_STATS_QUERY 0x0BU
+#define SLCAN_BIN_TYPE_UART_FLOW 0x0CU
 #define SLCAN_BIN_TYPE_EXIT 0x7FU
 #define SLCAN_BIN_TYPE_TX_DONE 0x82U
 #define SLCAN_BIN_TYPE_STATS_RESPONSE 0x83U
@@ -145,6 +164,8 @@ extern "C"
 #define SLCAN_BIN_TYPE_BUS_STATS_RESPONSE 0x88U
 #define SLCAN_BIN_TYPE_TIMESYNC_RESPONSE 0x89U
 #define SLCAN_BIN_TYPE_DEVICE_INFO_RESPONSE 0x8AU
+#define SLCAN_BIN_TYPE_UART_STATS_RESPONSE 0x8BU
+#define SLCAN_BIN_TYPE_UART_FLOW_RESPONSE 0x8CU
 
 #define SLCAN_BIN_FLAG_EXT 0x01U
 #define SLCAN_BIN_FLAG_FD 0x02U
@@ -286,6 +307,8 @@ typedef struct
 #define SLCAN_BIN_TIMESYNC_REQUEST_WIRE_LEN 6U
 #define SLCAN_BIN_TIMESYNC_RESPONSE_WIRE_LEN 14U
 #define SLCAN_BIN_DEVICE_INFO_WIRE_LEN 32U
+#define SLCAN_BIN_UART_STATS_WIRE_LEN 38U
+#define SLCAN_BIN_UART_FLOW_WIRE_LEN 3U
 
 typedef struct
 {
@@ -363,6 +386,32 @@ typedef struct
     uint32_t stack_usbrx;   /* usbrxTask 剩余栈字节数 */
     uint32_t uptime_ms;     /* HAL_GetTick() */
 } slcan_bin_device_info_t;
+
+/* 0x8B flow_control 位掩码；硬件 RTS/CTS 在现板上不可用，XON/XOFF 可配置。 */
+#define SLCAN_BIN_UART_FLOW_HW 0x01U /* bit0 = RTS/CTS */
+#define SLCAN_BIN_UART_FLOW_SW 0x02U /* bit1 = XON/XOFF */
+#define SLCAN_BIN_UART_FLOW_RESERVED 0xFCU
+
+/* 0x0C / 0x8C UART 流控模式值。 */
+#define SLCAN_BIN_UART_FLOW_MODE_NONE 0U
+#define SLCAN_BIN_UART_FLOW_MODE_XON_XOFF 1U
+
+/* 0x0B / 0x8B UART 透传统计。字段顺序即线格式顺序。 */
+typedef struct
+{
+    uint32_t baud;          /* 当前 USART1 波特率 */
+    uint32_t rx_drop;       /* RX 环满丢弃字节数（UART->USB，未开启流控时） */
+    uint32_t tx_drop;       /* TX 环满丢弃字节数（USB->UART） */
+    uint32_t uart_errors;   /* ORE/FE/NE/PE 事件计数 */
+    uint32_t bridge_defer;  /* CDC2 IN 忙时延后重试的块数 */
+    uint32_t bridge_drop;   /* USB 会话切换丢弃的待重试块数 */
+    uint16_t rx_available;  /* 当前 RX 环已用字节数 */
+    uint16_t tx_free;       /* 当前 TX 环剩余字节数 */
+    uint16_t rx_ring_size;  /* UART_RX_RING_SIZE */
+    uint16_t tx_ring_size;  /* UART_TX_RING_SIZE */
+    uint8_t flow_control;   /* SLCAN_BIN_UART_FLOW_* 位掩码 */
+    uint8_t reserved[3];    /* 必须为 0 */
+} slcan_bin_uart_stats_t;
 
 /* CRC-16/CCITT-FALSE；data 为 NULL 或 len 为 0 时返回 init 值 0xFFFF。 */
 uint16_t slcan_bin_crc16_ccitt_false(const uint8_t *data, size_t len);
@@ -532,6 +581,31 @@ int32_t slcan_bin_encode_device_info(uint8_t *out, size_t out_cap,
 int32_t slcan_bin_decode_device_info(const uint8_t *in, size_t in_len,
                                      slcan_bin_device_info_t *info,
                                      uint8_t proto);
+
+/* 0x0B UART 透传统计查询：编码长度 2（v1）/ 4（v2）。 */
+int32_t slcan_bin_encode_uart_stats_request(uint8_t *out, size_t out_cap,
+                                             uint8_t proto);
+int32_t slcan_bin_decode_uart_stats_request(const uint8_t *in, size_t in_len,
+                                             uint8_t proto);
+
+/* 0x8B UART 透传统计响应：编码长度 38（v1）/ 40（v2）。 */
+int32_t slcan_bin_encode_uart_stats(uint8_t *out, size_t out_cap,
+                                    const slcan_bin_uart_stats_t *stats,
+                                    uint8_t proto);
+int32_t slcan_bin_decode_uart_stats(const uint8_t *in, size_t in_len,
+                                    slcan_bin_uart_stats_t *stats,
+                                    uint8_t proto);
+
+/* 0x0C / 0x8C UART 流控配置：编码长度 3（v1）/ 5（v2）。
+ * mode 只接受 SLCAN_BIN_UART_FLOW_MODE_NONE / XON_XOFF。 */
+int32_t slcan_bin_encode_uart_flow_request(uint8_t *out, size_t out_cap,
+                                            uint8_t mode, uint8_t proto);
+int32_t slcan_bin_encode_uart_flow_response(uint8_t *out, size_t out_cap,
+                                             uint8_t mode, uint8_t proto);
+int32_t slcan_bin_decode_uart_flow_request(const uint8_t *in, size_t in_len,
+                                            uint8_t *mode, uint8_t proto);
+int32_t slcan_bin_decode_uart_flow_response(const uint8_t *in, size_t in_len,
+                                             uint8_t *mode, uint8_t proto);
 
 /*
  * 复位原因映射（纯逻辑，host 可测）。

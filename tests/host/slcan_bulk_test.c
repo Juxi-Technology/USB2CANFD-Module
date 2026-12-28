@@ -784,6 +784,44 @@ static void test_phase4_records(void)
                       proto),
                   SLCAN_BIN_OK, "device info query decodable");
 
+        /* 0x0B UART 透传统计查询 */
+        slcan_bulk_init();
+        len = slcan_bin_encode_uart_stats_request(record, sizeof(record),
+                                                  proto);
+        check(len > 0, "uart stats query encode");
+        count = feed_stream(record, (size_t)len, NULL, 0);
+        check_i32(count, 1, "uart stats query yields one record");
+        check(slcan_bulk_record_type() == SLCAN_BIN_TYPE_UART_STATS_QUERY,
+              "uart stats query type");
+        check(slcan_bulk_record_length() == (size_t)(2 + crc),
+              "uart stats query record length");
+        check_i32(slcan_bin_decode_uart_stats_request(
+                      slcan_bulk_record_ptr(), slcan_bulk_record_length(),
+                      proto),
+                  SLCAN_BIN_OK, "uart stats query decodable");
+
+        /* 0x0C UART 流控配置（固定 1 B mode） */
+        slcan_bulk_init();
+        len = slcan_bin_encode_uart_flow_request(
+            record, sizeof(record), SLCAN_BIN_UART_FLOW_MODE_XON_XOFF, proto);
+        check(len > 0, "uart flow request encode");
+        count = feed_stream(record, (size_t)len, NULL, 0);
+        check_i32(count, 1, "uart flow request yields one record");
+        check(slcan_bulk_record_type() == SLCAN_BIN_TYPE_UART_FLOW,
+              "uart flow request type");
+        check(slcan_bulk_record_length() ==
+                  (size_t)(SLCAN_BIN_UART_FLOW_WIRE_LEN + crc),
+              "uart flow request record length");
+        {
+            uint8_t mode = 0xFFU;
+            check_i32(slcan_bin_decode_uart_flow_request(
+                          slcan_bulk_record_ptr(), slcan_bulk_record_length(),
+                          &mode, proto),
+                      SLCAN_BIN_OK, "uart flow request decodable");
+            check(mode == SLCAN_BIN_UART_FLOW_MODE_XON_XOFF,
+                  "uart flow request mode");
+        }
+
         /* 0x09 时间同步请求（固定 4 B host_ms） */
         slcan_bulk_init();
         len = slcan_bin_encode_timesync_request(record, sizeof(record),
@@ -857,9 +895,19 @@ static void test_phase4_records(void)
                                          proto);
         check(len > 0, "stream error ack encode");
         offset += (size_t)len;
+        len = slcan_bin_encode_uart_stats_request(&stream[offset],
+                                                  sizeof(stream) - offset,
+                                                  proto);
+        check(len > 0, "stream uart stats encode");
+        offset += (size_t)len;
+        len = slcan_bin_encode_uart_flow_request(
+            &stream[offset], sizeof(stream) - offset,
+            SLCAN_BIN_UART_FLOW_MODE_NONE, proto);
+        check(len > 0, "stream uart flow encode");
+        offset += (size_t)len;
 
         count = feed_stream(stream, offset, NULL, 0);
-        check_i32(count, 4, "phase 4 records in one stream");
+        check_i32(count, 6, "phase 4 records in one stream");
         check(!slcan_bulk_has_partial(), "phase 4 stream ends clean");
     }
 
@@ -984,6 +1032,26 @@ static void test_fuzz_bytes(void)
                                   SLCAN_BIN_OK,
                                   "fuzz device info query decodable");
                     }
+                    else if (type == SLCAN_BIN_TYPE_UART_STATS_QUERY)
+                    {
+                        check(len_rec == 2U + ((proto == SLCAN_BIN_PROTO_V2)
+                                                   ? SLCAN_BIN_CRC_LEN
+                                                   : 0U),
+                              "fuzz uart stats query length");
+                        check_i32(slcan_bin_decode_uart_stats_request(
+                                      slcan_bulk_record_ptr(), len_rec, proto),
+                                  SLCAN_BIN_OK,
+                                  "fuzz uart stats query decodable");
+                    }
+                    else if (type == SLCAN_BIN_TYPE_UART_FLOW)
+                    {
+                        uint8_t mode = 0xFFU;
+                        int32_t rc = slcan_bin_decode_uart_flow_request(
+                            slcan_bulk_record_ptr(), len_rec, &mode, proto);
+                        check(rc == SLCAN_BIN_OK ||
+                                  rc == SLCAN_BIN_ERR_FLAGS,
+                              "fuzz uart flow decodable");
+                    }
                     else if (type == SLCAN_BIN_TYPE_TIMESYNC)
                     {
                         slcan_bin_timesync_request_t req;
@@ -1047,7 +1115,7 @@ static void test_fuzz_valid_streams(void)
 
         for (unsigned r = 0; r < records; r++)
         {
-            uint32_t kind = rng_next() % 8U;
+            uint32_t kind = rng_next() % 10U;
 
             if (kind == 0U)
             {
@@ -1142,6 +1210,37 @@ static void test_fuzz_valid_streams(void)
                 {
                     failures++;
                     printf("FAIL: valid-stream device info encode %d\n",
+                           (int)len);
+                    return;
+                }
+                offset += (size_t)len;
+                expected++;
+            }
+            else if (kind == 7U)
+            {
+                int32_t len = slcan_bin_encode_uart_stats_request(
+                    &stream[offset], sizeof(stream) - offset, proto);
+                if (len < 0)
+                {
+                    failures++;
+                    printf("FAIL: valid-stream uart stats encode %d\n",
+                           (int)len);
+                    return;
+                }
+                offset += (size_t)len;
+                expected++;
+            }
+            else if (kind == 8U)
+            {
+                uint8_t mode = (rng_next() & 1U)
+                                   ? SLCAN_BIN_UART_FLOW_MODE_XON_XOFF
+                                   : SLCAN_BIN_UART_FLOW_MODE_NONE;
+                int32_t len = slcan_bin_encode_uart_flow_request(
+                    &stream[offset], sizeof(stream) - offset, mode, proto);
+                if (len < 0)
+                {
+                    failures++;
+                    printf("FAIL: valid-stream uart flow encode %d\n",
                            (int)len);
                     return;
                 }

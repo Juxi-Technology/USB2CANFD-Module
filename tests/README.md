@@ -67,6 +67,10 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
   v1/v2 往返、长度/CRC/容量/reserved 校验；新记录 20000 次随机 fuzz。
 - 设备信息 `0x0A/0x8A` 的 v1/v2 往返、固定 32/34 字节、`iwdg_enabled`
   范围、截断/尾随/容量/CRC 校验；复位原因位掩码、主原因优先级与名称映射。
+- UART 透传统计 `0x0B/0x8B` 的 v1/v2 往返、固定 38/40 字节、`flow_control`
+  位掩码（RTS/CTS、XON/XOFF、保留位拒绝）、截断/尾随/容量/CRC 校验；
+  UART 流控配置 `0x0C/0x8C` 的 v1/v2 往返、固定 3/5 字节、mode
+  none/xon_xoff 与非法 mode/长度/空缓冲拒绝（Phase 31）。
 - 负错误码 -> `0x84` u8 错误码映射（含 CRC=12、PROTO=14）。
 - 16 位硬件时间戳扩展：同 epoch、已处理回绕、TSW pending 的两种分支。
 - 随机 fuzz：v1/v2 解码器各 100000 次畸形输入 + 合法帧往返 100000 次。
@@ -473,4 +477,55 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 130/110/50/20/10 baud 与 115200；8 Mbps 拒绝）、PRESC+BRR 的逆运算、
 描述符逐字节长度链、IAD/接口/端点地址唯一性、other-speed 描述符与
 device qualifier。复合 USB 的枚举、两个 COM 口、端点 CLEAR_FEATURE
-状态恢复、UART 吞吐与流控不在 host 覆盖内，见 §10 第 17 项。
+状态恢复、UART 吞吐与流控不在 host 覆盖内，见 §10 第 17 项与 §13。
+
+## 13. HIL 自动化脚本（Phase 31）
+
+`tests/hil/juxi_hil.py` 直接驱动两块实物板（CN1 UART 交叉连接、CN2 CAN
+互连、终端电阻两端各一，板子烧录当前构建的 product 固件，`pyserial`
+可用）。Windows 上按注册表 `VID_xxxx&PID_xxxx&MI_00/MI_02` 的 `PortName`
+区分 SLCAN 口与 UART 口；Linux/macOS 回退到 hwid/location 解析。
+
+```bash
+# 发现板子，打印 序列号 VID PID slcan口 uart口
+python -I tests/hil/juxi_hil.py discover
+python -I tests/hil/juxi_hil.py discover --kind compat
+
+# 0x0B/0x8B + 0x0C/0x8C 双向验证（单板；v2 与 --proto 1 的 v1）
+python -I tests/hil/juxi_hil.py uart-stats
+python -I tools/juxi_canfd.py --port COM87 --proto 1 --uart-stats
+
+# 身份与 IWDG 运行态（单板；按实际烧录变体选择）
+python -I tests/hil/juxi_hil.py identity --kind product --iwdg 1
+python -I tests/hil/juxi_hil.py identity --kind compat --iwdg 1
+python -I tests/hil/juxi_hil.py identity --kind product --iwdg 0
+python -I tests/hil/juxi_hil.py identity --kind compat --iwdg 0
+
+# 双板 UART 透传（含 921600 持续 64 KiB、全字节、全双工、与 CAN 并发）
+python -I tests/hil/juxi_hil.py uart-passthrough
+
+# 双板 UART XON/XOFF 流控（反压、64 KiB 完整、丢弃/错误为 0、关闭后透明）
+python -I tests/hil/juxi_hil.py uart-flow
+
+# 双板 CAN 故障注入（只听无 ACK、速率失配 bus-off/恢复、坏批量记录）
+python -I tests/hil/juxi_hil.py fault
+```
+
+2026-12-28 在 Windows 11 + 两块 Juxi 板上全部通过，结果汇总见
+[`docs/14 §9`](../docs/14-模块上机Bring-up.md)。脚本会临时切换 CAN 模式、
+波特率与 UART 流控并在结束时恢复 OFF_BUS；`uart-flow` 结束后恢复
+`flow_control=none`。`identity` 只读 `V` 与 `0x8A`，不写任何配置。
+
+烧录变体注意事项（Windows + ST 系统 DFU）：
+
+- `compat` 与 `IWDG=0` 变体必须用显式 `BUILD_DIR` 构建，避免覆盖
+  product 的 `firmware/build/`（命令见 [`docs/10 §1.4`](../docs/10-构建与量产配置.md)）。
+- `dfu-util 0.11` 烧写不要带 `:leave`，烧完物理拔插 USB 再上电。
+- Candlelight 2.5 HEX 需先 `arm-none-eabi-objcopy -I ihex -O binary` 转
+  raw bin 再烧；Windows 上只验证了枚举（`1d50:606f`、两个接口），
+  gs_usb/SocketCAN 数据通路需要 Linux 主机测试。
+
+仍未由本脚本覆盖：USB SET_FEATURE/CLEAR_FEATURE(ENDPOINT_HALT) 与总线
+suspend/resume 的实机注入（§10 第 9 项 / 第 17 项；需要 Linux 主机 pyusb
+或 USB 分析仪）、M1 只听模式第三节点收帧、短路/掉电故障注入、72 小时
+长稳、低波特率精度。

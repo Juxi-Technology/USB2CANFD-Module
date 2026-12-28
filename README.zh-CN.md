@@ -4,9 +4,9 @@
 
 **简体中文** | [English](README.md)
 
-> **开发中**：固件已完成到 Phase 30，host 测试与 product/compat/IWDG=0 三种 ARM 构建通过；
-> product 固件已在两块实物板上完成双节点 bring-up（SLCAN、二进制批量、吞吐、UART 透传与错误状态均已实测）。
-> **compat/IWDG=0 运行态、故障注入类 HIL 与长稳测试尚未完成，不可用于量产或发货**。硬件原理图已完成，原理图 PDF、3D 板卡 PDF 与 Apache-2.0 许可证已入库；可编辑 EDA 源文件暂未入库。
+> **开发中**：固件已完成到 Phase 31，host 测试与 product/compat/IWDG=0 三种 ARM 构建通过；
+> 两块实物板 HIL 已覆盖 SLCAN、二进制批量、吞吐、UART 透传与可选 XON/XOFF 流控、UART 统计（`0x0B/0x8B`、`0x0C/0x8C`）、CAN 故障注入，以及 compat 与 IWDG=0 构建的运行态；Candlelight 2.5 固件已烧录并完成枚举验证。
+> **USB HALT/suspend 实机注入、M1 只听模式第三节点收帧、短路/掉电故障注入与 72 小时长稳尚未完成，不可用于量产或发货**。硬件原理图已完成，原理图 PDF、3D 板卡 PDF 与 Apache-2.0 许可证已入库；可编辑 EDA 源文件暂未入库。
 
 USB2CANFD-Module（产品名 **Juxi USB2CANFD**）是一个自研的 USB 转 CAN FD 模块，面向嵌入式开发、汽车电子台架与工业现场调试。它通过一个 USB 全速接口同时提供两个 CDC-ACM 串口：
 
@@ -20,8 +20,8 @@ CAN 侧使用 CA-IS2062A 隔离式 CAN FD 收发器（内置隔离 DC-DC，2.5 k
 - **CAN FD**：经典 CAN 与 CAN FD，标称段最高 1 Mbps、数据段最高 5 Mbps；3 个硬件 TX 缓冲、3 个 RX FIFO0 元素，中断收发。
 - **SLCAN 兼容**：ASCII 命令（`V/O/C/S/Y/M/H/t/T/r/R/d/D/b/B` 等）与 `0x80 + cmd` 增强帧；原版 cangaroo 通过显式 compat 构建识别。
 - **二进制批量协议**：v1/v2 线格式，CRC-16/CCITT-FALSE；支持批量 TX、RX 上报、TX done、错误事件、总线统计、时间同步、自动波特率与标准/扩展过滤器。
-- **双 CDC 同时工作**：SLCAN 与 USB-UART 互不影响；第二个口的 `SET_LINE_CODING` 会真实改变 USART1 波特率（PRESC+BRR，分频可到约 10 baud，仅 8N1；115200/230400/921600 已实测，低于约 50 baud 的实际精度未验证）。
-- **可靠性设计**：IWDG、复位原因捕获、CPU 异常/assert 现场记录、连续复位保护与诊断停车、USB 会话代际、RX/TX 背压、UART 丢字节计数。
+- **双 CDC 同时工作**：SLCAN 与 USB-UART 互不影响；第二个口的 `SET_LINE_CODING` 会真实改变 USART1 波特率（PRESC+BRR，分频可到约 10 baud，仅 8N1；115200/230400/921600 已实测，低于约 50 baud 的实际精度未验证）。USART1 使用 8 字节硬件 RX FIFO；可通过二进制批量协议配置可选 XON/XOFF 软件流控（`0x0C/0x8C`，默认关，无 RTS/CTS）并查询 UART 统计（`0x0B/0x8B`）。
+- **可靠性设计**：IWDG、复位原因捕获、CPU 异常/assert 现场记录、连续复位保护与诊断停车、USB 会话代际、RX/TX 背压、UART 丢字节/错误计数（通过 `0x8B` 暴露）。
 - **主机工具**：`tools/juxi_canfd.py` 支持批量收发、autobaud、过滤器、触发录制、回放、实时/JSON 输出；另有两个仅依赖标准库的 Python 例程和可移植 C99 ASCII 解析器。
 
 ## 硬件概览
@@ -50,7 +50,7 @@ CAN 侧使用 CA-IS2062A 隔离式 CAN FD 收发器（内置隔离 DC-DC，2.5 k
 ```bash
 make -C firmware                  # product 身份（Juxi），产物 firmware/build/firmware.elf/.hex
 make -C firmware compat           # WeAct/cangaroo 兼容身份，产物 firmware/build-compat/
-make -C firmware IWDG=0           # 关闭 IWDG（调试用）
+make -C firmware IWDG=0           # 关闭 IWDG（调试用）；加 BUILD_DIR=build-iwdg0 可避免覆盖 build/
 firmware/scripts/build_arm.sh     # 无本机工具链时用 Docker 构建
 ```
 
@@ -58,7 +58,7 @@ Windows INF 模板在 [`firmware/USB_DRIVER/`](firmware/USB_DRIVER)，默认未�
 
 ### 烧录
 
-固件没有应用内 DFU（`X` 命令恒回 BEL）。用 SWD 烧录 `firmware/build/firmware.hex`，或按住 BOOT0 进入 ST 系统 Bootloader（USB DFU）。烧录前确认 R11/R12 与 R9/R10 的装配符合你的使用方式。
+固件没有应用内 DFU（`X` 命令恒回 BEL）。用 SWD 烧录 `firmware/build/firmware.hex`，或按住 BOOT0 进入 ST 系统 Bootloader（USB DFU）。Windows 下用 `dfu-util 0.11` 烧录时不要带 `:leave`，烧完物理拔插 USB 再上电；Candlelight 的 `.hex` 需先用 `arm-none-eabi-objcopy -I ihex -O binary` 转成原始 bin 再烧（详见 [`docs/10 §1.4`](docs/10-构建与量产配置.md)）。烧录前确认 R11/R12 与 R9/R10 的装配符合你的使用方式。
 
 ### 连接主机
 
@@ -95,6 +95,7 @@ docs/           协议、构建、量产、VID/PID、内存、复核与硬件资
 tools/          二进制协议主机工具与 USB 身份检查工具
 examples/       Python / C 例程
 tests/host/     host ASan/UBSan 纯逻辑测试
+tests/hil/      双板硬件在环脚本（juxi_hil.py）
 hardware/       自研板原理图 PDF、3D 板卡 PDF（Apache-2.0；可编辑 EDA 源文件暂未入库）
 ```
 
@@ -102,20 +103,20 @@ hardware/       自研板原理图 PDF、3D 板卡 PDF（Apache-2.0；可编辑 
 
 | 项目 | 状态 |
 |---|---|
-| 固件 | Phase 30；host 测试、Python/C 自测、三种 ARM 构建通过；product 已在两块实物板上完成双节点 bring-up |
+| 固件 | Phase 31；host 测试、Python/C 自测、ARM 构建通过；product/compat/IWDG=0 变体已在两块实物板上完成运行态验证；HIL 脚本在 `tests/hil/` |
 | 硬件 | 原理图完成（2026-11-13）；原理图 PDF、3D 板卡 PDF 与 Apache-2.0 许可证已入库；可编辑 EDA 源文件未入库 |
 | 主机工具 | 可用（Python 标准库 / C99） |
 | 量产 | 未就绪：占位 VID/PID、未签名 INF、SLA0044 待法务确认 |
 
-- **已上板验证（product 构建，两块实物板）**：双 CDC 枚举（`1209:0001` 两个 COM 口）；SLCAN ASCII 全部命令与模式（S0–S7 / Y2–Y5 / 自定义 S、Y，64 字节 FD 帧、远程帧、H1 增强模式、f/F 过滤、慢速输入与行超时、C→O）；`juxi_canfd.py` 二进制批量模式全部功能（批量收发、autobaud、过滤、触发录制、CSV/ASC 录制与回放、时间同步、JSON/live 输出、例程）；吞吐（1000 帧 64 字节 FD+BRS，1 Mbps/5 Mbps，端到端约 3,500 帧/s，零丢弃）；UART 透传（MI_02 双向字节一致，115200/230400/921600，与 SLCAN/CAN 并发）；错误事件与 error passive 状态上报；5 分钟混合帧 soak（4204/4204）。
-- **尚未验证 / 待测**：compat 与 IWDG=0 仅完成构建与 CI 等价检查（品牌字符串/反汇编），未烧录运行；M1 只听模式的“收帧”需第三节点；bus-off、短路、掉电等故障注入与 72 小时长稳未做；低波特率精度、USB HALT/suspend 未测。不能据此判定可量产。
+- **已上板验证（两块实物板，2026-12-28）**：双 CDC 枚举（`1209:0001` 两个 COM 口）；SLCAN ASCII 全部命令与模式（S0–S7 / Y2–Y5 / 自定义 S、Y，64 字节 FD 帧、远程帧、H1 增强模式、f/F 过滤、慢速输入与行超时、C→O）；`juxi_canfd.py` 二进制批量模式全部功能（批量收发、autobaud、过滤、触发录制、CSV/ASC 录制与回放、时间同步、JSON/live 输出、例程、`0x0B/0x8B` UART 统计、`0x0C/0x8C` 流控配置）；吞吐（1000 帧 64 字节 FD+BRS，1 Mbps/5 Mbps，端到端约 3,500 帧/s，零丢弃）；UART 透传（MI_02 双向字节一致，115200/230400/921600，921600 持续 64 KiB 双向零错误，全双工并与 CAN 并发）；可选 XON/XOFF 流控（64 KiB 反压传输完整、零丢弃零错误，关闭时 `0x11/0x13` 原样透传）；CAN 错误事件、error passive 上报与故障注入（只听无 ACK → TEC 128 error-passive，500k/250k 失配 → bus-off 并自动恢复，坏批量记录返回 `0x84` 且不重启）；compat（`0483:5740`、`WeAct Studio V1.0.0.0`、`B2` 序列号前缀）与 IWDG=0 构建（`0x8A iwdg_enabled=false`）运行态验证；Candlelight 2.5 原始 bin 烧录并枚举为 `1d50:606f`（CAN FD 与 DFU Runtime 接口）；5 分钟混合帧 soak（4204/4204）。
+- **尚未验证 / 待测**：USB SET_FEATURE/CLEAR_FEATURE(ENDPOINT_HALT) 与 suspend/resume 实机注入（host 类/核心层回归通过，需要 Linux 主机或 USB 分析仪）；M1 只听模式第三节点收帧；短路、掉电等故障注入与 72 小时长稳；低波特率精度；Candlelight `gs_usb` CAN 数据通路（Windows 上只验证枚举，无 SocketCAN）。不能据此判定可量产。
 - **实测吞吐**：二进制批量模式回放 1000 帧 64 字节 FD+BRS（1 Mbps/5 Mbps），端到端约 3,500 帧/s（约 225 kB/s 净载荷），A/B 两侧设备计数均为 1000 帧且零丢弃；USB FS 的理论上限约 7,000 帧/s（64 字节帧，估算），>10k 帧/s 需要 USB HS。
-- **UART 无流控**：主机暂停读取时 256 B RX 环满后会丢字节（有内部计数，未通过主机协议暴露）；高波特率下 USB 中断可能造成 ORE。
+- **UART 流控为可选软件 XON/XOFF**：默认关闭；`0x0C/0x8C` 开启后，256 B RX 环余量 ≤128 B 时发 `0x13`，主机读走后余量 ≥64 B 时发 `0x11`；收到外部 `0x13` 暂停发送，`0x11` 恢复。无 RTS/CTS。开启时 `0x11/0x13` 被流控消耗，不作为普通数据；关闭或外部设备不支持 XON/XOFF 时，主机持续不读仍会溢出 256 B RX 环，丢弃数通过 `0x8B` 查看。
 - **身份仍是占位**：product 使用 pid.codes `0x1209:0x0001`（保留段，不可量产）；compat 使用 ST 的 `0x0483:0x5740`，仅用于兼容测试。
 
 ## 路线图
 
-1. 完成剩余 HIL 项（compat/IWDG=0 运行态、M1 第三节点收帧、bus-off/掉电等故障注入）与 72 小时长稳，按 [`tests/README §10`](tests/README.md) 执行。
+1. 完成剩余 HIL 项（Linux 主机上的 USB HALT/suspend、M1 第三节点收帧、短路/掉电等故障注入）与 72 小时长稳，按 [`tests/README §10`](tests/README.md) 执行。
 2. 整理并发布可编辑的硬件设计源文件/BOM（原理图 PDF 与 3D 板卡 PDF 已入库）。
 3. 申请自有 VID/PID，更新并签名 Windows INF，完成 SLA0044/GPL-3.0 法务确认。
 4. 高吞吐测试；评估 USB HS 方案是否必要。
@@ -137,7 +138,7 @@ hardware/       自研板原理图 PDF、3D 板卡 PDF（Apache-2.0；可编辑 
 | [`docs/12`](docs/12-内存占用优化.md) | 内存/栈审计 |
 | [`docs/13`](docs/13-全盘评估-Phase14.md) | Phase 14 全盘评估 |
 | [`docs/15`](docs/15-硬件资料-参数接线与协议速查.md) | 硬件资料：参数、接口引脚、接线方式与协议速查 |
-| [`tests/README.md`](tests/README.md) | host 测试与 HIL 清单 |
+| [`tests/README.md`](tests/README.md) | host 测试、HIL 清单与 `tests/hil/juxi_hil.py` 用法 |
 
 ## 许可证
 
@@ -145,4 +146,4 @@ hardware/       自研板原理图 PDF、3D 板卡 PDF（Apache-2.0；可编辑 
 
 ---
 
-**不是量产产品**：当前仓库是开发中的固件与硬件设计资料，product 构建已完成初步上板验证但未完成全部 HIL 与长稳测试；请勿直接用于安全关键或量产场景。
+**不是量产产品**：当前仓库是开发中的固件与硬件设计资料，product 构建已完成双板 HIL（含 UART 流控、统计、CAN 故障注入与 compat/IWDG=0 运行态）但未完成全部 HIL 与长稳测试；请勿直接用于安全关键或量产场景。

@@ -1473,6 +1473,234 @@ int32_t slcan_bin_decode_device_info(const uint8_t *in, size_t in_len,
     return SLCAN_BIN_OK;
 }
 
+// ---------------------------------------------------------------------------
+// 0x0B / 0x8B UART 透传统计
+// ---------------------------------------------------------------------------
+
+int32_t slcan_bin_encode_uart_stats_request(uint8_t *out, size_t out_cap,
+                                             uint8_t proto)
+{
+    if (out == NULL)
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (2U + slcan_bin_proto_crc_len(proto) > out_cap)
+        return SLCAN_BIN_ERR_CAPACITY;
+
+    out[0] = SLCAN_BIN_MAGIC;
+    out[1] = SLCAN_BIN_TYPE_UART_STATS_QUERY;
+
+    return slcan_bin_append_crc(out, out_cap, 2U, proto);
+}
+
+int32_t slcan_bin_decode_uart_stats_request(const uint8_t *in, size_t in_len,
+                                             uint8_t proto)
+{
+    if (in == NULL)
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    size_t expected = 2U + slcan_bin_proto_crc_len(proto);
+
+    if (in_len < expected)
+        return SLCAN_BIN_ERR_TRUNCATED;
+    if (in_len > expected)
+        return SLCAN_BIN_ERR_TRAILING;
+
+    if (in[0] != SLCAN_BIN_MAGIC)
+        return SLCAN_BIN_ERR_MAGIC;
+
+    if (in[1] != SLCAN_BIN_TYPE_UART_STATS_QUERY)
+        return SLCAN_BIN_ERR_TYPE;
+
+    return slcan_bin_verify_crc(in, in_len, proto);
+}
+
+int32_t slcan_bin_encode_uart_stats(uint8_t *out, size_t out_cap,
+                                    const slcan_bin_uart_stats_t *stats,
+                                    uint8_t proto)
+{
+    if ((out == NULL) || (stats == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (SLCAN_BIN_UART_STATS_WIRE_LEN + slcan_bin_proto_crc_len(proto) >
+        out_cap)
+        return SLCAN_BIN_ERR_CAPACITY;
+
+    out[0] = SLCAN_BIN_MAGIC;
+    out[1] = SLCAN_BIN_TYPE_UART_STATS_RESPONSE;
+    slcan_bin_put_u32_le(&out[2], stats->baud);
+    slcan_bin_put_u32_le(&out[6], stats->rx_drop);
+    slcan_bin_put_u32_le(&out[10], stats->tx_drop);
+    slcan_bin_put_u32_le(&out[14], stats->uart_errors);
+    slcan_bin_put_u32_le(&out[18], stats->bridge_defer);
+    slcan_bin_put_u32_le(&out[22], stats->bridge_drop);
+    slcan_bin_put_u16_le(&out[26], stats->rx_available);
+    slcan_bin_put_u16_le(&out[28], stats->tx_free);
+    slcan_bin_put_u16_le(&out[30], stats->rx_ring_size);
+    slcan_bin_put_u16_le(&out[32], stats->tx_ring_size);
+    out[34] = stats->flow_control;
+    out[35] = 0U;
+    out[36] = 0U;
+    out[37] = 0U;
+
+    return slcan_bin_append_crc(out, out_cap, SLCAN_BIN_UART_STATS_WIRE_LEN,
+                                proto);
+}
+
+int32_t slcan_bin_decode_uart_stats(const uint8_t *in, size_t in_len,
+                                    slcan_bin_uart_stats_t *stats,
+                                    uint8_t proto)
+{
+    if ((in == NULL) || (stats == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    size_t expected = SLCAN_BIN_UART_STATS_WIRE_LEN +
+                      slcan_bin_proto_crc_len(proto);
+
+    if (in_len < expected)
+        return SLCAN_BIN_ERR_TRUNCATED;
+    if (in_len > expected)
+        return SLCAN_BIN_ERR_TRAILING;
+
+    if (in[0] != SLCAN_BIN_MAGIC)
+        return SLCAN_BIN_ERR_MAGIC;
+
+    if (in[1] != SLCAN_BIN_TYPE_UART_STATS_RESPONSE)
+        return SLCAN_BIN_ERR_TYPE;
+
+    int32_t rc = slcan_bin_verify_crc(in, in_len, proto);
+    if (rc < 0)
+        return rc;
+
+    if (((in[34] & SLCAN_BIN_UART_FLOW_RESERVED) != 0U) ||
+        (in[35] != 0U) || (in[36] != 0U) || (in[37] != 0U))
+        return SLCAN_BIN_ERR_FLAGS;
+
+    stats->baud = slcan_bin_get_u32_le(&in[2]);
+    stats->rx_drop = slcan_bin_get_u32_le(&in[6]);
+    stats->tx_drop = slcan_bin_get_u32_le(&in[10]);
+    stats->uart_errors = slcan_bin_get_u32_le(&in[14]);
+    stats->bridge_defer = slcan_bin_get_u32_le(&in[18]);
+    stats->bridge_drop = slcan_bin_get_u32_le(&in[22]);
+    stats->rx_available = slcan_bin_get_u16_le(&in[26]);
+    stats->tx_free = slcan_bin_get_u16_le(&in[28]);
+    stats->rx_ring_size = slcan_bin_get_u16_le(&in[30]);
+    stats->tx_ring_size = slcan_bin_get_u16_le(&in[32]);
+    stats->flow_control = in[34];
+    stats->reserved[0] = in[35];
+    stats->reserved[1] = in[36];
+    stats->reserved[2] = in[37];
+
+    return SLCAN_BIN_OK;
+}
+
+// ---------------------------------------------------------------------------
+// 0x0C / 0x8C UART 流控配置
+// ---------------------------------------------------------------------------
+
+static int32_t slcan_bin_encode_uart_flow(uint8_t *out, size_t out_cap,
+                                          uint8_t type, uint8_t mode,
+                                          uint8_t proto)
+{
+    if (out == NULL)
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    if ((mode != SLCAN_BIN_UART_FLOW_MODE_NONE) &&
+        (mode != SLCAN_BIN_UART_FLOW_MODE_XON_XOFF))
+        return SLCAN_BIN_ERR_FLAGS;
+
+    if (SLCAN_BIN_UART_FLOW_WIRE_LEN + slcan_bin_proto_crc_len(proto) >
+        out_cap)
+        return SLCAN_BIN_ERR_CAPACITY;
+
+    out[0] = SLCAN_BIN_MAGIC;
+    out[1] = type;
+    out[2] = mode;
+
+    return slcan_bin_append_crc(out, out_cap, SLCAN_BIN_UART_FLOW_WIRE_LEN,
+                                proto);
+}
+
+static int32_t slcan_bin_decode_uart_flow(const uint8_t *in, size_t in_len,
+                                          uint8_t expected_type, uint8_t *mode,
+                                          uint8_t proto)
+{
+    if ((in == NULL) || (mode == NULL))
+        return SLCAN_BIN_ERR_ARG;
+
+    if (!slcan_bin_proto_valid(proto))
+        return SLCAN_BIN_ERR_ARG;
+
+    size_t expected = SLCAN_BIN_UART_FLOW_WIRE_LEN +
+                      slcan_bin_proto_crc_len(proto);
+
+    if (in_len < expected)
+        return SLCAN_BIN_ERR_TRUNCATED;
+    if (in_len > expected)
+        return SLCAN_BIN_ERR_TRAILING;
+
+    if (in[0] != SLCAN_BIN_MAGIC)
+        return SLCAN_BIN_ERR_MAGIC;
+
+    if (in[1] != expected_type)
+        return SLCAN_BIN_ERR_TYPE;
+
+    int32_t rc = slcan_bin_verify_crc(in, in_len, proto);
+    if (rc < 0)
+        return rc;
+
+    if ((in[2] != SLCAN_BIN_UART_FLOW_MODE_NONE) &&
+        (in[2] != SLCAN_BIN_UART_FLOW_MODE_XON_XOFF))
+        return SLCAN_BIN_ERR_FLAGS;
+
+    *mode = in[2];
+    return SLCAN_BIN_OK;
+}
+
+int32_t slcan_bin_encode_uart_flow_request(uint8_t *out, size_t out_cap,
+                                            uint8_t mode, uint8_t proto)
+{
+    return slcan_bin_encode_uart_flow(out, out_cap,
+                                      SLCAN_BIN_TYPE_UART_FLOW, mode, proto);
+}
+
+int32_t slcan_bin_encode_uart_flow_response(uint8_t *out, size_t out_cap,
+                                             uint8_t mode, uint8_t proto)
+{
+    return slcan_bin_encode_uart_flow(out, out_cap,
+                                      SLCAN_BIN_TYPE_UART_FLOW_RESPONSE,
+                                      mode, proto);
+}
+
+int32_t slcan_bin_decode_uart_flow_request(const uint8_t *in, size_t in_len,
+                                            uint8_t *mode, uint8_t proto)
+{
+    return slcan_bin_decode_uart_flow(in, in_len,
+                                      SLCAN_BIN_TYPE_UART_FLOW, mode, proto);
+}
+
+int32_t slcan_bin_decode_uart_flow_response(const uint8_t *in, size_t in_len,
+                                             uint8_t *mode, uint8_t proto)
+{
+    return slcan_bin_decode_uart_flow(in, in_len,
+                                      SLCAN_BIN_TYPE_UART_FLOW_RESPONSE, mode,
+                                      proto);
+}
+
 uint8_t slcan_bin_reset_cause_primary(uint8_t cause_mask)
 {
     static const uint8_t priority[] = {

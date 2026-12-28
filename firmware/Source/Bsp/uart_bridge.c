@@ -71,6 +71,29 @@ void uart_bridge_tx_space_isr(void)
 volatile uint32_t uart_bridge_defer_count;
 volatile uint32_t uart_bridge_drop_count;
 
+void uart_bridge_fill_stats(slcan_bin_uart_stats_t *stats)
+{
+    if (stats == NULL)
+        return;
+
+    memset(stats, 0, sizeof(*stats));
+    stats->baud = uart_get_baud();
+    stats->rx_drop = uart_rx_drop_count();
+    stats->tx_drop = uart_tx_drop_count();
+    stats->uart_errors = uart_error_count();
+    stats->bridge_defer = uart_bridge_defer_count;
+    stats->bridge_drop = uart_bridge_drop_count;
+    stats->rx_available = uart_rx_available();
+    stats->tx_free = uart_tx_free();
+    stats->rx_ring_size = UART_RX_RING_SIZE;
+    stats->tx_ring_size = UART_TX_RING_SIZE;
+    /* 硬件 RTS/CTS 不可用（OUT 排针只有 TX/RX/GND）；bit1 表示 XON/XOFF
+     * 是否已通过 0x0C 记录开启。 */
+    stats->flow_control = (uart_get_flow_control() == UART_FLOW_XON_XOFF)
+                              ? SLCAN_BIN_UART_FLOW_SW
+                              : 0U;
+}
+
 static void uart_bridge_task(void *argument)
 {
     uint8_t buf[64];

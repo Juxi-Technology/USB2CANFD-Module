@@ -191,6 +191,7 @@ static uint8_t cdc2_init(USBD_HandleTypeDef *pdev, uint8_t cfgidx)
     /* Do not carry UART bytes across USB sessions. */
     uart_flush();
     (void)uart_set_baud(115200U);
+    (void)uart_set_flow_control(UART_FLOW_NONE);
     cdc2_out_parked = 0U;
     cdc2_session++;
     cdc2_configured = 1U;

@@ -24,6 +24,8 @@ extern "C"
  *   - 0x55 0x08 总线统计查询（RECORD_READY）
  *   - 0x55 0x09 时间同步请求（RECORD_READY）
  *   - 0x55 0x0A 设备信息查询（RECORD_READY）
+ *   - 0x55 0x0B UART 透传统计查询（RECORD_READY）
+ *   - 0x55 0x0C UART 流控配置（RECORD_READY）
  *   - 0x55 0x87 错误事件确认（RECORD_READY，固件接受并忽略）
  *   - 畸形 magic/type/count/flags/dlc/长度/CRC（ERROR + 自动重新扫描 magic）
  *

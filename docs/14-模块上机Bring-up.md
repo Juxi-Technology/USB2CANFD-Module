@@ -1,7 +1,7 @@
-# 14 模块上机 Bring-up（Phase 30）
+# 14 模块上机 Bring-up（Phase 31）
 
-> 状态：操作清单，未执行；执行后填写 §6 记录表。Phase 30 固件尚未上过硬件验证，本文就是首轮验证步骤。
-> 范围：只验证模块本身（USB 双 CDC、ASCII 协议、CAN 收发、空闲稳定性），不接电机。
+> 状态：Phase 30/31 核心上机验证已于 2026-12-28 在两块 Juxi 板上执行，结果见 §9；本文 §1–§5 保留为可重复步骤与验收清单，§6 记录表可在复测时填写。自动化双板 HIL 脚本与命令见 [`tests/README §13`](../tests/README.md)。
+> 范围：只验证模块本身（USB 双 CDC、ASCII 协议、CAN 收发、UART 透传/流控、空闲稳定性），不接电机。
 > 配套：ASCII 协议细节见 [docs/08](08-串口协议解析与例程.md)，二进制协议见 [docs/06](06-二进制批量模式与时间戳.md)，更深的 Phase 24–30 HIL 项见 [tests/README §10](../tests/README.md)。两条臂的整机接入见 reBot-Juxi-CANFD 的 `docs/HIL_CHECKLIST.md` 与 EDULITE_A3FD 的 `CANFD_上机验证步骤.md`。
 > 标记：[KNOWN] 源码或文档可直接确认；[待实机] 需本次 bring-up 实测。
 
@@ -22,14 +22,17 @@
 ```bash
 git rev-parse HEAD
 make -C firmware            # product 身份，产物 firmware/build/firmware.hex
-# 可选变体：make -C firmware compat（WeAct 身份）；make -C firmware IWDG=0（调试）
+# 可选变体（显式 BUILD_DIR，避免覆盖 product 的 build/）：
+make -C firmware BUILD_DIR=build-compat USB_IDENTITY=compat IWDG=1
+make -C firmware BUILD_DIR=build-iwdg0 IWDG=0
+make -C firmware BUILD_DIR=build-compat-iwdg0 USB_IDENTITY=compat IWDG=0
 ```
 
 ## 1. 烧录与首次枚举
 
 ### 1.1 烧录
 
-固件没有应用内 DFU（`X` 恒回 BEL）。用 SWD 烧 `firmware/build/firmware.hex`，或按住 BOOT0 进 ST 系统 bootloader 后用 USB DFU 烧录 [KNOWN]。烧录后断电再上电。
+固件没有应用内 DFU（`X` 恒回 BEL）。用 SWD 烧 `firmware/build/firmware.hex`，或按住 BOOT0 进 ST 系统 bootloader 后用 USB DFU 烧录 [KNOWN]。烧录后断电再上电。用 Windows `dfu-util 0.11` 时不要依赖 `:leave`，烧完物理拔插 USB 再上电，详见 `docs/10 §1.4` 的 Phase 31 说明。
 
 ### 1.2 确认双 CDC 枚举
 
@@ -205,3 +208,28 @@ C\r → M0\r → O\r
 
 - **reBot-Juxi-CANFD**：本文 §1–§5 就是它的 HIL B2 模块段。通过后按该仓库 `docs/HIL_CHECKLIST.md` 走 B3 单电机帧型探测（`juxi_probe.py`），确认 classic/fd/fd-brs 与数据段速率。
 - **EDULITE_A3FD**：该线用 PEAK PCAN-USB FD 做控制适配器（本模块不创建 `can0`），本模块可以在其 FD 总线上做旁听与帧型核对，不参与控制回路。
+
+## 9. Phase 31 实机验证记录（2026-12-28）
+
+环境：Windows 11 + Python 3（`pyserial`），两块 Juxi USB2CANFD 板 CN1 UART
+交叉连接、CN2 CAN 互连（500 kbps 标称 / 2 Mbps 数据），产品/兼容变体通过
+SW1 BOOT0 + ST 系统 DFU 烧录并回读校验。自动化命令与判据见
+[`tests/README §13`](../tests/README.md)。
+
+已通过的项目：
+
+| 项目 | 结果 |
+|---|---|
+| UART 透传 | 115200/230400/921600 双向 1024 B 字节一致；0x00..0xFF 原始透明；115200 全双工 4096 B；921600 单向持续 64 KiB 双向均 65536/65536、`uart_errors=0`；115200 全双工 8192 B 与 100 帧 CAN 并发通过 |
+| UART 流控（Phase 31） | `0x0C/0x8C` 开启 XON/XOFF 后 921600 64 KiB（主机暂停读取 1 s 反压）65536/65536 完整、写端阻塞后恢复、`rx_drop=tx_drop=uart_errors=0`、B RX 环保持 138 B；关闭后 `0x11/0x13` 作为普通数据透传 |
+| UART 统计（`0x0B/0x8B`） | product/compat/proto1/proto2：默认 115200、环 256/256、`flow_flags` 随 `0x0C` 在 0/0x02 间正确变化；`SET_LINE_CODING 921600` 后 `0x8B baud=921600` |
+| RX FIFO 修复 | 未开流控时 921600 持续 64 KiB 原基线会因 ORE 丢失数十字节；启用 USART1 8 字节硬件 RX FIFO 后两个方向零错误、零丢字节 |
+| CAN 故障注入 | B 只听模式无 ACK：40 帧触发 ACK 错误、TEC=128 error-passive、`0x07` ack/warning/passive 事件；恢复正常后通信恢复；A 500k / B 250k 失配：双方报错、A 进入 bus-off 并自动恢复到 active；坏 CRC 与非法 count 返回 `0x84` 错误且不重启、随后正常收发 |
+| 身份与 IWDG 变体 | product（`Juxi USB2CANFD V1.0.0`、IWDG=1）、compat（`WeAct Studio V1.0.0.0`、`0483:5740`、`B2` 前缀、IWDG=1）、product+IWDG=0、compat+IWDG=0 四个最终产物均烧录回读一致并通过 `V`/`0x8A iwdg_enabled` 验证；compat 双板 CAN 收发 + 0x8B 冒烟通过 |
+| Candlelight 2.5 | 解码后的 37500 B bin 经 ST DFU 烧录回读一致；正常上电枚举为 `1d50:606f`，Windows 识别 `CAN FD Interface` 与 `Firmware Update Interface`（DFU Runtime），随后已恢复 product 固件 |
+
+尚未在本次环境完成：USB SET_FEATURE/CLEAR_FEATURE(ENDPOINT_HALT) 与总线
+suspend/resume 的实机注入（类/核心层 host 回归通过，但 Windows 非管理员环境
+无法向 usbser 绑定的接口发控制请求，需要 Linux 主机如 `usb_suspend`/pyusb
+或 USB 分析仪）、M1 只听模式第三节点收帧、短路/掉电故障注入、72 小时长稳、
+低波特率精度。`tests/README §13` 与 §10 保留对应判据。
