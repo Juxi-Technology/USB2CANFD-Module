@@ -5,8 +5,8 @@
 **简体中文** | [English](README.md)
 
 > **开发中**：固件已完成到 Phase 31，host 测试与 product/compat/IWDG=0 三种 ARM 构建通过；
-> 两块实物板 HIL 已覆盖 SLCAN、二进制批量、吞吐、UART 透传与可选 XON/XOFF 流控、UART 统计（`0x0B/0x8B`、`0x0C/0x8C`）、CAN 故障注入，以及 compat 与 IWDG=0 构建的运行态；Candlelight 2.5 固件已烧录并完成枚举验证。
-> **USB HALT/suspend 实机注入、M1 只听模式第三节点收帧、短路/掉电故障注入与 72 小时长稳尚未完成，不可用于量产或发货**。硬件原理图已完成，原理图 PDF、3D 板卡 PDF 与 Apache-2.0 许可证已入库；可编辑 EDA 源文件暂未入库。
+> 两块实物板 HIL 已覆盖 SLCAN、二进制批量、吞吐、UART 透传与可选 XON/XOFF 流控、UART 统计（`0x0B/0x8B`、`0x0C/0x8C`）、CAN 故障注入，以及 compat 与 IWDG=0 构建的运行态；USB 端点 HALT/CLEAR 与 suspend/resume 已在 Linux 主机实测；Candlelight 2.5 固件已烧录、枚举并在 Linux 上验证 `gs_usb` 经典 CAN 与 CAN FD 数据通路。
+> **M1 只听模式第三节点收帧、短路/掉电故障注入、低波特率精度、72 小时长稳与非法端点请求错误实机（受 VMware USB 直通限制）尚未完成，不可用于量产或发货**。硬件原理图已完成，原理图 PDF、3D 板卡 PDF 与 Apache-2.0 许可证已入库；可编辑 EDA 源文件暂未入库。
 
 USB2CANFD-Module（产品名 **Juxi USB2CANFD**）是一个自研的 USB 转 CAN FD 模块，面向嵌入式开发、汽车电子台架与工业现场调试。它通过一个 USB 全速接口同时提供两个 CDC-ACM 串口：
 
@@ -108,15 +108,15 @@ hardware/       自研板原理图 PDF、3D 板卡 PDF（Apache-2.0；可编辑 
 | 主机工具 | 可用（Python 标准库 / C99） |
 | 量产 | 未就绪：占位 VID/PID、未签名 INF、SLA0044 待法务确认 |
 
-- **已上板验证（两块实物板，2026-12-28）**：双 CDC 枚举（`1209:0001` 两个 COM 口）；SLCAN ASCII 全部命令与模式（S0–S7 / Y2–Y5 / 自定义 S、Y，64 字节 FD 帧、远程帧、H1 增强模式、f/F 过滤、慢速输入与行超时、C→O）；`juxi_canfd.py` 二进制批量模式全部功能（批量收发、autobaud、过滤、触发录制、CSV/ASC 录制与回放、时间同步、JSON/live 输出、例程、`0x0B/0x8B` UART 统计、`0x0C/0x8C` 流控配置）；吞吐（1000 帧 64 字节 FD+BRS，1 Mbps/5 Mbps，端到端约 3,500 帧/s，零丢弃）；UART 透传（MI_02 双向字节一致，115200/230400/921600，921600 持续 64 KiB 双向零错误，全双工并与 CAN 并发）；可选 XON/XOFF 流控（64 KiB 反压传输完整、零丢弃零错误，关闭时 `0x11/0x13` 原样透传）；CAN 错误事件、error passive 上报与故障注入（只听无 ACK → TEC 128 error-passive，500k/250k 失配 → bus-off 并自动恢复，坏批量记录返回 `0x84` 且不重启）；compat（`0483:5740`、`WeAct Studio V1.0.0.0`、`B2` 序列号前缀）与 IWDG=0 构建（`0x8A iwdg_enabled=false`）运行态验证；Candlelight 2.5 原始 bin 烧录并枚举为 `1d50:606f`（CAN FD 与 DFU Runtime 接口）；5 分钟混合帧 soak（4204/4204）。
-- **尚未验证 / 待测**：USB SET_FEATURE/CLEAR_FEATURE(ENDPOINT_HALT) 与 suspend/resume 实机注入（host 类/核心层回归通过，需要 Linux 主机或 USB 分析仪）；M1 只听模式第三节点收帧；短路、掉电等故障注入与 72 小时长稳；低波特率精度；Candlelight `gs_usb` CAN 数据通路（Windows 上只验证枚举，无 SocketCAN）。不能据此判定可量产。
+- **已上板验证（两块实物板，2026-12-28）**：双 CDC 枚举（`1209:0001` 两个 COM 口）；SLCAN ASCII 全部命令与模式（S0–S7 / Y2–Y5 / 自定义 S、Y，64 字节 FD 帧、远程帧、H1 增强模式、f/F 过滤、慢速输入与行超时、C→O）；`juxi_canfd.py` 二进制批量模式全部功能（批量收发、autobaud、过滤、触发录制、CSV/ASC 录制与回放、时间同步、JSON/live 输出、例程、`0x0B/0x8B` UART 统计、`0x0C/0x8C` 流控配置）；吞吐（1000 帧 64 字节 FD+BRS，1 Mbps/5 Mbps，端到端约 3,500 帧/s，零丢弃）；UART 透传（MI_02 双向字节一致，115200/230400/921600，921600 持续 64 KiB 双向零错误，全双工并与 CAN 并发）；可选 XON/XOFF 流控（64 KiB 反压传输完整、零丢弃零错误，关闭时 `0x11/0x13` 原样透传）；CAN 错误事件、error passive 上报与故障注入（只听无 ACK → TEC 128 error-passive，500k/250k 失配 → bus-off 并自动恢复，坏批量记录返回 `0x84` 且不重启）；compat（`0483:5740`、`WeAct Studio V1.0.0.0`、`B2` 序列号前缀）与 IWDG=0 构建（`0x8A iwdg_enabled=false`）运行态验证；Candlelight 2.5 原始 bin 烧录并枚举为 `1d50:606f`（CAN FD 与 DFU Runtime 接口），并在 Linux 上验证 `gs_usb` 数据通路（经典 CAN 500 kbps 标准/扩展帧、CAN FD 500 kbps/2 Mbps 64 字节 BRS 双向字节一致）；Linux raw usbfs 验证 `0x81/0x01/0x84/0x02` 的 `SET_FEATURE`/`CLEAR_FEATURE(ENDPOINT_HALT)` 与总线 suspend/resume（GET_STATUS 反映 halted 且背景收发不静默清除，halted bulk 返回 EPIPE，CLEAR 后字节一致恢复，64 字节响应后 ZLP，挂起期间 200 B 排队恢复后完整送达，512 B 溢出送达 257 B 且 `rx_drop +255`）；5 分钟混合帧 soak（4204/4204）。
+- **尚未验证 / 待测**：非法端点地址与 `wValue≠ENDPOINT_HALT` 请求错误的实机验证（host 回归通过；VMware USB 直通对未知端点 `CLEAR_FEATURE` 崩溃，需物理 Linux 主机）；M1 只听模式第三节点收帧；短路、掉电等故障注入与 72 小时长稳；低波特率精度；`bridge_defer` 的 ready 后写失败竞态（本轮未命中，计数保持 0，但字节保留已验证）。不能据此判定可量产。
 - **实测吞吐**：二进制批量模式回放 1000 帧 64 字节 FD+BRS（1 Mbps/5 Mbps），端到端约 3,500 帧/s（约 225 kB/s 净载荷），A/B 两侧设备计数均为 1000 帧且零丢弃；USB FS 的理论上限约 7,000 帧/s（64 字节帧，估算），>10k 帧/s 需要 USB HS。
 - **UART 流控为可选软件 XON/XOFF**：默认关闭；`0x0C/0x8C` 开启后，256 B RX 环余量 ≤128 B 时发 `0x13`，主机读走后余量 ≥64 B 时发 `0x11`；收到外部 `0x13` 暂停发送，`0x11` 恢复。无 RTS/CTS。开启时 `0x11/0x13` 被流控消耗，不作为普通数据；关闭或外部设备不支持 XON/XOFF 时，主机持续不读仍会溢出 256 B RX 环，丢弃数通过 `0x8B` 查看。
 - **身份仍是占位**：product 使用 pid.codes `0x1209:0x0001`（保留段，不可量产）；compat 使用 ST 的 `0x0483:0x5740`，仅用于兼容测试。
 
 ## 路线图
 
-1. 完成剩余 HIL 项（Linux 主机上的 USB HALT/suspend、M1 第三节点收帧、短路/掉电等故障注入）与 72 小时长稳，按 [`tests/README §10`](tests/README.md) 执行。
+1. 完成剩余 HIL 项（物理 Linux 主机上的非法端点请求错误、M1 第三节点收帧、短路/掉电等故障注入、低波特率精度）与 72 小时长稳，按 [`tests/README §10`](tests/README.md) 执行。
 2. 整理并发布可编辑的硬件设计源文件/BOM（原理图 PDF 与 3D 板卡 PDF 已入库）。
 3. 申请自有 VID/PID，更新并签名 Windows INF，完成 SLA0044/GPL-3.0 法务确认。
 4. 高吞吐测试；评估 USB HS 方案是否必要。

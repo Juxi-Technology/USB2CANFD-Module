@@ -408,6 +408,14 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
     `&MI_00`），而不是透传口；两个口共享 VID/PID/序列号，扫描型工具
     可能选错。复合枚举/两个 COM 口/INF 不在 host 覆盖内。
 
+> **2026-12-28 实机补充**：合法端点 `0x81/0x01/0x84/0x02` 的
+> SET/CLEAR_FEATURE(ENDPOINT_HALT)、背景收发期间保持 halted、CLEAR 后
+> 恢复、64 B 响应的 ZLP，以及 `0x84/0x02` 在 sysfs runtime suspend
+> （200 B 排队、512 B 溢出计数）已用 Linux raw usbfs 实测通过；非法端点
+> 地址与 `wValue≠ENDPOINT_HALT` 未在实机执行——VMware Workstation USB
+> 直通对未知端点 CLEAR_FEATURE 会崩溃（host 回归仍通过）；`bridge_defer`
+> 竞态本轮未命中（0），`bridge_drop=0`。详见 §13 与 `docs/14 §9`。
+
 ## 11. USB class/core host 回归（Phase 25/27/29/30）
 
 Phase 25 的 CDC 类 OUT wLength 修复、Phase 30 的 DataIn ZLP/HALT 策略
@@ -522,10 +530,17 @@ python -I tests/hil/juxi_hil.py fault
   product 的 `firmware/build/`（命令见 [`docs/10 §1.4`](../docs/10-构建与量产配置.md)）。
 - `dfu-util 0.11` 烧写不要带 `:leave`，烧完物理拔插 USB 再上电。
 - Candlelight 2.5 HEX 需先 `arm-none-eabi-objcopy -I ihex -O binary` 转
-  raw bin 再烧；Windows 上只验证了枚举（`1d50:606f`、两个接口），
-  gs_usb/SocketCAN 数据通路需要 Linux 主机测试。
+  raw bin 再烧；Windows 上验证枚举（`1d50:606f`、`CAN FD Interface` 与
+  `Firmware Update Interface`）；Ubuntu 22.04 guest（kernel 6.8 `gs_usb`
+  → `can0`）已实测经典 CAN 500 kbps 标准/扩展帧与 CAN FD 500 kbps/2 Mbps
+  64 B BRS 双向一致（另一侧为 product 板的 ASCII/binary CAN）。配置 FD
+  时先在 down 状态设置 `ip link set can0 type can bitrate 500000 dbitrate
+  2000000 fd on` 再 up；若从经典模式切换后异常，重载 `gs_usb` 后重配。
 
-仍未由本脚本覆盖：USB SET_FEATURE/CLEAR_FEATURE(ENDPOINT_HALT) 与总线
-suspend/resume 的实机注入（§10 第 9 项 / 第 17 项；需要 Linux 主机 pyusb
-或 USB 分析仪）、M1 只听模式第三节点收帧、短路/掉电故障注入、72 小时
-长稳、低波特率精度。
+仍未覆盖的实机项目（2026-12-28 更新）：USB 合法端点 HALT/CLEAR 与
+suspend/resume 已用 Linux raw usbfs 手动验证（结果见 `docs/14 §9`），
+但 `juxi_hil.py` 尚未自动化，且非法端点地址 / `wValue≠ENDPOINT_HALT`
+请求错误未实机执行（host 回归通过；VMware USB 直通对未知端点
+CLEAR_FEATURE 会崩溃，需物理 Linux 主机）；`bridge_defer` 竞态未命中。
+仍待测：M1 只听模式第三节点收帧、短路/掉电故障注入、72 小时长稳、
+低波特率精度。

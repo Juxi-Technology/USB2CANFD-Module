@@ -226,10 +226,22 @@ SW1 BOOT0 + ST 系统 DFU 烧录并回读校验。自动化命令与判据见
 | RX FIFO 修复 | 未开流控时 921600 持续 64 KiB 原基线会因 ORE 丢失数十字节；启用 USART1 8 字节硬件 RX FIFO 后两个方向零错误、零丢字节 |
 | CAN 故障注入 | B 只听模式无 ACK：40 帧触发 ACK 错误、TEC=128 error-passive、`0x07` ack/warning/passive 事件；恢复正常后通信恢复；A 500k / B 250k 失配：双方报错、A 进入 bus-off 并自动恢复到 active；坏 CRC 与非法 count 返回 `0x84` 错误且不重启、随后正常收发 |
 | 身份与 IWDG 变体 | product（`Juxi USB2CANFD V1.0.0`、IWDG=1）、compat（`WeAct Studio V1.0.0.0`、`0483:5740`、`B2` 前缀、IWDG=1）、product+IWDG=0、compat+IWDG=0 四个最终产物均烧录回读一致并通过 `V`/`0x8A iwdg_enabled` 验证；compat 双板 CAN 收发 + 0x8B 冒烟通过 |
-| Candlelight 2.5 | 解码后的 37500 B bin 经 ST DFU 烧录回读一致；正常上电枚举为 `1d50:606f`，Windows 识别 `CAN FD Interface` 与 `Firmware Update Interface`（DFU Runtime），随后已恢复 product 固件 |
+| Candlelight 2.5 | 解码后的 37500 B bin 经 ST DFU 烧录回读一致；Windows 枚举为 `1d50:606f`，识别 `CAN FD Interface` 与 `Firmware Update Interface`（DFU Runtime）；Ubuntu 22.04（kernel 6.8 `gs_usb` → `can0`）经典 CAN 500 kbps 标准/扩展帧、CAN FD 500 kbps/2 Mbps 64 B BRS 双向字节一致；测试后已恢复 product 固件 |
+| USB HALT（SLCAN） | Linux guest raw usbfs，`cdc_acm` 解绑并 claim 4 个接口：`0x81`/`0x01` SET_FEATURE 后 GET_STATUS=1；HALT 期间 bulk IN/OUT 返回 EPIPE，向 `0x01` 写 `V` 不会静默清 HALT（响应丢弃，`ERR_USBTX_DROP` 锁存）；CLEAR 后 GET_STATUS=0，`V` 正常应答 |
+| USB HALT（UART） | `0x84`/`0x02` SET_FEATURE 后 GET_STATUS=1；bulk IN/OUT EPIPE，HALT 期间 35 B UART 输入留在 RX 环等待，`rx_drop=tx_drop=bridge_defer=bridge_drop=0`、`uart_errors=7` 不变；CLEAR 后 `0x84` 读出 35 B 字节一致；`0x02` CLEAR 后 26 B 写回另一块板 UART 字节一致；背景收发期间 GET_STATUS 保持 1 |
+| USB ZLP | 二进制 v2 `0x08` 总线统计响应恰为 64 B；紧随其后的 IN 传输返回 0 字节（已发送 ZLP） |
+| USB suspend/resume | `cdc_acm` 解绑且关闭 usbfs fd，sysfs `control=auto` + `autosuspend_delay_ms=0` → `runtime_status=suspended usage=0`；挂起期间对端写入 200 B 后仍保持 suspended（`suspended_ms` 增长）；`control=on` 唤醒 active 后 `0x84` 读出 200 B 字节一致，统计不变；挂起期间写 512 B：恢复后送出前 257 B（256 B RX 环 + 1 B USART RDR）字节一致，`rx_drop +255`（257+255=512），`bridge_drop=0`、`uart_errors` 不变；`bridge_defer` 竞态未命中（0） |
 
-尚未在本次环境完成：USB SET_FEATURE/CLEAR_FEATURE(ENDPOINT_HALT) 与总线
-suspend/resume 的实机注入（类/核心层 host 回归通过，但 Windows 非管理员环境
-无法向 usbser 绑定的接口发控制请求，需要 Linux 主机如 `usb_suspend`/pyusb
-或 USB 分析仪）、M1 只听模式第三节点收帧、短路/掉电故障注入、72 小时长稳、
-低波特率精度。`tests/README §13` 与 §10 保留对应判据。
+新增实机验证补充（2026-12-28，Linux guest）：HALT/suspend 在 Ubuntu 22.04
+guest（VMware Workstation USB 直通，kernel 6.8.0-136-generic）中用 raw
+usbfs 执行；Candlelight 在 guest 中用 `gs_usb` 驱动实测。`0x02`/`0x84`
+恢复后 GET_STATUS 均为 0，随后 product 板重新烧录 `firmware/build/firmware.bin`
+并确认 `V` 无 `ERR=`（错误寄存器清零）。
+
+尚未在本次环境完成：M1 只听模式第三节点收帧、短路/掉电故障注入、72 小时
+长稳、低波特率精度本轮按用户要求暂未执行。另有两类 USB 判据只保留 host
+回归结果、未完成实机：非法端点地址与 `wValue≠ENDPOINT_HALT` 的
+SET/CLEAR_FEATURE 请求错误（VMware Workstation 的 USB 直通在未知端点
+CLEAR_FEATURE 时会导致 VMware 进程崩溃，需物理 Linux 主机或 USB 分析仪
+补测）；`bridge_defer` 的“ready() 后写失败”竞态（本轮未命中，实测为 0，
+但字节保留与 `bridge_drop=0` 已验证）。`tests/README §10` 与 §13 保留对应判据。

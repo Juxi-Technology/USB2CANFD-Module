@@ -8,13 +8,16 @@
 > product/compat/IWDG=0 ARM builds pass. Hardware HIL on two boards covers
 > SLCAN, binary bulk mode, throughput, USB-UART passthrough and optional
 > XON/XOFF flow control, UART statistics (`0x0B/0x8B`, `0x0C/0x8C`), CAN
-> fault injection, and runtime checks of the compat and IWDG=0 builds; the
-> Candlelight 2.5 image was flashed and enumerated. **USB HALT/suspend on
-> hardware, M1 listen-only receive with a third node, short-circuit/power-loss
-> fault injection, and a 72-hour soak are still open; not ready for production
-> or shipment.** The schematic is complete; the schematic PDF, 3D board PDF,
-> and Apache-2.0 hardware license are tracked in `hardware/`, while editable
-> EDA sources are not yet tracked.
+> fault injection, and runtime checks of the compat and IWDG=0 builds;
+> USB SET_FEATURE/CLEAR_FEATURE(ENDPOINT_HALT) and suspend/resume were
+> tested on a Linux host; the Candlelight 2.5 image was flashed, enumerated,
+> and its `gs_usb` CAN data path (classic + CAN FD) was tested on Linux.
+> **M1 listen-only receive with a third node, short-circuit/power-loss
+> fault injection, low-baud accuracy, a 72-hour soak, and invalid-endpoint
+> request-error checks (blocked by VMware USB passthrough) are still open;
+> not ready for production or shipment.** The schematic is complete; the
+> schematic PDF, 3D board PDF, and Apache-2.0 hardware license are tracked
+> in `hardware/`, while editable EDA sources are not yet tracked.
 
 USB2CANFD-Module (product name **Juxi USB2CANFD**) is a custom-designed USB-to-CAN-FD module for embedded development, automotive test benches, and industrial field debugging. A single USB Full-Speed interface exposes two CDC-ACM serial ports:
 
@@ -116,15 +119,15 @@ hardware/       board schematic PDF and 3D board PDF (Apache-2.0; editable EDA s
 | Host tools | Available (Python standard library / C99) |
 | Production | Not ready: placeholder VID/PID, unsigned INF, SLA0044 pending legal review |
 
-- **Validated on hardware (two boards, 2026-12-28)**: dual CDC enumeration (`1209:0001`, two COM ports); all SLCAN ASCII commands and modes (S0–S7 / Y2–Y5 / custom S and Y, 64-byte FD frames, remote frames, H1 enhanced mode, f/F filters, slow input and line timeout, C→O); all `juxi_canfd.py` binary bulk features (bulk TX/RX, autobaud, filters, trigger recording, CSV/ASC record and replay, time sync, JSON/live output, examples, `0x0B/0x8B` UART stats, `0x0C/0x8C` flow config); throughput (1000 × 64-byte FD+BRS frames at 1 Mbps/5 Mbps, about 3,500 frames/s end-to-end, zero drops); USB-UART passthrough (byte-exact both directions, 115200/230400/921600, 921600 sustained 64 KiB each way with zero UART errors, full-duplex and concurrent CAN traffic); optional XON/XOFF flow control (64 KiB backpressured transfer intact, zero drops/errors, `0x11/0x13` pass as data when disabled); CAN error events, error-passive reporting, and fault injection (listen-only no-ACK → TEC 128 error-passive, 500k/250k mismatch → bus-off and auto-recovery, corrupt bulk records return `0x84` without reboot); compat (`0483:5740`, `WeAct Studio V1.0.0.0`, `B2` serial prefix) and IWDG=0 builds (`0x8A iwdg_enabled=false`) runtime-checked; Candlelight 2.5 raw binary flashed and enumerated as `1d50:606f` with CAN FD and DFU runtime interfaces; 5-minute mixed-frame soak (4204/4204).
-- **Not yet validated**: USB SET_FEATURE/CLEAR_FEATURE(ENDPOINT_HALT) and suspend/resume on real hardware (host class/core regressions pass; needs a Linux host or USB analyzer); M1 listen-only receive with a third node; short-circuit and power-loss fault injection; a 72-hour soak; low-baud accuracy; Candlelight `gs_usb` CAN data path (enumeration only on Windows, no SocketCAN). Do not treat this as production-ready.
+- **Validated on hardware (two boards, 2026-12-28)**: dual CDC enumeration (`1209:0001`, two COM ports); all SLCAN ASCII commands and modes (S0–S7 / Y2–Y5 / custom S and Y, 64-byte FD frames, remote frames, H1 enhanced mode, f/F filters, slow input and line timeout, C→O); all `juxi_canfd.py` binary bulk features (bulk TX/RX, autobaud, filters, trigger recording, CSV/ASC record and replay, time sync, JSON/live output, examples, `0x0B/0x8B` UART stats, `0x0C/0x8C` flow config); throughput (1000 × 64-byte FD+BRS frames at 1 Mbps/5 Mbps, about 3,500 frames/s end-to-end, zero drops); USB-UART passthrough (byte-exact both directions, 115200/230400/921600, 921600 sustained 64 KiB each way with zero UART errors, full-duplex and concurrent CAN traffic); optional XON/XOFF flow control (64 KiB backpressured transfer intact, zero drops/errors, `0x11/0x13` pass as data when disabled); CAN error events, error-passive reporting, and fault injection (listen-only no-ACK → TEC 128 error-passive, 500k/250k mismatch → bus-off and auto-recovery, corrupt bulk records return `0x84` without reboot); compat (`0483:5740`, `WeAct Studio V1.0.0.0`, `B2` serial prefix) and IWDG=0 builds (`0x8A iwdg_enabled=false`) runtime-checked; Candlelight 2.5 raw binary flashed, enumerated as `1d50:606f` with CAN FD and DFU runtime interfaces, and its `gs_usb` CAN data path verified on Linux (classic 500 kbps standard/extended and CAN FD 500 kbps/2 Mbps 64-byte BRS, both directions byte-exact); USB `SET_FEATURE`/`CLEAR_FEATURE(ENDPOINT_HALT)` on endpoints `0x81/0x01/0x84/0x02` and bus suspend/resume via Linux raw usbfs (halt reported by GET_STATUS and held under background traffic, EPIPE on halted bulk transfers, CLEAR recovery byte-exact, 64-byte response + ZLP, 200 B queued while suspended and delivered intact, 512 B overflow delivering 257 B + `rx_drop +255`); 5-minute mixed-frame soak (4204/4204).
+- **Not yet validated**: invalid-endpoint-address and `wValue≠ENDPOINT_HALT` request-error cases on hardware (host regressions pass; VMware USB passthrough crashes on unknown-endpoint `CLEAR_FEATURE`, needs a physical Linux host); M1 listen-only receive with a third node; short-circuit and power-loss fault injection; a 72-hour soak; low-baud accuracy; the `bridge_defer` ready-to-write race (counter stayed 0 while byte retention was verified). Do not treat this as production-ready.
 - **Measured throughput**: binary bulk replay of 1000 × 64-byte FD+BRS frames (1 Mbps/5 Mbps) ran at about 3,500 frames/s end-to-end (about 225 kB/s payload) with all 1000 frames accounted on both devices and zero drops. The USB FS estimate for 64-byte frames is about 7,000 frames/s; more than 10k frames/s needs USB HS.
 - **UART flow control is optional software XON/XOFF**: off by default; `0x0C/0x8C` enables XON/XOFF (`0x13` sent when the 256-byte RX ring has ≤128 bytes free, `0x11` when ≥64 bytes free; incoming `0x13` pauses TX, `0x11` resumes). No RTS/CTS. When enabled, `0x11/0x13` are consumed by flow control and are not passed as data. With flow disabled or an external device that ignores XON/XOFF, a host that stops reading still overflows the 256-byte RX ring; drops are exposed via `0x8B`.
 - **Placeholder identity**: product uses pid.codes `0x1209:0x0001` (reserved range, not for production); compat uses ST's `0x0483:0x5740` and is for compatibility testing only.
 
 ## Roadmap
 
-1. Finish the remaining HIL items (USB HALT/suspend on a Linux host, M1 receive with a third node, short-circuit/power-loss fault injection) and a 72-hour soak, following [`tests/README §10`](tests/README.md).
+1. Finish the remaining HIL items (invalid-endpoint request-error checks on a physical Linux host, M1 receive with a third node, short-circuit/power-loss fault injection, low-baud accuracy) and a 72-hour soak, following [`tests/README §10`](tests/README.md).
 2. Publish editable hardware design sources and BOM (the schematic PDF and 3D board PDF are already tracked).
 3. Obtain a real VID/PID, update and sign the Windows INF, and complete the SLA0044/GPL-3.0 legal review.
 4. High-throughput testing; evaluate whether a USB HS design is needed.

@@ -38,7 +38,7 @@ CAN 侧使用 CA-IS2062A（最高 5 Mbps 数据段），与上游目标板的收
 
 与上游仓库自带的 `STM32G431_Candlelight2.5_WeActStudio_0x260416.hex`（102,065 B，sha256 `f358d25e122a9afe4896e68a84aad5d5de18c6353eac21200e6fa756bfb88486`）相比，大小和哈希不同，原因是编译器/构建环境不同；两者使用同一份上游源码和同一目标配置。
 
-**实机验证（2026-12-28）**：把 `dist/` 里的 HEX 用 `arm-none-eabi-objcopy -I ihex -O binary` 转成 37,500 B 原始 bin，经 BOOT0 + ST 系统 DFU 烧录到 Juxi USB2CANFD 板并回读逐字节一致；正常上电枚举为 `1d50:606f`（`bcdDevice 26.04`），Windows 识别 `CAN FD Interface`（接口 0）与 `Firmware Update Interface`（DFU Runtime，接口 1），PnP 状态正常。**Windows 上没有 SocketCAN，`gs_usb` 的 CAN 收发数据通路尚未实测**；需要 Linux（`gs_usb` → `can0`）或 gs_usb 主机工具验证。测试后板子已恢复 product 主固件。
+**实机验证（2026-12-28）**：把 `dist/` 里的 HEX 用 `arm-none-eabi-objcopy -I ihex -O binary` 转成 37,500 B 原始 bin，经 BOOT0 + ST 系统 DFU 烧录到 Juxi USB2CANFD 板并回读逐字节一致；正常上电枚举为 `1d50:606f`（`bcdDevice 26.04`），Windows 识别 `CAN FD Interface`（接口 0）与 `Firmware Update Interface`（DFU Runtime，接口 1），PnP 状态正常。**Linux 数据通路（Ubuntu 22.04，kernel 6.8.0-136-generic，`gs_usb` → `can0`）已验证**：经典 CAN 500 kbps 标准/扩展帧双向字节一致；CAN FD 500 kbps 标称 / 2 Mbps 数据段 64 字节 BRS 帧双向字节一致（另一侧为运行 product 主固件的 Juxi USB2CANFD 板）。FD 配置需在接口 down 状态执行 `ip link set can0 type can bitrate 500000 dbitrate 2000000 fd on` 再 up；本机从经典模式直接 `ip link set can0 down` 曾卡顿并出现 `gs_usb_rx_offload` 内核 WARNING，重载 `gs_usb` 后重新配置即正常。测试后板子已恢复 product 主固件（`V` 无错误寄存器）。
 
 ## 重新构建
 
