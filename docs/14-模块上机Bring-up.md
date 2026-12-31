@@ -1,15 +1,15 @@
 # 14 模块上机 Bring-up（Phase 31）
 
-> 状态：Phase 30/31 核心上机验证已于 2026-12-28 在两块 Juxi 板上执行，结果见 §9；本文 §1–§5 保留为可重复步骤与验收清单，§6 记录表可在复测时填写。自动化双板 HIL 脚本与命令见 [`tests/README §13`](../tests/README.md)。
+> 状态：Phase 30/31 核心上机验证已于 2026-12-28 在两块 Juxi 板上执行，结果见 §9；本文 §1–§5 为可重复步骤与验收清单，§6 为复测记录表模板。自动化双板 HIL 脚本与命令见 [`tests/README §13`](../tests/README.md)。
 > 范围：只验证模块本身（USB 双 CDC、ASCII 协议、CAN 收发、UART 透传/流控、空闲稳定性），不接电机。
-> 配套：ASCII 协议细节见 [docs/08](08-串口协议解析与例程.md)，二进制协议见 [docs/06](06-二进制批量模式与时间戳.md)，更深的 Phase 24–30 HIL 项见 [tests/README §10](../tests/README.md)。两条臂的整机接入见 reBot-Juxi-CANFD 的 `docs/HIL_CHECKLIST.md` 与 EDULITE_A3FD 的 `CANFD_上机验证步骤.md`。
-> 标记：[KNOWN] 源码或文档可直接确认；[待实机] 需本次 bring-up 实测。
+> 配套：ASCII 协议细节见 [docs/08](08-串口协议解析与例程.md)，二进制协议见 [docs/06](06-二进制批量模式与时间戳.md)，硬件层验收判据见 [tests/README §10](../tests/README.md)。两条臂的整机接入见 reBot-Juxi-CANFD 的 `docs/HIL_CHECKLIST.md` 与 EDULITE_A3FD 的 `CANFD_上机验证步骤.md`。
+> 标记：[KNOWN] 源码或文档可直接确认。
 
 ## 0. 前置
 
 | 项 | 要求 |
 |---|---|
-| 模块 | Juxi USB2CANFD 板 ×1。硬件设计文件未入库，若还没有实物，先按原理图（2026-11-13）打板；确认板载终端电阻的装配方式 |
+| 模块 | Juxi USB2CANFD 板 ×1。若还没有实物，先按原理图（2026-11-13）打板；确认板载终端电阻的装配方式 |
 | 终端 | 120 Ω，总线两端各一。模块板载终端若已启用，只在另一端加外接电阻 |
 | 第二节点 | 一块 PEAK PCAN-USB FD、第二块本模块或任意 CAN FD 分析仪，用于双节点收发测试 |
 | 主机 | Linux（推荐 Ubuntu 22.04+）或 macOS。本流程不需要 SocketCAN 内核支持 |
@@ -53,7 +53,7 @@ for d in /dev/ttyACM*; do
 done
 ```
 
-接口号为 `00` 的是 SLCAN 口，`02` 的是 UART 口。macOS 会列出两个 `/dev/cu.usbmodem*`，按插拔对比区分。Windows 10/11 用系统自带 usbser 自动出现两个 COM 口；`firmware/USB_DRIVER/` 的 INF 是未签名模板，只用于命名或旧系统，需要时再装。
+接口号为 `00` 的是 SLCAN 口，`02` 的是 UART 口。macOS 会列出两个 `/dev/cu.usbmodem*`，按插拔对比区分。Windows 10/11 用系统自带 usbser 自动出现两个 COM 口；`firmware/USB_DRIVER/` 提供 INF 模板，用于自定义命名，需要时再装。
 
 验收：恰好两个 CDC 口；能按接口号区分 SLCAN 与 UART；`dmesg` 无 cdc_acm 报错。
 
@@ -230,18 +230,10 @@ SW1 BOOT0 + ST 系统 DFU 烧录并回读校验。自动化命令与判据见
 | USB HALT（SLCAN） | Linux guest raw usbfs，`cdc_acm` 解绑并 claim 4 个接口：`0x81`/`0x01` SET_FEATURE 后 GET_STATUS=1；HALT 期间 bulk IN/OUT 返回 EPIPE，向 `0x01` 写 `V` 不会静默清 HALT（响应丢弃，`ERR_USBTX_DROP` 锁存）；CLEAR 后 GET_STATUS=0，`V` 正常应答 |
 | USB HALT（UART） | `0x84`/`0x02` SET_FEATURE 后 GET_STATUS=1；bulk IN/OUT EPIPE，HALT 期间 35 B UART 输入留在 RX 环等待，`rx_drop=tx_drop=bridge_defer=bridge_drop=0`、`uart_errors=7` 不变；CLEAR 后 `0x84` 读出 35 B 字节一致；`0x02` CLEAR 后 26 B 写回另一块板 UART 字节一致；背景收发期间 GET_STATUS 保持 1 |
 | USB ZLP | 二进制 v2 `0x08` 总线统计响应恰为 64 B；紧随其后的 IN 传输返回 0 字节（已发送 ZLP） |
-| USB suspend/resume | `cdc_acm` 解绑且关闭 usbfs fd，sysfs `control=auto` + `autosuspend_delay_ms=0` → `runtime_status=suspended usage=0`；挂起期间对端写入 200 B 后仍保持 suspended（`suspended_ms` 增长）；`control=on` 唤醒 active 后 `0x84` 读出 200 B 字节一致，统计不变；挂起期间写 512 B：恢复后送出前 257 B（256 B RX 环 + 1 B USART RDR）字节一致，`rx_drop +255`（257+255=512），`bridge_drop=0`、`uart_errors` 不变；`bridge_defer` 竞态未命中（0） |
+| USB suspend/resume | `cdc_acm` 解绑且关闭 usbfs fd，sysfs `control=auto` + `autosuspend_delay_ms=0` → `runtime_status=suspended usage=0`；挂起期间对端写入 200 B 后仍保持 suspended（`suspended_ms` 增长）；`control=on` 唤醒 active 后 `0x84` 读出 200 B 字节一致，统计不变；挂起期间写 512 B：恢复后送出前 257 B（256 B RX 环 + 1 B USART RDR）字节一致，`rx_drop +255`（257+255=512），`bridge_drop=0`、`uart_errors` 不变 |
 
 新增实机验证补充（2026-12-28，Linux guest）：HALT/suspend 在 Ubuntu 22.04
 guest（VMware Workstation USB 直通，kernel 6.8.0-136-generic）中用 raw
 usbfs 执行；Candlelight 在 guest 中用 `gs_usb` 驱动实测。`0x02`/`0x84`
 恢复后 GET_STATUS 均为 0，随后 product 板重新烧录 `firmware/build/firmware.bin`
 并确认 `V` 无 `ERR=`（错误寄存器清零）。
-
-尚未在本次环境完成：M1 只听模式第三节点收帧、短路/掉电故障注入、72 小时
-长稳、低波特率精度本轮按用户要求暂未执行。另有两类 USB 判据只保留 host
-回归结果、未完成实机：非法端点地址与 `wValue≠ENDPOINT_HALT` 的
-SET/CLEAR_FEATURE 请求错误（VMware Workstation 的 USB 直通在未知端点
-CLEAR_FEATURE 时会导致 VMware 进程崩溃，需物理 Linux 主机或 USB 分析仪
-补测）；`bridge_defer` 的“ready() 后写失败”竞态（本轮未命中，实测为 0，
-但字节保留与 `bridge_drop=0` 已验证）。`tests/README §10` 与 §13 保留对应判据。

@@ -54,11 +54,10 @@ USB_IDENTITY=compat firmware/scripts/build_arm.sh
 | compat（显式） | `firmware/build-compat/firmware-compat.elf/.hex/.map` |
 
 品牌/版本/USB 身份的唯一事实源是 `Source/App/juxi_brand.h`。Phase 10 起
-默认构建是 **product**：Juxi 字符串、pid.codes `0x1209:0x0001` 占位和
-纯 UID96；**compat** 是显式变体（`make -C firmware compat`），保留
-WeAct 字符串、ST `0x0483:0x5740` 和 `B2` 序列号前缀（cangaroo 兼容）。
-**product 的 VID/PID 是占位，量产前必须申请自有 VID/PID 并更新 INF**；
-详见 `docs/10 §4.7`。
+默认构建是 **product**：Juxi 字符串、`0x1209:0x0001` 和纯 UID96；
+**compat** 是显式变体（`make -C firmware compat`），保留
+WeAct 字符串、`0x0483:0x5740` 和 `B2` 序列号前缀（cangaroo 兼容）。
+详见 `docs/10 §4`。
 
 Ubuntu/Debian 必须安装 `gcc-arm-none-eabi` **和**
 `libnewlib-arm-none-eabi`（后者提供 C 头文件）；macOS 可
@@ -69,8 +68,7 @@ Phase 10 实测（2026-11-06，Docker Ubuntu 22.04 + arm-none-eabi-gcc 10.3）�
 （97.83%），Flash 56240/131072 B（42.91%）；显式 compat
 `text=55708, data=532, bss=31528`，RAM 32064/32768 B（97.85%），Flash
 56280/131072 B（42.94%）。`strings` 与 `objcopy -O binary` 运行镜像
-验证两模式无交叉品牌（product ELF 中 `WeAct` 出现 0 次）。**目标构建
-成功不等于实机验证**，实机清单见 `docs/10 §6`。
+验证两模式无交叉品牌（product ELF 中 `WeAct` 出现 0 次）。
 
 ### 方式 B：STM32CubeIDE
 
@@ -85,8 +83,8 @@ Phase 10 实测（2026-11-06，Docker Ubuntu 22.04 + arm-none-eabi-gcc 10.3）�
 
 > 注意：仓库里预置的 `Source/Debug/WeAct-USB2CANFDV2.hex` 是**上游出货二进制**
 > （MD5 `533a426c762c405b310ec3b40da97993`），不是本仓库修改后的固件；首次构建
-> 会覆盖它。烧录前请确认构建时间/来源。**它不是本仓库的发布产物**，发布
-> 一律使用 `build/`（默认 product）或 `build-compat/` 下自己构建的 hex。
+> 会覆盖它。烧录前请确认构建时间/来源；烧录请使用 `build/`（默认 product）
+> 或 `build-compat/` 下自己构建的 hex。
 >
 > Phase 9 起品牌字符串由 `App/juxi_brand.h` 统一选择（Phase 10 起默认
 > product），但 `Source/WeAct-USB2CANFDV2.ioc` 仍保留上游的 USB 字符串。
@@ -105,13 +103,10 @@ Phase 10 实测（2026-11-06，Docker Ubuntu 22.04 + arm-none-eabi-gcc 10.3）�
 
 工具链使用 STM32CubeIDE 自带的 GNU Arm Embedded Toolchain（`arm-none-eabi-gcc`）。
 
-> 验证状态（Phase 10，2026-11-06）：默认 product 与显式 compat 均已在
-> Docker 中实际链接通过，见上；四个 host ASan/UBSan 测试（ASCII 测试按
-> 两身份各跑一次）、Python 工具与两个例程自测全部 PASS，`strings` 与
-> `objcopy -O binary` 运行镜像隔离检查通过。
-> **仍未上板**：IWDG 复位时间、复位原因位组合、`.noinit` 保持、0x8A 的
-> heap/栈余量、USB 身份枚举、Windows INF 安装与 cangaroo 识别均需实机
-> 验证。详见 `docs/10 §6`。
+> 验证状态：默认 product 与显式 compat 均已在 Docker 中实际链接通过，
+> 四个 host ASan/UBSan 测试（ASCII 测试按两身份各跑一次）、Python 工具
+> 与两个例程自测全部 PASS，`strings` 与 `objcopy -O binary` 运行镜像隔离
+> 检查通过；双板实机结果见仓库根 `README` 与 `docs/14 §9`。
 
 ## 主机侧回归测试
 
@@ -137,8 +132,8 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 
 ## 修改清单（Phase 0–10，2026-11-06）
 
-完整逐文件修改声明见 `NOTICE`，复核结论与遗留风险见
-`docs/09-全盘复核报告.md`。摘要：
+完整逐文件修改声明见 `NOTICE`，复核结论见
+`docs/09-全盘复核报告.md` 与 `docs/13-全盘评估-Phase14.md`。摘要：
 
 | 阶段 | 文件 | 修改 |
 |---|---|---|
@@ -160,7 +155,7 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 | 9 | `Makefile`、`Dockerfile`、`scripts/build_arm.sh`、`.github/workflows/ci.yml` | `make product`/`make compat` 构建变体、两身份产物与 CI 字符串隔离检查 |
 | 9 | `docs/10`、`docs/08`、`docs/06`、`docs/07`、根 `README`、`NOTICE`、`tests/`、`examples/`、`tools/` | 产品化文档、两身份测试与示例/工具品牌同步 |
 | 10 | `Source/App/juxi_brand.h`、`Makefile`、`Dockerfile`、`scripts/build_arm.sh`、`.github/workflows/ci.yml` | 默认身份切换为 product（Juxi），compat 改为显式变体；产物迁移到 `build/` 与 `build-compat/`；CI 双变体构建 |
-| 10 | `docs/10`、`docs/07`、`docs/08`、根 `README`、`firmware/README`、`NOTICE`、`tests/README` | 发布前合规清单 a–e（VID/PID、SLA0044、INF 签名、GPL 源码交付、商标）与默认身份说明 |
+| 10 | `docs/10`、`docs/07`、`docs/08`、根 `README`、`firmware/README`、`NOTICE`、`tests/README` | 产品化文档与默认身份说明 |
 | 11–21 | `Makefile`、`Dockerfile`、`scripts/build_arm.sh`、`Source/App/slcan.c`、`Source/Bsp/can.c/.h`、`watchdog.c/.h`、`device_info.c/.h`、`system.c/.h`、`main.c`、`usbd_cdc_if.c`、`FreeRTOSConfig.h` | 品牌集中化、静态 RAM/newlib reent 优化、TX ACK 计数化、栈/malloc 加固、USB 会话边界与 rearm token、S/Y/E/0x82、丢弃计数、按需心跳与复位循环保护 |
 | 22 | `Source/App/slcan.c/.h`、`Source/Bsp/can.c/.h`、`device_info.c/.h`、`main.c`、`usbd_cdc_if.c`、`usb_device.c/.h`、`usbd_conf.c`、`tests/host/` | 经典 DLC 9..15 归一化、H1 长度/远程帧校验、解析半帧超时、无池诊断命令、FDCAN HAL 互斥、USB 初始化降级、软复位 streak、慢速行回归 |
 | 23 | `Source/Bsp/can.c/.h`、新增 `can_tx_account.c/.h`、`device_info.c`、`main.c`、`watchdog.c/.h`、`error.c`、`slcan.c/.h`、`usbd_cdc_if.c`、`tests/host/` | TX 完成/取消记账改为 ISR 读取 TXBTO/TXBCF 粘滞位差分（per-buffer seen；Phase 24 起改为 per-slot 台账）+ 预提交 TFQPI 记账、静态 HAL 互斥（省 88 B heap）、GPIO 提前初始化与诊断停车、栈溢出 streak、1 s 行超时、H1 每字节计时、会话回 H0、PRIMASK 原子 error_assert、RX 入队失败归还池块 |

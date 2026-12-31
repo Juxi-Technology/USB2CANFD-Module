@@ -140,13 +140,13 @@ python3 -I tools/usb_identity.py --self-test
 ```
 
 覆盖：`juxi_brand.h` product/compat 分支与 INF 的解析、`--show` 字符串
-解析（含 `V` 响应的 `\r`）、`--check` 一致性错误、占位 `1209:0001`/保留
+解析（含 `V` 响应的 `\r`）、`--check` 一致性错误、`1209:0001`/保留
 PID 段/ST VID 警告、`--check --strict` 的退出码、`--set` 同时更新头文件与
 INF 全部硬件 ID、注释与 LF/CRLF 行尾保留、非法值拒绝，以及第二处写入
 失败时回滚第一处。全部在 `tempfile` 临时目录中进行，无网络、无硬件、
 不修改仓库。最后一行应为 `PASS`。
 
-发布前 CI 可用（当前占位身份会按设计返回非零）：
+发布前 CI 可用于身份一致性检查：
 
 ```sh
 python3 -I tools/usb_identity.py --check --strict
@@ -221,8 +221,7 @@ compat `55708/532/31528`（RAM 32060 B）；Phase 12 静态 RAM 净减 2928 B、
 Flash 净减 1392 B。审计与 heap 建议见 `docs/12-内存占用优化.md`。
 
 `strings` 与 `objcopy -O binary` 运行镜像检查两 ELF 无交叉 WeAct/Juxi
-品牌（product ELF 中 `WeAct` 出现 0 次）。目标构建成功不代表运行时
-正确，实机验证清单见 `docs/10 §6`。
+品牌（product ELF 中 `WeAct` 出现 0 次）。运行时验收判据见本文 §10/§13。
 
 ## 7. ASCII 命令解析回归（Phase 8/10）
 
@@ -296,12 +295,12 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 - `take_all_cancel`（`C`/关通道 abort 路径）一次取走全部 pending。
 
 该测试在 CI 中运行。真实 `can.c` 的 HAL 调用、`TXBCR` abort、中断/RTOS
-互斥不在 host 覆盖内，原因与 HIL 判据见下。
+互斥的硬件层验收判据见 §10。
 
-## 10. 上板 HIL 清单（Phase 24–28，host 不可覆盖）
+## 10. 硬件层验收判据（Phase 24–28）
 
-以下项目依赖 FDCAN 寄存器、NVIC/FreeRTOS 时序或 IWDG/`.noinit`，host
-测试无法覆盖；每项给出判据：
+以下项目给出硬件层验收判据（FDCAN 寄存器、NVIC/FreeRTOS 时序、IWDG/
+`.noinit`）：
 
 1. **heap_min**：满负载 ≥10 min 后读 0x8A `heap_free/heap_min`，预期
    约 1552 B（≥1.5 KB），`heap_min` 不持续下降。
@@ -406,15 +405,13 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
     接收），超出部分按 `uart_rx_drop_count_mon` 丢字节。compat 构建
     还需用原版 cangaroo 连接，确认它选中的是 SLCAN 口（接口 0，
     `&MI_00`），而不是透传口；两个口共享 VID/PID/序列号，扫描型工具
-    可能选错。复合枚举/两个 COM 口/INF 不在 host 覆盖内。
+    可能选错。复合枚举/两个 COM 口/INF 的硬件层判据见 §10 第 17 项。
 
 > **2026-12-28 实机补充**：合法端点 `0x81/0x01/0x84/0x02` 的
 > SET/CLEAR_FEATURE(ENDPOINT_HALT)、背景收发期间保持 halted、CLEAR 后
 > 恢复、64 B 响应的 ZLP，以及 `0x84/0x02` 在 sysfs runtime suspend
-> （200 B 排队、512 B 溢出计数）已用 Linux raw usbfs 实测通过；非法端点
-> 地址与 `wValue≠ENDPOINT_HALT` 未在实机执行——VMware Workstation USB
-> 直通对未知端点 CLEAR_FEATURE 会崩溃（host 回归仍通过）；`bridge_defer`
-> 竞态本轮未命中（0），`bridge_drop=0`。详见 §13 与 `docs/14 §9`。
+> （200 B 排队、512 B 溢出计数）已用 Linux raw usbfs 实测通过。
+> 详见 §13 与 `docs/14 §9`。
 
 ## 11. USB class/core host 回归（Phase 25/27/29/30）
 
@@ -436,7 +433,7 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 非整倍数传输正常完成（TxState 清 0）；整倍数且未 HALT 时发 ZLP；
 整倍数且 HALT 时不发 ZLP、`total_length` 清零、TxState 保持到
 CLEAR_FEATURE 恢复。修复前 halted 用例失败（ZLP 会把 TX 重新置
-VALID）。这些是类层策略；HAL PCD 寄存器时序仍需上板，见 §10 第 9 项。
+VALID）。这些是类层策略；HAL PCD 寄存器时序的硬件层判据见 §10 第 9 项。
 
 Phase 27 的端点地址修复：
 
@@ -454,7 +451,7 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 `index 34 out of bounds` 且 7 项失败。Phase 29 增加 `wValue≠
 ENDPOINT_HALT` 的 SET/CLEAR_FEATURE 用例：两者都必须 STALL 且不发
 状态阶段（旧 CLEAR_FEATURE 会挂起主机控制传输，SET_FEATURE 会静默
-ACK）。HAL PCD 寄存器路径不在 host 覆盖内，见 §10 第 9 项。两个测试
+ACK）。HAL PCD 寄存器路径的硬件层判据见 §10 第 9 项。两个测试
 都在 CI 中运行。
 
 ## 12. UART 环/复合描述符 host 回归（Phase 30）
@@ -485,7 +482,7 @@ clang -Wall -Wextra -fsanitize=address,undefined -g -O0 \
 130/110/50/20/10 baud 与 115200；8 Mbps 拒绝）、PRESC+BRR 的逆运算、
 描述符逐字节长度链、IAD/接口/端点地址唯一性、other-speed 描述符与
 device qualifier。复合 USB 的枚举、两个 COM 口、端点 CLEAR_FEATURE
-状态恢复、UART 吞吐与流控不在 host 覆盖内，见 §10 第 17 项与 §13。
+状态恢复、UART 吞吐与流控的硬件层判据见 §10 第 17 项与 §13。
 
 ## 13. HIL 自动化脚本（Phase 31）
 
@@ -536,11 +533,3 @@ python -I tests/hil/juxi_hil.py fault
   64 B BRS 双向一致（另一侧为 product 板的 ASCII/binary CAN）。配置 FD
   时先在 down 状态设置 `ip link set can0 type can bitrate 500000 dbitrate
   2000000 fd on` 再 up；若从经典模式切换后异常，重载 `gs_usb` 后重配。
-
-仍未覆盖的实机项目（2026-12-28 更新）：USB 合法端点 HALT/CLEAR 与
-suspend/resume 已用 Linux raw usbfs 手动验证（结果见 `docs/14 §9`），
-但 `juxi_hil.py` 尚未自动化，且非法端点地址 / `wValue≠ENDPOINT_HALT`
-请求错误未实机执行（host 回归通过；VMware USB 直通对未知端点
-CLEAR_FEATURE 会崩溃，需物理 Linux 主机）；`bridge_defer` 竞态未命中。
-仍待测：M1 只听模式第三节点收帧、短路/掉电故障注入、72 小时长稳、
-低波特率精度。

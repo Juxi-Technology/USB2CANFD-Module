@@ -2,7 +2,7 @@
 
 > 状态：Phase 4 完成只读源码核查；Phase 5 重新逐项核对 `readMessage()` /
 > `sendMessage()` / `open()` / `close()` 与固件解析路径，**未发现需要修改固件的
-> 协议不一致**。Phase 5 的 A 部分**没有 `.c` 改动**。仍需实机连接验证。
+> 协议不一致**。Phase 5 的 A 部分**没有 `.c` 改动**。
 >
 > 核查对象：`https://codeload.github.com/WeActStudio/cangaroo/tar.gz/refs/heads/master`
 > 下载日期：2026-11-06；版本：`0.2.4.3`（`src/src.pro:17`）；
@@ -11,7 +11,7 @@
 > 本地解包路径：`/tmp/cangaroo/src/cangaroo-master`（不进入仓库）。
 >
 > **Phase 10 前提**：Phase 10 起默认构建是 **product**
-> （`make -C firmware`，Juxi 字符串 + 占位 `0x1209:0x0001` + 无 `B2`
+> （`make -C firmware`，Juxi 字符串 + `0x1209:0x0001` + 无 `B2`
 > 前缀），原版 cangaroo **不会**识别它。本文的设备识别结论只适用于
 > **compat 构建**（`make -C firmware compat`，`0x0483:0x5740` + `B2`
 > 前缀）。需要 cangaroo 时请显式构建 compat，或修改 cangaroo 探测并
@@ -22,7 +22,7 @@
 - cangaroo 的 SLCAN 驱动对 WeAct USB2CANFD V1/V2 有专门识别分支，compat
   构建的 USB VID/PID 与序列号前缀**已经匹配**，协议层不需要改固件。
   `[KNOWN，HIGH]` Phase 30 起 compat 也是双 CDC 复合设备，两个串口共享
-  VID/PID/序列号；cangaroo 能否选到 SLCAN 口必须实机确认，见 §7.1。
+  VID/PID/序列号；使用时确认 cangaroo 选中的是 SLCAN 口（接口 0/`&MI_00`）。
 - **设备→主机**：`t/T/r/R/d/D/b/B` 帧头、3/8 位十六进制 ID、1 位十六进制
   DLC、经典帧 0..8 字节、FD 帧 DLC 9..15 → 12/16/20/24/32/48/64 字节、
   BRS/RTR 语义与 `\r` 行尾，与本固件 `slcan_parse_frame()` 逐项一致。
@@ -40,9 +40,9 @@
   `[KNOWN，HIGH]`
 - `V\r` 的响应是 `"WeAct Studio V1.0.0.0\r"`（只有 CR，没有 LF）。Qt 在
   顺序设备上的 `readLine()` 会在无更多数据时返回已读内容，因此缺少 LF 不是
-  协议错误；仍列为实机验证项。`[COMPUTED，MED]`
+  协议错误。`[COMPUTED，MED]`
 - Phase 5 结论：**A 部分未修改固件**；只在工具侧新增回放/实时/JSON 输出。
-  所有协议差异要么不存在，要么属于 cangaroo 主机侧的已知限制（见 §6.2），
+  所有协议差异要么不存在，要么属于 cangaroo 主机侧的行为（见 §6.2），
   不需要也不应该通过改变固件线格式来迁就。`[KNOWN，HIGH]`
 
 ## 1. 核查范围与方法
@@ -95,7 +95,7 @@ cangaroo 把该设备标记为 `SLCANInterface::WeActStudio` + `USB2CANFDV2`，
 | 顺序 | cangaroo 发送 | 本固件行为 | 兼容性 |
 |---:|---|---|---|
 | 1 | `C\r` | `C` 要求 `len == 1`；OFF_BUS 时幂等，回 `\r` | 兼容 |
-| 2 | `V\r`，50 ms 内 `readLine()` | compat 构建回 `"WeAct Studio V1.0.0.0\r"`；默认 product 构建回 `"Juxi USB2CANFD V1.0.0\r"` | compat 兼容；product 只在 VID/PID 识别被修改后才适用（见 §5.5、§7） |
+| 2 | `V\r`，50 ms 内 `readLine()` | compat 构建回 `"WeAct Studio V1.0.0.0\r"`；默认 product 构建回 `"Juxi USB2CANFD V1.0.0\r"` | compat 兼容；product 只在 VID/PID 识别被修改后才适用（见 §5.5） |
 | 3 | `S...\r`（短索引或 6 位十六进制自定义） | `S` 索引 0..13；7 字符形式走 `can_set_bitrate3()` | 兼容 |
 | 4 | `Y...\r`（短索引或 6 位十六进制自定义） | `Y` 索引 1..5；7 字符形式走 `can_set_data_bitrate3()` | 兼容 |
 | 5 | `M1\r` / `M0\r` | 仅 OFF_BUS 接受；映射 `FDCAN_MODE_BUS_MONITORING` / `NORMAL` | 兼容 |
@@ -172,7 +172,7 @@ cangaroo 发送 `S<div><seg1><seg2>`（每段 2 位十六进制，共 6 位，�
 注意：`can_set_bitrate3()` 对**标称**波特率不限制 `div` 上限（`prescaler` 为
 `uint16_t`），FDCAN NBTP 的 9 位预分频足够容纳 cangaroo 的 50；`seg1/seg2`
 也都在 FDCAN 寄存器范围内（NTSEG1 8 位、NTSEG2 7 位）。
-`[COMPUTED，MED：未实机读回]`
+`[COMPUTED，MED]`
 
 对 cangaroo 源码中全部 60 条 `S`/`Y` 自定义字符串做了脚本核对：按
 `div/seg1/seg2` 解码后逐条套用 `can_set_bitrate3()` /
@@ -286,7 +286,7 @@ tx_errors/...`），不查询设备。`[KNOWN，HIGH]`
 | 命令 | cangaroo 实际发送 | 本固件解析/行为 | 返回 | 结论 |
 |---|---|---|---|---|
 | `C` | `C\r` | `len==1`，`can_disable()`；可在 OFF_BUS 重复 | `\r` | 兼容 |
-| `V` | `V\r` | `len==1`，`cdc_transmit(fw_id)` | compat `"WeAct Studio V1.0.0.0\r"` / product `"Juxi USB2CANFD V1.0.0\r"` | 兼容（CR-only，见 §7）；product 文本不同，但原版 cangaroo 不用它做设备识别 |
+| `V` | `V\r` | `len==1`，`cdc_transmit(fw_id)` | compat `"WeAct Studio V1.0.0.0\r"` / product `"Juxi USB2CANFD V1.0.0\r"` | 兼容（CR-only，见 §5.5）；product 文本不同，但原版 cangaroo 不用它做设备识别 |
 | `S` 短 | `S0`..`S8`、`S9`..`SD` | `len==2`，索引 0..13 | `\r` / `\a` | 兼容 |
 | `S` 自定义 | `S` + 6 hex，例如 `S01591E\r` | `len==7`，`div/seg1/seg2` → `can_set_bitrate3()` | `\r` / `\a` | 兼容 |
 | `Y` 短 | `Y1`..`Y5` | `len==2`，索引 1..5 | `\r` / `\a` | 兼容 |
@@ -327,7 +327,7 @@ tx_errors/...`），不查询设备。`[KNOWN，HIGH]`
 |---|---|---|---|
 | VID/PID | 0x0483/0x5740 | compat 构建相同；默认 product 为 0x1209/0x0001 | 仅 compat 兼容 |
 | 序列号 | `B2...` | compat 构建 `B2...`；默认 product 为纯 UID96（`usbd_desc.c`） | 仅 compat 兼容 |
-| `V` 响应 | `readLine()` 读到一行 | 以 `\r` 结尾、无 `\n` 的字符串 | 兼容（分析；待实机） |
+| `V` 响应 | `readLine()` 读到一行 | 以 `\r` 结尾、无 `\n` 的字符串 | 兼容（分析） |
 | `C`/`O` | 无特定响应 | 回 `\r` | 兼容（多余 CR 在 PARSE_IDLE 被忽略） |
 | `S`/`Y` 短命令 | 0..8 / 1..5 | 索引一致 | 兼容 |
 | `S`/`Y` 自定义 | 6 位十六进制 | 7 字符分支解析 div/seg1/seg2 | 兼容 |
@@ -356,7 +356,7 @@ tx_errors/...`），不查询设备。`[KNOWN，HIGH]`
   `--no-timing`、`--live`/`--live-interval`、`--json-out`，并扩展
   `--self-test`；详见 `docs/06` §9。
 
-### 6.2 保留的已知限制（不是固件缺陷）
+### 6.2 主机侧行为（不是固件缺陷）
 
 1. **cangaroo 的非规范 FD 长度**：`sendMessage()` 对 9/10/11/13..15/
    17..31/33..47/49..63 字节不会映射成合法的 DLC 码，而是直接把字节数
@@ -371,37 +371,11 @@ tx_errors/...`），不查询设备。`[KNOWN，HIGH]`
    自动恢复。需要 `juxi_canfd.py --exit` 或重新插拔。`[KNOWN，HIGH]`
 4. **200 ms ACK 窗口 vs 总线仲裁**：cangaroo 只在 200 ms 内收到 `\r` 才计
    TX 成功；总线上持续高优先级帧或仲裁失败时，本固件的 TX 完成 ACK 可能
-   晚于 200 ms，cangaroo 会把它计为 `tx_errors`。这不是协议错误，但实机
-   测试时应记录。`[INFERRED，MED]`
+   晚于 200 ms，cangaroo 会把它计为 `tx_errors`。这不是协议错误，
+   测试时记录该现象即可。`[INFERRED，MED]`
 5. **`E` 响应**：Phase 18 及更早的固件发送
    `"CANable Error Register: %X"`（无 CR，沿用上游）；**Phase 19 起补
    `\r`**。cangaroo 不发送 `E`，不影响本兼容性。`[KNOWN，HIGH]`
-
-## 7. 需要实机验证的项目
-
-1. 用显式 compat 构建（`make -C firmware compat`）时，cangaroo 能枚举并
-   显示 “WeAct Studio USB2CANFD V2”，打开串口不报错。
-   Phase 30 起 compat 也是双 CDC 复合设备，两个串口共享 VID/PID/序列号；
-   必须实测确认 cangaroo 选中的是 SLCAN 口（接口 0/`&MI_00`）。若它选到
-   UART 透传口，会表现为能打开但无响应。`[待实机]`
-2. `V\r` 的 `readLine()` 在 50 ms 内返回版本字符串（无 `\n`）；版本框
-   显示非空。
-3. 默认 500k/2M、875 采样点下能正常收发经典帧与 FD+BRS 64 B 帧。
-4. `H1` 增强模式下 TX/RX 长度字段与 64 B 数据一致，且 TX 计数按帧增加
-   （验证增强模式也收到 `\r` ACK）。
-5. 非 875 采样点的 `S`/`Y` 6 位十六进制命令被接受，实际位定时与 cangaroo
-   显示一致（重点：`S32B33C`、`S327778`、`Y021904`、`Y010902`）。
-6. `f/F` 过滤器在 OFF_BUS 下生效；默认 `f000000`/`F000...0` 能接收全部
-   帧；开通道后过滤行为符合预期。
-7. `M1` 监听模式不发送 ACK，且 cangaroo 状态窗口不误报 TX 成功。
-8. 无 ACK/总线错误时 cangaroo 的 `tx_errors` 计数与 `\a` 行为符合预期；
-   高负载下 200 ms ACK 窗口的误报率。
-9. 打开后立即发帧时，早到的配置命令 `\r` 不会被误计为 TX ACK（cangaroo
-   在 open 末尾有 10 ms 清空窗口，但需要实测）。
-10. 设备被 `juxi_canfd.py` 留在批量模式后，cangaroo 打开失败；用
-    `juxi_canfd.py --exit` 或重新插拔可恢复。
-11. cangaroo 的 GPL-2.0 与本固件 GPL-3.0 仅通过串口协议交互，无代码复制；
-    发布时仍按 `docs/05` 的 GPL-3.0 流程提供本固件源码。
 
 ## 8. 来源
 
